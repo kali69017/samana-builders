@@ -7,7 +7,7 @@ Only **posted** vouchers are included.
 """
 from decimal import Decimal
 
-from django.db.models import Sum
+from django.db.models import Q, Sum
 
 from .models import AccountHead, VoucherLine
 
@@ -157,7 +157,31 @@ def build_trial_balance(as_of, active_only=False, include_zero=False):
     ``total_debit``, ``total_credit``, ``difference``, ``is_balanced``,
     ``as_of``, ``active_only``, ``include_zero``, ``account_count``.
     """
-    heads = AccountHead.objects.filter(is_leaf=True)
+    # Leaves, PLUS any account that carries its own postings even though it is
+    # no longer a leaf.
+    #
+    # `VoucherLine.clean` forbids posting to a parent, but an account can
+    # *become* a parent after it was posted to — somebody adds a child under it
+    # later — and those historical lines then disappear from this report while
+    # remaining in the ledger. The totals stop tying and the report declares
+    # itself out of balance, which also blocks the PDF and Excel exports.
+    #
+    # Production hit exactly this: `5.1.3 Salaries Expenses` gained one child
+    # and took 1,300,000 of posted debits out of the report with it, while
+    # `finance_integrity_check` still (correctly) reported the ledger balanced.
+    #
+    # Summing is strictly per account and never rolled up into parents, so
+    # including a parent that has its own lines cannot double count.
+    # Left unevaluated on purpose: as a subquery this folds into the heads
+    # query, so the report still runs in a constant two queries rather than
+    # three (pinned by `test_aggregation_runs_in_a_constant_number_of_queries`).
+    posted_head_ids = (
+        VoucherLine.objects
+        .filter(voucher__status='posted', voucher__date__lte=as_of)
+        .values('account_head_id')
+    )
+    heads = AccountHead.objects.filter(
+        Q(is_leaf=True) | Q(pk__in=posted_head_ids))
     if active_only:
         heads = heads.filter(is_active=True)
     heads_by_id = {head.pk: head for head in heads}

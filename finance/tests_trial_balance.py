@@ -286,3 +286,77 @@ class TrialBalanceViewTest(TrialBalanceBase):
         self.client.force_login(self.accounts_user)
         response = self.client.get(reverse('finance_trial_balance'), {'as_of': '2026-01-31'})
         self.assertContains(response, f'head={self.cash.pk}')
+
+
+class PostedParentAccountTest(TrialBalanceBase):
+    """An account posted to, then given a child, must stay in the report.
+
+    Found on production 2026-12-25. `5.1.3 Salaries Expenses` carried two
+    posted lines worth 1,300,000 and had since acquired one child, so
+    `is_leaf` was False. `build_trial_balance` listed leaves only, those debits
+    vanished from the report, and the page declared itself out of balance —
+    which also blocks the PDF and Excel exports the client asked for.
+
+    The ledger itself was never wrong: `finance_integrity_check` reported
+    debits == credits == 21,313,832.89 at the same moment. Only the report
+    disagreed, which is what made it confusing to look at.
+    """
+
+    def _post_then_add_a_child(self):
+        """Post to an account while it is a leaf, then give it a child."""
+        self._voucher(date(2026, 3, 1), [
+            (self.office_exp, '1300000', '0'),
+            (self.cash, '0', '1300000'),
+        ])
+        self.office_exp.refresh_from_db()
+        self.assertTrue(self.office_exp.is_leaf, 'precondition: posted while a leaf')
+
+        child = AccountHead.objects.create(
+            code=f'{self.office_exp.code}.9', name='Sub expense',
+            parent=self.office_exp, nature=self.office_exp.nature)
+        self.office_exp.refresh_from_db()
+        self.assertFalse(self.office_exp.is_leaf,
+                         'adding a child should make the parent a non-leaf')
+        return child
+
+    def test_a_posted_account_that_became_a_parent_still_balances(self):
+        self._post_then_add_a_child()
+        report = build_trial_balance(as_of=date(2026, 12, 31))
+        self.assertTrue(
+            report['is_balanced'],
+            f"trial balance untied by {report['difference']} after an account "
+            f"that holds postings gained a child")
+        self.assertEqual(report['difference'], ZERO)
+
+    def test_the_parents_own_balance_is_still_reported(self):
+        self._post_then_add_a_child()
+        report = build_trial_balance(as_of=date(2026, 12, 31))
+        row = self._row(report, self.office_exp)
+        self.assertIsNotNone(row, 'the posted parent should appear as a row')
+        self.assertEqual(row['debit'], Decimal('1300000'))
+
+    def test_the_child_is_not_double_counted(self):
+        """Totals are summed per account and never rolled up into parents."""
+        child = self._post_then_add_a_child()
+        self._voucher(date(2026, 4, 1), [
+            (child, '250000', '0'),
+            (self.cash, '0', '250000'),
+        ])
+        report = build_trial_balance(as_of=date(2026, 12, 31))
+        self.assertTrue(report['is_balanced'])
+        parent_row = self._row(report, self.office_exp)
+        child_row = self._row(report, child)
+        self.assertEqual(parent_row['debit'], Decimal('1300000'))
+        self.assertEqual(child_row['debit'], Decimal('250000'))
+        # 1,300,000 + 250,000 of debit, matched by 1,550,000 credited to cash.
+        self.assertEqual(report['total_debit'], report['total_credit'])
+
+    def test_exports_are_unblocked_once_it_balances(self):
+        self._post_then_add_a_child()
+        user = User.objects.create_user('tb_exp', 'tb_exp@example.com', 'pass12345')
+        UserProfile.objects.create(user=user, role='accounts')
+        self.client.force_login(user)
+        response = self.client.get(
+            reverse('finance_trial_balance_export_pdf'), {'as_of': '2026-12-31'})
+        self.assertEqual(response.status_code, 200,
+                         'a balanced trial balance must export')
