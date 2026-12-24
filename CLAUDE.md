@@ -717,6 +717,36 @@ Other things worth knowing:
   viewset must declare a write capability or be named in `UNGOVERNED_API_BASENAMES`. It caught
   a stale `companysettings` entry during this change (a `GenericViewSet` with no CRUD write).
 
+## `{# #}` is a SINGLE-LINE comment in Django — this shipped to production (2026-12-25)
+
+Django's lexer matches `{#...#}` **only when no newline falls between the delimiters**. A
+comment written across several lines is not a comment: it is rendered verbatim into the page.
+
+Seven of them reached production in the `c569aa2` release. The worst was in
+`templates/base.html`, inside the top bar — so a paragraph about `aria-expanded` appeared on
+**every authenticated page**, including the dashboard and the ledger. Two more were in
+`templates/hr/payslip_pdf.html`, which printed commentary into an employee's payslip.
+
+```django
+{# fine on one line #}
+
+{% comment %}
+   Anything longer than one line must use this form.
+{% endcomment %}
+```
+
+**Why nothing caught it.** Every individual failure mode was absent: the template still
+compiles, no exception is raised, no view changes behaviour, and the status code stays 200. It
+is visible only by *looking at the rendered page* — which is precisely what a test suite does
+not do, and what a browser sweep would have caught. The Playwright suites assert on roles and
+locators, not on stray text.
+
+`core/tests_template_comments.py` now scans every template under the configured `DIRS` and
+fails the build on a multi-line or unclosed `{# #}`. It also renders `/dashboard/` and asserts
+no `{#`, `#}`, `{% comment %}` or `{% endcomment %}` reaches the browser, plus a
+can-this-guard-actually-fire test — a previous guard in this codebase passed only because it
+was matching the prose of the comment explaining the fix.
+
 ## Outbound providers are blocked on a DEBUG server (2026-12-17)
 
 `settings._provider_enabled` refuses to send when `DEBUG` is on. It gates **all four**

@@ -34,11 +34,13 @@
             </a>
             {% endif %}
             <div class="user-menu" id="userMenu">
-                {# `aria-expanded` is what tells a screen-reader user whether this
+                {% comment %}
+                   `aria-expanded` is what tells a screen-reader user whether this
                    menu is open; without it the control announced nothing and the
                    dropdown's state was purely visual (FE-A11Y-05). `toggleUserMenu`
                    keeps the attribute and the `open` class in step and adds
-                   Escape-to-close. #}
+                   Escape-to-close.
+                {% endcomment %}
                 <button class="user-menu-trigger" type="button"
                         aria-expanded="false" aria-haspopup="true"
                         aria-controls="userMenuDropdown"

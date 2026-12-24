@@ -17,9 +17,11 @@
                 {% else %}
                 <span class="badge badge-danger">Export disabled — out of balance</span>
                 {% endif %}
-                {# Print is allowed even when out of balance: unlike the exports, it
+                {% comment %}
+                   Print is allowed even when out of balance: unlike the exports, it
                    produces nothing that could be mistaken for a signed-off statement,
-                   and seeing the imbalance on paper is exactly what you want then. #}
+                   and seeing the imbalance on paper is exactly what you want then.
+                {% endcomment %}
                 <button onclick="window.print()" class="btn btn-secondary no-print">🖨️ Print</button>
             </div>
         </div>

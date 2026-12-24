@@ -3,8 +3,10 @@
 <html>
 <head>
     <meta charset="utf-8">
-    {# A payslip is two short tables, so portrait A4 like the trial balance —
-       not the ledger's landscape. #}
+    {% comment %}
+       A payslip is two short tables, so portrait A4 like the trial balance —
+       not the ledger's landscape.
+    {% endcomment %}
     <style>
         @page { size: A4 portrait; margin: 1.6cm 1.4cm 2cm 1.4cm;
                 @frame footer { -pdf-frame-content: footer; bottom: 1cm; height: 1cm; } }
@@ -39,8 +41,10 @@
     </div>
 
     {% if slip.status != 'paid' %}
-    {# An approved slip is a commitment, not a disbursement. Saying so on the
-       document stops it being handed over as proof of payment. #}
+    {% comment %}
+       An approved slip is a commitment, not a disbursement. Saying so on the
+       document stops it being handed over as proof of payment.
+    {% endcomment %}
     <div class="provisional">
         PROVISIONAL — approved but not yet disbursed. This is not proof of payment.
     </div>

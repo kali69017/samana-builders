@@ -24,10 +24,12 @@
         </div>
 
         <!-- Overall Stats -->
-        {# Consolidated Assets / Projects / Expenses — the client's
+        {% comment %}
+           Consolidated Assets / Projects / Expenses — the client's
            "overall assets amount". Assets is a BALANCE as at today, not a
            movement within a period, which is why it is shown apart from the
-           flow figures below rather than beside them. #}
+           flow figures below rather than beside them.
+        {% endcomment %}
         <div class="card animate-fade-up" style="margin-bottom:20px;">
             <div class="card-header">
                 <h3>&#128202; Consolidated Position</h3>
