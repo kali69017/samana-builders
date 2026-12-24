@@ -16,7 +16,8 @@ class FinanceRoutePermissionTests(TestCase):
 
     def test_finance_routes_per_role(self):
         allowed = {'super_admin', 'admin', 'management', 'accounts'}
-        urls = ['/finance/', '/finance/ledger/', '/finance/vouchers/',
+        urls = ['/finance/', '/finance/ledger/', '/finance/trial-balance/',
+                '/finance/vouchers/',
                 '/finance/account-heads/', '/finance/expense-categories/']
         for role, user in self.users.items():
             self.client.force_login(user)

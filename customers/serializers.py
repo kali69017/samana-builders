@@ -1,5 +1,6 @@
 from rest_framework import serializers
 from django.contrib.auth.models import User
+from django.db import transaction
 from .models import Customer, CustomerLedgerEntry
 
 
@@ -102,17 +103,38 @@ class CustomerProfileCreateSerializer(serializers.Serializer):
     def validate(self, attrs):
         if attrs['password'] != attrs['confirm_password']:
             raise serializers.ValidationError({'confirm_password': 'Passwords do not match'})
+        customer = attrs.get('customer')
+        if customer is not None and customer.user_id:
+            # Re-pointing `customer.user` at a new login ORPHANS the old one,
+            # and an orphan is not merely litter — it is a privilege
+            # escalation. `core.permissions.is_portal_customer` defines a
+            # portal customer as "a User some Customer row points at", so
+            # severing that FK promotes the previous account out of portal
+            # confinement: `dashboard_view` only redirects employees and
+            # portal customers, and the orphan is now neither. It keeps
+            # `is_active=True` and its original password, so the customer can
+            # still log in — and now lands on the full staff dashboard with
+            # Total Bookings and Total Customers. Verified end-to-end.
+            raise serializers.ValidationError({
+                'customer': (
+                    f'{customer.customer_id} already has the portal login '
+                    f'"{customer.user.username}". Deactivate or delete that '
+                    f'user first; creating a second one would leave the first '
+                    f'able to log in with staff-level access.'
+                )
+            })
         return attrs
 
     def create(self, validated_data):
         customer = validated_data['customer']
         validated_data.pop('confirm_password')
         password = validated_data.pop('password')
-        user = User(username=validated_data['username'], email=validated_data['email'])
-        user.set_password(password)
-        user.save()
-        customer.user = user
-        customer.save(update_fields=['user'])
+        with transaction.atomic():
+            user = User(username=validated_data['username'], email=validated_data['email'])
+            user.set_password(password)
+            user.save()
+            customer.user = user
+            customer.save(update_fields=['user'])
         return user
 
 

@@ -44,8 +44,15 @@
                     </div>
                 </div>
 
-                {% if form.username %}
+                {% comment %}
+                Email sits OUTSIDE the username guard on purpose. The edit form
+                has no username field (the username is immutable) but it does
+                bind email, and User.email is blank=True — so when both inputs
+                shared one username guard, every edit submitted an empty
+                address and silently wiped it (CORE-HP-06).
+                {% endcomment %}
                 <div class="form-row">
+                    {% if form.username %}
                     <div class="floating-group">
                         {{ form.username }}
                         <label for="{{ form.username.id_for_label }}">Username <span style="color:var(--accent-red);">*</span></label>
@@ -53,15 +60,17 @@
                         <div class="form-error">{% for error in form.username.errors %}{{ error }}{% endfor %}</div>
                         {% endif %}
                     </div>
+                    {% endif %}
                     <div class="floating-group">
                         {{ form.email }}
-                        <label for="{{ form.email.id_for_label }}">Email Address <span style="color:var(--accent-red);">*</span></label>
+                        <label for="{{ form.email.id_for_label }}">Email Address {% if form.email.field.required %}<span style="color:var(--accent-red);">*</span>{% endif %}</label>
                         {% if form.email.errors %}
                         <div class="form-error">{% for error in form.email.errors %}{{ error }}{% endfor %}</div>
                         {% endif %}
                     </div>
                 </div>
 
+                {% if form.username %}
                 <div class="form-row">
                     <div class="floating-group">
                         {{ form.password }}

@@ -1,0 +1,140 @@
+{% extends 'base.html' %}
+{% load static %}
+
+{% block title %}Trial Balance - Samana Builders ERP{% endblock %}
+
+{% block content %}
+<div class="app-layout">
+    <div class="sidebar-overlay" onclick="closeSidebar()"></div>
+    {% include 'includes/sidebar.html' %}
+    <main class="main-content">
+        <div class="page-header">
+            <h1>Trial Balance</h1>
+            <div class="page-actions">
+                {% if report.is_balanced %}
+                <a href="{% url 'finance_trial_balance_export_excel' %}{% if request.GET.urlencode %}?{{ request.GET.urlencode }}{% endif %}" class="btn btn-secondary">Export Excel</a>
+                <a href="{% url 'finance_trial_balance_export_pdf' %}{% if request.GET.urlencode %}?{{ request.GET.urlencode }}{% endif %}" class="btn btn-secondary">Download PDF</a>
+                {% else %}
+                <span class="badge badge-danger">Export disabled — out of balance</span>
+                {% endif %}
+                {# Print is allowed even when out of balance: unlike the exports, it
+                   produces nothing that could be mistaken for a signed-off statement,
+                   and seeing the imbalance on paper is exactly what you want then. #}
+                <button onclick="window.print()" class="btn btn-secondary no-print">🖨️ Print</button>
+            </div>
+        </div>
+
+        <div class="card animate-fade-up">
+            <form method="get">
+                <div class="filters">
+                    <div class="filter-group">
+                        <label for="as_of">As of date</label>
+                        <input type="date" id="as_of" name="as_of" value="{{ as_of }}" class="form-control">
+                    </div>
+                    <div class="filter-group">
+                        <label for="accounts">Accounts</label>
+                        <select id="accounts" name="accounts" class="form-control">
+                            <option value="all" {% if accounts == 'all' %}selected{% endif %}>All accounts</option>
+                            <option value="active" {% if accounts == 'active' %}selected{% endif %}>Active accounts only</option>
+                        </select>
+                    </div>
+                    <div class="filter-group">
+                        <label for="include_zero">Zero balances</label>
+                        <select id="include_zero" name="include_zero" class="form-control">
+                            <option value="" {% if not include_zero %}selected{% endif %}>Hide</option>
+                            <option value="1" {% if include_zero %}selected{% endif %}>Show</option>
+                        </select>
+                    </div>
+                    <button type="submit" class="btn btn-primary btn-sm" style="height:42px; padding:0 20px; white-space:nowrap;">Generate Report</button>
+                </div>
+            </form>
+        </div>
+
+        <div class="stats-grid">
+            <div class="stat-card"><div class="stat-icon">📅</div><div class="stat-meta"><div class="stat-value">{{ report.as_of|date:"d M Y" }}</div><div class="stat-label">As of date</div></div></div>
+            <div class="stat-card"><div class="stat-icon green">⬆️</div><div class="stat-meta"><div class="stat-value">Rs. {{ report.total_debit|floatformat:2 }}</div><div class="stat-label">Total debit</div></div></div>
+            <div class="stat-card"><div class="stat-icon red">⬇️</div><div class="stat-meta"><div class="stat-value">Rs. {{ report.total_credit|floatformat:2 }}</div><div class="stat-label">Total credit</div></div></div>
+            <div class="stat-card">
+                <div class="stat-icon">{% if report.is_balanced %}✅{% else %}⚠️{% endif %}</div>
+                <div class="stat-meta">
+                    <div class="stat-value">{% if report.is_balanced %}Balanced{% else %}Rs. {{ report.difference|floatformat:2 }}{% endif %}</div>
+                    <div class="stat-label">{% if report.is_balanced %}Debits equal credits{% else %}Difference (debit − credit){% endif %}</div>
+                </div>
+            </div>
+        </div>
+
+        {% if not report.is_balanced %}
+        <div class="alert alert-danger" style="margin-bottom:16px;">
+            <span>⚠️</span>
+            <span>
+                This trial balance does not balance — total debits and total credits
+                differ by Rs. {{ report.difference|floatformat:2 }}. Exports are blocked
+                until it ties. Run <code>manage.py finance_integrity_check</code> to
+                locate the cause.
+            </span>
+        </div>
+        {% endif %}
+
+        <div class="card animate-fade-up">
+            <div class="card-header">
+                <h3>{{ company.name|default:"Samana Builders and Developers (Private) Limited" }}</h3>
+                <span class="badge badge-info">{{ report.account_count }} account{{ report.account_count|pluralize }}{% if report.active_only %} · active only{% endif %}</span>
+            </div>
+            <div class="table-container">
+                {% if report.rows %}
+                <table class="sortable">
+                    <thead>
+                        <tr>
+                            <th>Account</th>
+                            <th>Account #</th>
+                            <th style="text-align:right;">Debit Amount</th>
+                            <th style="text-align:right;">Credit Amount</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for row in report.rows %}
+                        <tr>
+                            <td>
+                                <a href="{% url 'finance_ledger' %}?head={{ row.account.pk }}&amp;date_to={{ as_of }}"
+                                   title="Open this account's ledger up to {{ as_of }}">{{ row.name }}</a>
+                                {% if row.is_contra %}<span class="badge badge-warning" title="This balance sits opposite to the account's normal {{ row.nature }} side.">contra</span>{% endif %}
+                            </td>
+                            <td>{{ row.code }}</td>
+                            <td style="text-align:right;">{% if row.debit %}{{ row.debit|floatformat:2 }}{% else %}—{% endif %}</td>
+                            <td style="text-align:right;">{% if row.credit %}{{ row.credit|floatformat:2 }}{% else %}—{% endif %}</td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                    <tfoot>
+                        <tr>
+                            <th>Totals</th>
+                            <th></th>
+                            <th style="text-align:right;">{{ report.total_debit|floatformat:2 }}</th>
+                            <th style="text-align:right;">{{ report.total_credit|floatformat:2 }}</th>
+                        </tr>
+                    </tfoot>
+                </table>
+                {% else %}
+                <div class="empty-state">
+                    <div class="empty-icon">📊</div>
+                    <h3>No balances to show</h3>
+                    <p>No posted vouchers on or before {{ report.as_of|date:"d M Y" }}.</p>
+                </div>
+                {% endif %}
+            </div>
+        </div>
+
+        <div class="alert alert-info" style="margin-bottom:16px;">
+            <span>ℹ️</span>
+            <span>
+                Only postable (leaf) accounts are listed, so no amount is counted twice
+                and the totals tie. Each account's balance is
+                <em>total debits − total credits</em> on posted vouchers dated on or
+                before the as-of date; a positive result shows in the Debit column and a
+                negative one in the Credit column. Draft vouchers are excluded.
+                Click an account name to drill into its ledger.
+            </span>
+        </div>
+    </main>
+</div>
+{% endblock %}

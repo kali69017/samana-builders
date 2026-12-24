@@ -21,18 +21,25 @@
             <div class="card-header">
                 <h3>Leave Requests</h3>
                 <form method="get">
+                    <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+                    <input type="text" name="search" value="{{ search }}"
+                        class="form-control" placeholder="Search employee or reason…"
+                        style="min-width:240px; flex:1;">
+
                     <select name="status" class="form-control" onchange="this.form.submit()" style="width:auto;">
                         <option value="">All Statuses</option>
                         <option value="pending" {% if status_filter == 'pending' %}selected{% endif %}>Pending</option>
                         <option value="approved" {% if status_filter == 'approved' %}selected{% endif %}>Approved</option>
                         <option value="rejected" {% if status_filter == 'rejected' %}selected{% endif %}>Rejected</option>
                     </select>
+                    <button type="submit" class="btn btn-primary btn-sm">Filter</button>
+                    </div>
                 </form>
             </div>
             <div class="table-container">
                 {% if leaves %}
                 <table class="sortable">
-                    <thead><tr><th>Employee</th><th>Type</th><th>From</th><th>To</th><th>Days</th><th>Status</th><th class="no-sort">Actions</th></tr></thead>
+                    <thead><tr><th>Employee</th><th>Type</th><th>From</th><th>To</th><th>Days</th><th>Balance</th><th>Status</th><th class="no-sort">Actions</th></tr></thead>
                     <tbody>
                         {% for leave in leaves %}
                         <tr>
@@ -41,12 +48,34 @@
                             <td>{{ leave.start_date|date:"d M Y" }}</td>
                             <td>{{ leave.end_date|date:"d M Y" }}</td>
                             <td>{{ leave.days }}</td>
+                            <td>
+                                {% if leave.balance.remaining is not None %}
+                                    {% if leave.days > leave.balance.remaining %}
+                                    <span class="badge badge-danger" title="This request exceeds the remaining entitlement">
+                                        {{ leave.balance.remaining }} of {{ leave.balance.allowance }} left
+                                    </span>
+                                    {% else %}
+                                    <span class="badge badge-secondary">
+                                        {{ leave.balance.remaining }} of {{ leave.balance.allowance }} left
+                                    </span>
+                                    {% endif %}
+                                    <div style="font-size:11px; color:var(--text-secondary);">in {{ leave.start_date|date:"Y" }}</div>
+                                {% else %}
+                                <span style="color:var(--text-secondary);">—</span>
+                                {% endif %}
+                            </td>
                             <td><span class="badge badge-{% if leave.status == 'approved' %}success{% elif leave.status == 'rejected' %}danger{% else %}warning{% endif %}">{{ leave.get_status_display }}</span></td>
                             <td>
                                 {% if leave.status == 'pending' and can_manage_hr %}
                                 <div class="table-actions">
                                     <form method="post" action="{% url 'hr_leave_approve' leave.pk %}" style="display:inline;">
                                         {% csrf_token %}<input type="hidden" name="action" value="approve">
+                                        {% if leave.balance.remaining is not None and leave.days > leave.balance.remaining %}
+                                        {# Over the entitlement. Allowed, but it must be a deliberate act. #}
+                                        <label style="font-size:11px; display:block; color:var(--accent-red);">
+                                            <input type="checkbox" name="confirm_over_balance"> Approve beyond balance
+                                        </label>
+                                        {% endif %}
                                         <button type="submit" class="btn btn-success btn-sm">Approve</button>
                                     </form>
                                     <form method="post" action="{% url 'hr_leave_approve' leave.pk %}" style="display:inline;">

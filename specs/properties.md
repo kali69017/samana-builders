@@ -358,10 +358,16 @@ API (session-authenticated; prefix with `/api`):
 - Evidence on failure: no PriceHistory row on price change.
 
 **PROP-API-07 — `POST /api/plots/<id>/change_status/` (valid + invalid value)**
-- Preconditions: `mgmt`; a plot.
-- Steps: `POST .../change_status/` with `{"status":"booked"}` then `{"status":"bogus"}`.
+- Preconditions: `mgmt`; an `available` plot.
+- Steps: `POST .../change_status/` with `{"status":"reserved"}` then `{"status":"bogus"}`.
 - Expected: 200 for a valid choice; 400 with the choices list for an invalid value. (Transition-validity and audit are covered by PROP-SEC-09.)
 - Evidence on failure: invalid value accepted.
+- Note: the valid-choice probe used to be `{"status":"booked"}`. `booked` and
+  `sold` are now **flow-managed** — assigned by the booking and payment flows,
+  never by hand — so `change_status` refuses them, which is the PROP-SEC-09 fix
+  (a `sold` plot could previously be re-listed as `available` through this
+  endpoint). `available → reserved` exercises the same code path and keeps this
+  scenario measuring choice validation, which is what it is for.
 
 **PROP-API-08 — `GET /api/plots/list/` (public, available-only, capped)**
 - Preconditions: anonymous (no session); ≥21 `available` plots and some `booked`/`sold`.
@@ -386,6 +392,145 @@ API (session-authenticated; prefix with `/api`):
 - Steps: `POST .../set_status/` with `{"status":"completed"}` then `{"status":"pending"}` then `{"status":"bogus"}`.
 - Expected (defect): `completed` sets `completed_date=today`; `completed → pending` succeeds with `completed_date=None` (no guard); `bogus` → 400. No AuditLog is written for any of it.
 - Evidence on failure: `completed_date` not cleared on revert; an AuditLog row appears.
+
+### 2026-12 additions — plot inventory CSV import
+
+> `PROP-HP-11..13`, `PROP-EC-16..20` and `PROP-SEC-12..14` cover the bulk plot importer shipped
+> in the 2026-12 batch: a three-step wizard (upload → preview → confirm) over
+> `properties.PlotImport`, gated `management_or_above`.
+>
+> Routes: `/properties/plots/import/` (upload), `/properties/plots/import/template/` (CSV
+> download), `/properties/plots/import/<pk>/preview/`, `POST
+> /properties/plots/import/<pk>/confirm/`. Entry point is the **⬆ Import Plots (CSV)** button
+> on `/properties/`; there is no sidebar link.
+>
+> **How state is carried between steps — this drives several scenarios.** Step 1 does *not* put
+> rows in the session: it saves the uploaded file on a `PlotImport` row with `status='pending'`
+> and redirects to the preview. **Preview and confirm each re-parse the stored file from disk.**
+> So the preview is advisory, not authoritative, and the confirm cannot be tricked by editing
+> what the preview displayed.
+>
+> Extra fixtures — five CSV files: `valid-3row`, `bad-header` (a column renamed), `dupe`
+> (a `plot_number` that already exists in the target project), `non-numeric` (letters in
+> `price`), `oversize` (2001 rows). Plus a non-CSV file for the extension check.
+
+**PROP-HP-11 — The downloadable template matches the parser's expected columns**
+- **Preconditions**: logged in as `qa_management`.
+- **Steps**: On `/properties/plots/import/` click **Download CSV Template**; open the file.
+- **Expected result**: it downloads as `plot_import_template.csv` and its header row is exactly
+  the 17 expected columns, in order: `plot_number, block, street_number, phase_number,
+  plot_type, size_unit, size_value, price, holding_deposit, development_charge, lease_charge,
+  other_charges, status, is_corner, is_park_facing, facing_direction, description`. The
+  **Expected Columns** card on the page lists the same set.
+- **Evidence on failure**: the template and the parser disagreeing — the one thing a user is
+  guaranteed to rely on. A drifted template produces a file that fails at upload for no visible
+  reason.
+
+**PROP-HP-12 — A valid CSV previews without writing anything**
+- **Preconditions**: `valid-3row` CSV; a bookable project; note the project's current plot count.
+- **Steps**: On `/properties/plots/import/` select the **Project**, choose the file, click
+  **Upload & Preview**.
+- **Expected result**: redirect to `/properties/plots/import/<pk>/preview/`. Stats read
+  **Rows in file** 3, **Ready to import** 3, **Rows with errors** 0, and **Target project** is
+  the chosen one. Each row is badged **OK**. The confirm button reads **Import 3 valid rows**.
+  **The project's plot count is unchanged** — nothing is written at the preview stage.
+- **Evidence on failure**: plots created at upload time, which would make a preview with errors
+  unrecoverable.
+
+**PROP-HP-13 — Confirming the preview creates the plots**
+- **Preconditions**: PROP-HP-12 has run and its preview is open.
+- **Steps**: Click **Import 3 valid rows**; accept the JS confirm (which names the count and
+  the project).
+- **Expected result**: 3 plots now exist in that project with the CSV's values — plot number,
+  block, size, price and every charge field. Prices land on `Plot.price` and the charge columns
+  on `development_charge` / `lease_charge` / `other_charges`, so `total_cost` reflects them.
+  The `PlotImport` row is marked committed, and re-opening its preview URL redirects to
+  `/properties/` with an informational message rather than offering a second import.
+- **Evidence on failure**: a double-import on a page refresh; charge columns dropped so
+  `total_cost` understates the plot and booking validation lets a cheap booking through.
+
+**PROP-EC-16 — A misnamed or missing header column is rejected at upload**
+- **Preconditions**: `bad-header` CSV (e.g. `plot_no` instead of `plot_number`).
+- **Steps**: Upload it.
+- **Expected result**: rejected at the upload step with a message naming the problem; no
+  `PlotImport` row proceeds to a preview. Header matching is case-insensitive and
+  whitespace-trimmed, so `  Plot_Number ` must still be accepted — test that too.
+- **Evidence on failure**: a preview showing 0 valid rows with no explanation of why, which
+  reads as "my file is empty" rather than "the header is wrong".
+
+**PROP-EC-17 — A duplicate plot is flagged, not created**
+- **Preconditions**: the uniqueness key is the **triple** `Plot.unique_together =
+  (project, block, plot_number)` — *not* `plot_number` alone, so the same number in two
+  different blocks of one project is a legitimately distinct plot. Build (a) a CSV row
+  repeating an existing plot's **exact** project + block + number, and (b) a CSV with two
+  identical rows inside the same file.
+- **Steps**: Upload each and open the preview; then confirm.
+- **Expected result**: both are badged **Error** with the CSV row number and a reason;
+  **Ready to import** excludes them; the confirm refuses with *"There are no valid rows to
+  import. Fix the file and re-upload."* and the existing plot is untouched. A row sharing only
+  the `plot_number` with an existing plot, in a **different** block, is correctly **accepted**.
+- **Evidence on failure**: an `IntegrityError` 500 at confirm (the importer checks in-batch
+  duplicates via `seen_keys` but has no explicit existing-row lookup, so the DB constraint is
+  the backstop — confirm that the preview catches it *before* the insert); or the existing plot
+  overwritten, since it may already carry a booking.
+
+**PROP-EC-18 — Non-numeric numeric fields are flagged with their row number**
+- **Preconditions**: `non-numeric` CSV with letters in `price` and in `size_value`.
+- **Steps**: Upload and read the preview.
+- **Expected result**: each bad row is badged **Error**, names the offending column and quotes
+  the CSV **row number** (so the user can find it in a 500-row file). Valid rows in the same
+  file are still importable.
+- **Evidence on failure**: a 500 from a `Decimal` conversion; or an error with no row number.
+
+**PROP-EC-19 — A file above the row cap is rejected**
+- **Preconditions**: `oversize` CSV with 2001 data rows.
+- **Steps**: Upload it.
+- **Expected result**: rejected at upload naming the 2000-row maximum. Also confirm the 5 MB
+  file-size limit (*"The file is larger than 5 MB. Split it up."*), the empty-file message, and
+  that a `.txt`/`.xlsx` file is refused by the `.csv` extension validator.
+- **Evidence on failure**: a 2001-row file accepted and the request timing out mid-import,
+  leaving a partial inventory. (The exact 2000-pass boundary is asserted in Django.)
+
+**PROP-EC-20 — A preview carrying errors cannot be confirmed into a partial mess**
+- **Preconditions**: a CSV with a mix of valid and invalid rows; and a CSV where **every** row
+  is invalid.
+- **Steps**: For the all-invalid file, open the preview. For the mixed file, confirm it.
+- **Expected result**: the all-invalid preview shows the badge **No valid rows — nothing to
+  import** in place of the confirm button. The mixed file imports exactly the valid rows, and
+  the count created equals **Ready to import** from the preview — because confirm re-parses the
+  same stored file, the two cannot diverge.
+- **Evidence on failure**: a confirm button offered with zero valid rows; or the created count
+  not matching the preview.
+
+**PROP-SEC-12 — Import is management-tier**
+- **Preconditions**: `qa_sales`, `qa_accounts`, `qa_hr`.
+- **Steps**: For each, GET `/properties/plots/import/`, GET the template URL, and POST a valid
+  CSV to the upload view.
+- **Expected result**: every one redirects to `/dashboard/` with a permission message; no
+  `PlotImport` row and no plots created. The **⬆ Import Plots (CSV)** button is not rendered for
+  these roles on `/properties/`.
+- **Evidence on failure**: a sales user creating inventory in bulk — plots are the saleable
+  asset and their prices gate booking validation.
+
+**PROP-SEC-13 — Confirm is POST-only**
+- **Preconditions**: a pending `PlotImport` with valid rows; logged in as `qa_management`.
+- **Steps**: GET `/properties/plots/import/<pk>/confirm/`.
+- **Expected result**: **405** (or a redirect) and **no plots created**. Verify the project's
+  plot count before and after.
+- **Evidence on failure**: a GET importing the file — CSRF-able bulk inventory creation from a
+  single crafted link.
+
+**PROP-SEC-14 — One user's import cannot be previewed or confirmed by another**
+- **Preconditions**: a pending `PlotImport` created by `admin`; a second management-tier user.
+- **Steps**: As the second user, open `/properties/plots/import/<pk>/preview/` and POST to its
+  confirm URL. Then try a `<pk>` that does not exist, and one belonging to a completed import.
+- **Expected result**: **record the actual behaviour.** A non-existent pk must 404, not 500. If
+  any management user can confirm another's pending import, decide and record whether that is
+  acceptable (both are management-tier) or an IDOR — the uploaded file may target a project the
+  second user never chose, so the safest expectation is that confirm is restricted to the
+  uploader.
+- **Evidence on failure**: a 500 on an unknown pk; or a completed import re-confirmable,
+  duplicating every plot in it.
 
 ## 4. Data isolation rules
 
@@ -449,4 +594,17 @@ PROP-API-08 GET /api/plots/list/ (public, available-only, capped)
 PROP-API-09 GET /api/price-history/ list + plot filter
 PROP-API-10 GET/POST /api/project-milestones/ omits new fields
 PROP-API-11 POST /api/project-milestones/<id>/set_status/
+PROP-HP-11  Downloadable CSV template matches the parser's expected columns
+PROP-HP-12  A valid CSV previews without writing anything
+PROP-HP-13  Confirming the preview creates the plots
+PROP-EC-16  A misnamed or missing header column is rejected at upload
+PROP-EC-17  A duplicate plot number is flagged, not created
+PROP-EC-18  Non-numeric numeric fields are flagged with their row number
+PROP-EC-19  A file above the row cap is rejected
+PROP-EC-20  A preview carrying errors cannot be confirmed into a partial mess
+PROP-SEC-12 Import is management-tier
+PROP-SEC-13 Confirm is POST-only
+PROP-SEC-14 One user's import cannot be previewed or confirmed by another
 ```
+
+58 scenarios: 13 HP, 20 EC, 14 SEC, 11 API. (47 original + 11 added 2026-12.)

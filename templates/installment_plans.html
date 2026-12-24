@@ -46,7 +46,10 @@
         <div class="card animate-fade-up stagger-2">
             <div class="card-header">
                 <h3>🧾 Available Plan Templates</h3>
-                <span class="badge badge-info">{{ templates|length }} templates</span>
+                <div class="table-actions">
+                    <span class="badge badge-info">{{ templates|length }} templates</span>
+                    <a href="{% url 'plan_templates' %}" class="btn btn-secondary btn-sm">Manage Templates</a>
+                </div>
             </div>
             <div class="table-container">
                 {% if templates %}
@@ -82,7 +85,9 @@
                 <div class="empty-state">
                     <div class="empty-icon">🧾</div>
                     <h3>No Plan Templates</h3>
-                    <p>Plan templates define preset schedules. They are created with each project.</p>
+                    <p>A template is a preset installment schedule for one project, selectable
+                    when a booking is created for a plot in it.</p>
+                    <a href="{% url 'plan_template_create' %}" class="btn btn-primary btn-sm">+ Add Template</a>
                 </div>
                 {% endif %}
             </div>
@@ -129,7 +134,7 @@
                 <div class="empty-state">
                     <div class="empty-icon">📅</div>
                     <h3>No Installment Plans</h3>
-                    <p>Installment plans are generated when a booking is created with a plan template.</p>
+                    <p>Installment plans are generated when a booking is created with a plan template — or build one by hand from a booking’s page.</p>
                 </div>
                 {% endif %}
             </div>

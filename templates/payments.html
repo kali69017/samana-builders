@@ -154,8 +154,8 @@
                             <td>
                                 <div class="table-actions">
                                     <a href="{% url 'payment_detail' payment.pk %}" class="btn btn-info btn-sm" title="View payment details">View</a>
-                                    {% if payment.receipts.all %}
-                                    <a href="{% url 'receipt_detail' payment.receipts.first.pk %}" class="btn btn-secondary btn-sm" title="View receipt" onclick="window.open(this.href,'_blank');return false;">🧾</a>
+                                    {% if payment.current_receipt %}
+                                    <a href="{% url 'receipt_detail' payment.current_receipt.pk %}" class="btn btn-secondary btn-sm" title="View receipt" onclick="window.open(this.href,'_blank');return false;">🧾</a>
                                     {% endif %}
                                 </div>
                             </td>

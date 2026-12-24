@@ -136,7 +136,13 @@ else:
     DATABASES = {
         'default': {
             'ENGINE': 'django.db.backends.sqlite3',
-            'NAME': BASE_DIR / 'db.sqlite3',
+            # Overridable so several dev servers can run side by side, each on
+            # its own copy of the database. Browser suites mutate data (they
+            # create bookings, take payments), so running them in parallel
+            # against one file makes them fight: row counts move under each
+            # other's assertions, and SQLite's single writer serialises them
+            # even with WAL. Unset in normal use — this is the real db.sqlite3.
+            'NAME': os.environ.get('SQLITE_NAME') or (BASE_DIR / 'db.sqlite3'),
             # SQLite only. Keeps short concurrent writes waiting instead of
             # failing immediately, and uses WAL plus IMMEDIATE transactions so
             # readers do not block writers and two writers do not deadlock on
@@ -230,6 +236,21 @@ CORS_ALLOW_CREDENTIALS = True
 MEDIA_URL = '/media/'
 MEDIA_ROOT = BASE_DIR / 'media'
 
+# Uploads that must never be world-readable (employee documents: CNIC scans,
+# contracts, certificates).
+#
+# These are stored OUTSIDE MEDIA_ROOT, and that is the whole mechanism. Caddy
+# maps `/media/*` straight at the media volume with `file_server`, so it answers
+# those requests before Django ever sees them — no view-level gate can protect
+# a file that lives under MEDIA_ROOT. Putting them on a separate root that Caddy
+# has no route to means the only way in is `core.views_protected_media`, which
+# checks permission first.
+#
+# Deployment: `docker-compose.yml` mounts `protected_media:/app/protected_media`
+# on the **web** service only. Do not add it to the caddy service, and do not
+# add a `/protected-media/*` handler to the Caddyfile — either would undo this.
+PROTECTED_MEDIA_ROOT = BASE_DIR / 'protected_media' 
+
 LOGIN_URL = '/login/'
 LOGIN_REDIRECT_URL = '/dashboard/'
 LOGOUT_REDIRECT_URL = '/login/'
@@ -242,6 +263,20 @@ REST_FRAMEWORK = {
     'DEFAULT_PERMISSION_CLASSES': [
         'rest_framework.permissions.IsAuthenticated',
     ],
+    # Throttling is applied per-view (see `ai.api_views.AiApiView`), not
+    # globally — the ERP's own endpoints are backed by the local database and
+    # capping them would just make the app feel broken under normal use.
+    'DEFAULT_THROTTLE_CLASSES': [],
+    'DEFAULT_THROTTLE_RATES': {
+        # The AI endpoints are different: every call is a paid request to
+        # OpenRouter, so an authenticated user (or a loop in a browser tab)
+        # could burn the account's credit with no ceiling at all — there was
+        # no limit of any kind (AI-SEC-07). The cap is deliberately generous
+        # so real use never notices it; it exists to bound the damage, not to
+        # ration the feature.
+        'ai': '60/min',
+        'ai-burst': '600/hour',
+    },
 }
 
 # Notification providers.
@@ -256,8 +291,42 @@ REST_FRAMEWORK = {
 TESTING = sys.argv[1:2] == ['test']
 
 
+#: Escape hatch for the DEBUG guard below. Set ALLOW_OUTBOUND_IN_DEBUG=true only
+#: when you deliberately want a local server to reach a real provider — e.g.
+#: verifying a template against the live WhatsApp API, or confirming SendPK
+#: delivery to your own handset.
+ALLOW_OUTBOUND_IN_DEBUG = os.environ.get(
+    'ALLOW_OUTBOUND_IN_DEBUG', 'False').lower() in ('1', 'true', 'yes')
+
+
 def _provider_enabled(env_var):
+    """Whether an outbound provider (email / SMS / WhatsApp / AI) may send.
+
+    Two guards sit in front of the ``.env`` flag:
+
+    1. ``TESTING`` — a key-carrying ``.env`` can never make ``manage.py test``
+       a real sender. Tests that need a channel live declare it with
+       ``override_settings(SENDPK_ENABLED=True)``.
+    2. ``DEBUG`` — a **development server** must not send either, unless
+       ``ALLOW_OUTBOUND_IN_DEBUG`` says so explicitly.
+
+    Guard 2 exists because guard 1 was not enough. `TESTING` keys off
+    ``sys.argv[1:2] == ['test']``, so it does nothing for ``runserver`` — and
+    the Playwright suites drive a real dev server. Running them against a local
+    ``.env`` holding production credentials put **278 WhatsApp messages**
+    through the Graph API in one afternoon, each with a real ``wamid``, 37 of
+    them to numbers belonging to actual Customer rows. SendPK attempted 351 and
+    was saved only by an expired key and an unwhitelisted IP; the email relay
+    accepted 566. Nothing in the app was wrong — every one of those sends is
+    what the code is supposed to do when a booking is created. The mistake was
+    that a dev server could do it at all.
+
+    The default is therefore "a dev box does not talk to customers", and
+    enabling it is a deliberate, visible act.
+    """
     if TESTING:
+        return False
+    if DEBUG and not ALLOW_OUTBOUND_IN_DEBUG:
         return False
     return os.environ.get(env_var, 'False').lower() in ('1', 'true', 'yes')
 
@@ -347,3 +416,56 @@ OPENROUTER_API_KEY = os.environ.get('OPENROUTER_API_KEY', '')
 OPENROUTER_MODEL = os.environ.get('OPENROUTER_MODEL', 'deepseek/deepseek-v4-flash-0731')
 OPENROUTER_BASE_URL = os.environ.get('OPENROUTER_BASE_URL', 'https://openrouter.ai/api/v1')
 OPENROUTER_REASONING = os.environ.get('OPENROUTER_REASONING', 'True').lower() in ('1', 'true', 'yes')
+
+
+# ─── Logging ──────────────────────────────────────────────────────────────
+# There was no LOGGING block at all, which is not the same as "logs to the
+# console". Django's DEFAULT_LOGGING attaches its `console` handler behind a
+# `require_debug_true` filter and routes `django.request` errors to
+# `mail_admins` behind `require_debug_false`. With DEBUG=False and no ADMINS
+# configured — which is production here — an unhandled 500 was therefore
+# written **nowhere**: not to the console, not to a file, not to email. The
+# traceback simply did not exist outside the dead request.
+#
+# Everything goes to stdout on purpose. In Docker that is what `docker compose
+# logs` reads and what the rotating json-file driver caps (see
+# docker-compose.yml), so this is the one place that is both visible and
+# bounded. Writing to a file inside the container would be neither.
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'formatters': {
+        'standard': {
+            'format': '{asctime} {levelname} {name} {message}',
+            'style': '{',
+        },
+    },
+    'handlers': {
+        'console': {
+            'class': 'logging.StreamHandler',
+            'stream': sys.stdout,
+            'formatter': 'standard',
+        },
+    },
+    'root': {
+        'handlers': ['console'],
+        'level': os.environ.get('DJANGO_LOG_LEVEL', 'INFO'),
+    },
+    'loggers': {
+        # The one that matters: unhandled exceptions and 4xx/5xx responses.
+        # propagate=False so it is not also emitted by root.
+        'django.request': {
+            'handlers': ['console'],
+            'level': 'ERROR',
+            'propagate': False,
+        },
+        # Every SQL statement at DEBUG level. Left at INFO deliberately: this
+        # logger is why a misconfigured log level can quietly turn a busy ERP
+        # into a disk-filling query dump.
+        'django.db.backends': {
+            'handlers': ['console'],
+            'level': 'INFO',
+            'propagate': False,
+        },
+    },
+}

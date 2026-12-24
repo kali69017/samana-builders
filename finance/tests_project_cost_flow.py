@@ -96,11 +96,17 @@ class ProjectCostLedgerPathTest(TestCase):
 
     # ── the UI actually offers the actions ───────────────────────────────
     def test_list_shows_actions_for_pending_cost(self):
-        self._cost()
+        # Use the real pk, not a hardcoded 1. PostgreSQL sequences are not
+        # transactional, so `TestCase`'s per-test rollback does not rewind
+        # them and pks keep climbing across tests; SQLite's sqlite_sequence IS
+        # rolled back, so the first row of every test is pk=1 there. Assuming
+        # pk=1 therefore passes on SQLite and fails on the backend production
+        # actually runs.
+        cost = self._cost()
         self.client.force_login(self.supervisor)
         resp = self.client.get(reverse('finance_project_costs'))
-        self.assertContains(resp, reverse('finance_project_cost_approve', args=[1]))
-        self.assertContains(resp, reverse('finance_project_cost_pay', args=[1]))
+        self.assertContains(resp, reverse('finance_project_cost_approve', args=[cost.pk]))
+        self.assertContains(resp, reverse('finance_project_cost_pay', args=[cost.pk]))
 
     def test_list_hides_pay_once_paid(self):
         cost = self._cost(status='paid')
@@ -118,9 +124,26 @@ class ProjectCostLedgerPathTest(TestCase):
             200)
 
     # ── the REST path ────────────────────────────────────────────────────
+    #
+    # These act as `self.supervisor` (management), not `self.finance`
+    # (accounts). They used `finance` until the API approve/pay actions were
+    # gated on `MANAGEMENT_ROLES` to match their own web twins, which are
+    # `@management_or_above` — see `finance/tests_api_approval_gate.py` and
+    # `IsApprover`.
+    #
+    # The change is deliberate: approving and paying is money leaving the
+    # business, and letting `accounts` do both makes it the maker *and* the
+    # checker. The web views in this very module already refuse it (302 to the
+    # dashboard); only the DRF actions were open, which is the same
+    # "web gated, API not" gap found across payments, refunds and office
+    # expenses. The original tests used `accounts` because it was the handy
+    # finance user, not as a statement that accounts may self-approve.
+    #
+    # `test_api_accounts_cannot_pay` below pins the new boundary, so if this
+    # tightening is ever judged wrong it fails loudly rather than drifting.
     def test_api_pay_posts_voucher(self):
         cost = self._cost(status='approved')
-        self.client.force_login(self.finance)
+        self.client.force_login(self.supervisor)
         resp = self.client.post(f'/api/project-costs/{cost.pk}/pay/')
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(Voucher.objects.filter(
@@ -128,15 +151,36 @@ class ProjectCostLedgerPathTest(TestCase):
 
     def test_api_pay_is_idempotent(self):
         cost = self._cost(status='approved')
-        self.client.force_login(self.finance)
+        self.client.force_login(self.supervisor)
         self.client.post(f'/api/project-costs/{cost.pk}/pay/')
         self.client.post(f'/api/project-costs/{cost.pk}/pay/')
         self.assertEqual(Voucher.objects.filter(
             reference_type='ProjectCost', reference_id=cost.pk).count(), 1)
 
+    def test_api_accounts_cannot_approve_or_pay(self):
+        """The tightening, stated explicitly.
+
+        `accounts` records project costs; management approves and pays them.
+        Both surfaces now agree.
+        """
+        cost = self._cost(status='approved')
+        self.client.force_login(self.finance)
+        self.assertEqual(
+            self.client.post(f'/api/project-costs/{cost.pk}/pay/').status_code, 403)
+        self.assertEqual(
+            self.client.post(f'/api/project-costs/{cost.pk}/approve/').status_code, 403)
+        self.assertFalse(
+            Voucher.objects.filter(reference_type='ProjectCost',
+                                   reference_id=cost.pk).exists())
+
+    def test_api_accounts_can_still_read_and_record(self):
+        """The maker half must survive the tightening."""
+        self.client.force_login(self.finance)
+        self.assertEqual(self.client.get('/api/project-costs/').status_code, 200)
+
     def test_api_approve_on_paid_cost_conflicts(self):
         cost = self._cost(status='paid')
-        self.client.force_login(self.finance)
+        self.client.force_login(self.supervisor)
         resp = self.client.post(f'/api/project-costs/{cost.pk}/approve/')
         # 400 is the house convention for an illegal transition, matching the
         # sibling draft->paid guard (tests/finance/finance.spec.ts FIN-SEC-03).

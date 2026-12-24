@@ -26,6 +26,14 @@ class Project(models.Model):
         ('inactive', 'Inactive'),
     ]
 
+    #: Statuses whose plots may still be booked or reserved. A Completed or
+    #: Inactive project is closed for new sales, so its plots must not appear in
+    #: the booking and reservation pickers. Mirrors the naming of
+    #: ``Plot.CREATABLE_STATUSES``, and formalises the closed-set rule already
+    #: applied by ``properties.forms.get_project_phase_errors``.
+    BOOKABLE_STATUSES = ['coming_soon', 'booking_open', 'under_construction']
+    CLOSED_STATUSES = ['completed', 'inactive']
+
     name = models.CharField(max_length=200)
     description = models.TextField(blank=True)
     location = models.CharField(max_length=200)
@@ -131,7 +139,30 @@ class Plot(models.Model):
     # Statuses a user may set directly on create; booked/sold/cancelled are
     # reserved for the booking/payment flow.
     CREATABLE_STATUSES = ['available', 'on_hold', 'reserved']
-    
+
+    # Statuses only the booking/payment flow may assign. A plot reaches these
+    # through `Booking`/`Payment`, never through a hand-made status change —
+    # which is why the web form refuses to edit a plot once it is in one
+    # (`core.views.plot_edit_view`).
+    FLOW_MANAGED_STATUSES = ['booked', 'sold']
+
+    # Legal targets for a *manual* status change (the `change_status` API
+    # action). The web has no equivalent control: `plot_edit_view` simply
+    # refuses to open a booked or sold plot, so the same shape is expressed
+    # here as "no transition in or out of a flow-managed status".
+    #
+    # Note this is deliberately NOT enforced in `save()` — the booking and
+    # payment flows assign `booked`/`sold`/`available` directly and must stay
+    # free to do so.
+    MANUAL_STATUS_TRANSITIONS = {
+        'available': {'reserved', 'on_hold', 'cancelled'},
+        'reserved': {'available', 'on_hold', 'cancelled'},
+        'on_hold': {'available', 'reserved', 'cancelled'},
+        'cancelled': {'available', 'on_hold'},
+        'booked': set(),
+        'sold': set(),
+    }
+
     plot_number = models.CharField(max_length=50)
     project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name='plots')
     phase = models.ForeignKey(ProjectPhase, on_delete=models.SET_NULL, null=True, blank=True, related_name='plots')
@@ -157,6 +188,36 @@ class Plot(models.Model):
     
     def __str__(self):
         return f"{self.project.name} - {self.plot_number}"
+
+    @classmethod
+    def manual_transition_error(cls, current, target):
+        """Return why `current -> target` is not a legal manual change, or None.
+
+        Same-status is a no-op, not an error: a caller re-asserting the state
+        it already sees should not get a 400.
+        """
+        if current == target:
+            return None
+        allowed = cls.MANUAL_STATUS_TRANSITIONS.get(current, set())
+        if target in allowed:
+            return None
+        labels = dict(cls.STATUS_CHOICES)
+        if current in cls.FLOW_MANAGED_STATUSES:
+            return (
+                f'This plot is {labels.get(current, current)}. Its status is set by '
+                f'the booking and payment flow — cancel or refund the booking '
+                f'instead of changing the plot by hand.'
+            )
+        if target in cls.FLOW_MANAGED_STATUSES:
+            return (
+                f'{labels.get(target, target)} can only be set by the booking and '
+                f'payment flow, not by a direct status change.'
+            )
+        readable = ', '.join(sorted(allowed)) or 'none'
+        return (
+            f'Cannot change a {labels.get(current, current)} plot to '
+            f'{labels.get(target, target)}. Allowed: {readable}.'
+        )
     
     @property
     def total_charges(self):

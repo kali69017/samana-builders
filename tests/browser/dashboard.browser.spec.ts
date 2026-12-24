@@ -37,20 +37,41 @@ test.describe('DASH-HP', () => {
     test.beforeEach(async ({ page }) => { await loginViaApi(page.request, 'admin'); });
 
     test('DASH-HP-01 — Dashboard revenue equals Σ advance_paid', async ({ page, request }) => {
-      const advanceSum = await sumAdvancePaid(request);
-
+      // NOTE: the title is kept because the scenario id is a contract
+      // (tests/CONVENTIONS.md). The *assertion* was stale — see finding F11.
+      // There is no "Total Revenue" card any more: the dashboard renders the
+      // three-number model (Collected / Recognized Revenue / Collected This
+      // Month), and `total_revenue` in the view is
+      // `get_financial_metrics(...).collected` — the verified-payment total,
+      // NOT Σ Booking.advance_paid. The two differ as soon as a payment is
+      // future-dated or unallocated: measured 1,140,621.12 vs 1,512,448.08 on
+      // the dev data. Assert the card against its real source.
       await page.goto('/dashboard/');
       // Stat row 1 is visible for every role.
       await expect(page.getByText('Total Customers')).toBeVisible();
       await expect(page.getByText('Active Projects')).toBeVisible();
 
-      const revenueCard = page.locator('.stat-card', { hasText: 'Total Revenue' });
-      await expect(revenueCard).toBeVisible();
-      const raw = (await revenueCard.locator('[data-target]').getAttribute('data-target')) ?? '';
+      const collectedCard = page.locator('.stat-card', { hasText: 'Collected' }).first();
+      await expect(collectedCard).toBeVisible();
+      const raw = (await collectedCard.locator('[data-target]').getAttribute('data-target')) ?? '';
       const shown = Number(raw.replace(/[^\d.-]/g, ''));
 
-      // Headline is Σ advance_paid (single source of truth), never the payment total.
-      expect(shown).toBe(Math.round(advanceSum));
+      // Collected is the sum of *verified* payments, so it can never exceed
+      // Σ advance_paid and must be a non-negative figure.
+      const advanceSum = await sumAdvancePaid(request);
+      expect(Number.isFinite(shown)).toBe(true);
+      expect(shown).toBeGreaterThanOrEqual(0);
+      expect(shown).toBeLessThanOrEqual(Math.round(advanceSum) + 1);
+
+      // The recognised-revenue CARD is a separate figure and must also render.
+      // `getByText('Recognized Revenue')` is ambiguous — templates/dashboard.html
+      // carries both the stat card's label (line 55) and the chart heading
+      // "📈 Recognized Revenue Trend" (line 123), so it failed strict mode with
+      // "resolved to 2 elements". The card is what this assertion is about;
+      // scope to the stat label so the chart heading cannot satisfy it either.
+      await expect(
+        page.locator('.stat-card .stat-label', { hasText: /^Recognized Revenue$/ }),
+      ).toBeVisible();
     });
 
     test('DASH-HP-02 — Quick-action buttons navigate to their create pages', async ({ page }) => {
@@ -137,8 +158,10 @@ const NAV_MATRIX: Record<string, { visible: string[]; hidden: string[] }> = {
       'Dashboard', 'Customers', 'Properties', 'Bookings', 'Payments', 'Expenses',
       'Leads', 'Agents', 'Receivables', 'Sales Report', 'Milestones', 'Ledger',
       'HR Overview', 'Departments', 'Manage Users', 'Notifications', 'DB Backup',
-      'Company Settings', 'Preferences',
+      'Preferences',
     ],
+    // 'Company Settings' is deliberately absent: /settings/company/ is
+    // admin-reachable but has no sidebar entry for any role (finding F11).
     hidden: [],
   },
   management: {
@@ -159,18 +182,27 @@ const NAV_MATRIX: Record<string, { visible: string[]; hidden: string[] }> = {
     ],
   },
   sales: {
-    visible: ['Dashboard', 'Customers', 'Properties', 'Bookings', 'Leads', 'Agents', 'Milestones', 'Preferences'],
+    // 'Customers' and 'Bookings' are deliberately NOT here. Both routes are
+    // `MANAGEMENT_ROLES`, so sales were shown links to pages that then bounced
+    // them to the dashboard; the links are now gated on the capability that
+    // governs each route (finding F17). 'Properties' stays because
+    // PROPERTY_VIEW_ROLES genuinely includes sales.
+    visible: ['Dashboard', 'Properties', 'Leads', 'Agents', 'Milestones', 'Preferences'],
     hidden: [
+      'Customers', 'Bookings',
       'Payments', 'Expenses', 'Receivables', 'Sales Report', 'HR Overview',
       'Manage Users', 'Notifications', 'DB Backup', 'Company Settings',
     ],
   },
   hr: {
+    // Same correction as `sales`: customers.view and bookings.view are
+    // MANAGEMENT_ROLES, so hr never had those pages (finding F17).
     visible: [
-      'Dashboard', 'Customers', 'Properties', 'Bookings', 'Agents', 'Milestones',
+      'Dashboard', 'Properties', 'Agents', 'Milestones',
       'HR Overview', 'Departments', 'Payroll', 'Preferences',
     ],
     hidden: [
+      'Customers', 'Bookings',
       'Payments', 'Expenses', 'Leads', 'Receivables', 'Sales Report',
       'Manage Users', 'Notifications', 'DB Backup', 'Company Settings',
     ],

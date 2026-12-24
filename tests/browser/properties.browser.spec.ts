@@ -1,6 +1,7 @@
-import { test, expect, APIRequestContext } from '@playwright/test';
+import { test, expect, APIRequestContext, type Page } from '@playwright/test';
 import { loginViaApi, RoleName } from '../helpers/auth';
 import { execFileSync } from 'node:child_process';
+import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 /**
@@ -20,7 +21,28 @@ import * as path from 'node:path';
 // Shared venv (see CLAUDE.md) — the plot charge fields / total_cost can only be
 // read via the ORM, so verification shells out to the fixture helper.
 const PYTHON = 'D:/samana/.venv312/Scripts/python.exe';
-const ORM_SCRIPT = path.join(process.cwd(), 'tests', 'fixtures', 'properties_orm.py');
+
+/**
+ * The Django project root (the directory holding `manage.py`).
+ *
+ * The isolated Playwright instances are driven from inside `pw/NN/`, which owns
+ * a COPY of the tests tree but no Django project — `properties_orm.py` derives
+ * `sys.path` from its own location, so the copy under `pw/NN/tests/fixtures/`
+ * cannot import `samana_erp.settings` at all. Walking up to `manage.py` keeps
+ * the helper pointed at the one real checkout from either working directory.
+ */
+function repoRoot(): string {
+  let dir = process.cwd();
+  for (let i = 0; i < 8; i++) {
+    if (fs.existsSync(path.join(dir, 'manage.py'))) return dir;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return process.cwd();
+}
+const REPO_ROOT = repoRoot();
+const ORM_SCRIPT = path.join(REPO_ROOT, 'tests', 'fixtures', 'properties_orm.py');
 
 /* ── small utilities ─────────────────────────────────────────────────────────── */
 
@@ -47,13 +69,45 @@ async function login(request: APIRequestContext, role: RoleName): Promise<string
   return csrf(request);
 }
 
+/**
+ * The SQLite file the server under test is actually using.
+ *
+ * The ORM helper runs as a separate Python process: `samana_erp/settings.py`
+ * reads `SQLITE_NAME` from the environment and otherwise opens the repo-root
+ * `db.sqlite3`. The isolated Playwright instances (`pw/NN/`) each run their own
+ * dev server against `pw/NN/db.sqlite3`, so without this the helper queried a
+ * DIFFERENT database than the one the test had just written to and every
+ * `orm(...)` call died with `DoesNotExist` — which reads exactly like an
+ * application defect and is not one. Instance NN serves on port 80NN
+ * (deploy/pw_instances.py); port 8000 is the shared default database.
+ */
+function instanceSqliteName(): string | undefined {
+  if (process.env.SQLITE_NAME) return process.env.SQLITE_NAME;
+  // The database always sits next to the config that launched the run:
+  // `playwright.config.ts` + `db.sqlite3` at the repo root for the default
+  // :8000 server, `pw/NN/playwright.config.ts` + `pw/NN/db.sqlite3` for an
+  // isolated instance. (`test.info().project.use` does NOT carry the config's
+  // top-level `use`, so baseURL cannot be read from there.)
+  let configFile = '';
+  try {
+    configFile = test.info().config.configFile ?? '';
+  } catch {
+    return undefined;
+  }
+  if (!configFile) return undefined;
+  const candidate = path.join(path.dirname(configFile), 'db.sqlite3');
+  return fs.existsSync(candidate) ? candidate : undefined;
+}
+
 /** Shell out to the ORM fixture helper (only for fields the web/API don't expose). */
 function orm(args: string[]): Record<string, unknown> {
   const env: Record<string, string | undefined> = { ...process.env };
   delete env.PYTHONPATH;
   env.DJANGO_DEBUG = 'True';
+  const db = instanceSqliteName();
+  if (db) env.SQLITE_NAME = db;
   const out = execFileSync(PYTHON, [ORM_SCRIPT, ...args], {
-    cwd: process.cwd(),
+    cwd: REPO_ROOT,
     env: env as NodeJS.ProcessEnv,
     encoding: 'utf8',
   });
@@ -67,12 +121,42 @@ async function createProject(
   status = 'booking_open',
 ): Promise<number> {
   const res = await request.post('/api/projects/', {
-    data: { name, location: 'QA Location', total_plots: 10, status },
+    data: {
+      // A project needs at least one phase unless its status is `coming_soon`
+      // (properties/serializers.py: "A project must have at least one phase
+      // unless its status is Coming Soon"). These fixtures predate that rule,
+      // which is why every one of them got a 400. The phase mirrors the
+      // project's status so a Completed/Inactive project never carries a
+      // Booking Open phase, which is separately refused. `total_plots` is
+      // derived from the phase sum, so the project-level value is ignored.
+      name, location: 'QA Location', total_plots: 10, status,
+      phases: [{ name: 'P1', phase_number: 1, total_plots: 200, status, price_per_marla: '100' }],
+    },
     headers: { 'X-CSRFToken': token },
   });
   expect(res.status(), `create project ${name}`).toBe(201);
   const body = await res.json();
   return body.id as number;
+}
+
+/**
+ * The id of a project's first phase.
+ *
+ * Plots must name a phase once the project has any — `properties/serializers.py`
+ * answers a bare plot POST with "Select a phase: this project has phases
+ * defined." Giving every fixture project a phase (which a non-coming_soon
+ * project now requires) therefore made every plot fixture a 400 until the plot
+ * names one. This matches the data model: every plot belongs to one phase.
+ */
+async function firstPhaseId(
+  request: APIRequestContext,
+  projectId: number,
+): Promise<number | undefined> {
+  const res = await request.get(`/api/project-phases/?project=${projectId}`);
+  if (!res.ok()) return undefined;
+  const phases = (await res.json()) as Array<{ id: number; project: number }>;
+  const mine = phases.filter((p) => p.project === projectId);
+  return mine.length ? mine[0].id : undefined;
 }
 
 async function createPlot(
@@ -86,15 +170,24 @@ async function createPlot(
   const res = await request.post('/api/plots/', {
     data: {
       project: projectId,
+      phase: await firstPhaseId(request, projectId),
       plot_number: plotNumber,
       size_marla: '10.00',
+      size_unit: 'marla',
+      size_value: '5.00',
       price,
+      // 0 < holding_deposit <= price is required (properties/serializers.py);
+      // it defaults to 0, so omitting it is a 400.
+      holding_deposit: '1000.00',
       plot_type: plotType,
       status: 'available',
     },
     headers: { 'X-CSRFToken': token },
   });
-  expect(res.status(), `create plot ${plotNumber}`).toBe(201);
+  expect(
+    res.status(),
+    `create plot ${plotNumber}: ${(await res.text()).slice(0, 300)}`,
+  ).toBe(201);
   const body = await res.json();
   return body.id as number;
 }
@@ -133,12 +226,30 @@ async function createBooking(
   return body.id as number;
 }
 
+/**
+ * Put a plot into `status` for a fixture.
+ *
+ * `booked` and `sold` are FLOW-MANAGED: the booking and payment flows assign
+ * them, and `change_status` refuses them by hand — being able to set them
+ * manually is what allowed a sold plot to be re-listed as available
+ * (PROP-SEC-09). Fixtures that need a plot already in one of those states
+ * therefore reach past the API with the ORM helper; the remaining statuses
+ * still go through the endpoint, so this keeps exercising it where it applies.
+ */
+const FLOW_MANAGED = new Set(['booked', 'sold']);
+
 async function setPlotStatus(
   request: APIRequestContext,
   token: string,
   plotId: number,
   status: string,
 ): Promise<void> {
+  if (FLOW_MANAGED.has(status)) {
+    orm(['set_plot_status', String(plotId), status]);
+    expect(orm(['get_plot', String(plotId)]).status,
+      `set plot ${plotId} -> ${status}`).toBe(status);
+    return;
+  }
   const res = await request.post(`/api/plots/${plotId}/change_status/`, {
     data: { status },
     headers: { 'X-CSRFToken': token },
@@ -155,7 +266,18 @@ async function findProjectId(request: APIRequestContext, name: string): Promise<
 
 /** Best-effort cleanup — admin can write; ignore the status (404 is fine). */
 async function deleteProject(request: APIRequestContext, token: string, projectId: number): Promise<void> {
-  if (projectId) await request.delete(`/api/projects/${projectId}/`, { headers: { 'X-CSRFToken': token } });
+  if (!projectId) return;
+  // Children first — `DELETE /api/projects/<id>/` now refuses (400) while the
+  // project has plots, instead of cascading them away silently (PROP-SEC-07).
+  const plots = await (await request.get(`/api/plots/?project=${projectId}`)).json();
+  for (const plot of Array.isArray(plots) ? plots : []) {
+    const bookings = await (await request.get(`/api/bookings/?plot=${plot.id}`)).json();
+    for (const booking of Array.isArray(bookings) ? bookings : []) {
+      await request.delete(`/api/bookings/${booking.id}/`, { headers: { 'X-CSRFToken': token } });
+    }
+    await request.delete(`/api/plots/${plot.id}/`, { headers: { 'X-CSRFToken': token } });
+  }
+  await request.delete(`/api/projects/${projectId}/`, { headers: { 'X-CSRFToken': token } });
 }
 
 async function deleteCustomer(request: APIRequestContext, token: string, customerId?: number): Promise<void> {
@@ -163,6 +285,89 @@ async function deleteCustomer(request: APIRequestContext, token: string, custome
 }
 
 /* ── Forms (admin) ──────────────────────────────────────────────────────────── */
+
+/**
+ * Add one phase on the project create/edit form.
+ *
+ * `ProjectPhaseFormSet` is built with `extra=0`, so the page renders **no**
+ * phase rows: the user clicks "+ Add Phase", which clones
+ * `#phase-empty-template` and bumps `phases-TOTAL_FORMS` (the phase number is
+ * auto-assigned by the same script). Without a phase the form is refused —
+ * `properties/forms.py::get_project_phase_errors`, "A project must have at
+ * least one phase unless its status is Coming Soon" — and since the status
+ * field defaults to Booking Open, every web project-create in these suites hit
+ * it. The form then re-renders at the same URL, so the only symptom was
+ * `toHaveURL` timing out, which says nothing about why.
+ */
+async function addPhaseViaUi(
+  page: Page,
+  opts: { name?: string; totalPlots?: string; pricePerMarla?: string } = {},
+): Promise<void> {
+  await page.getByRole('button', { name: '+ Add Phase' }).click();
+  const card = page.locator('[data-phase-form]').last();
+  await card.locator('input[name$="-name"]').fill(opts.name ?? 'Phase 1');
+  await card.locator('input[name$="-total_plots"]').fill(opts.totalPlots ?? '12');
+  // `ProjectPhaseForm` also requires a positive price per marla.
+  await card.locator('input[name$="-price_per_marla"]')
+    .fill(opts.pricePerMarla ?? '150000');
+}
+
+/** Submit a project form and report its own errors when it does not navigate. */
+async function expectProjectFormSubmitted(page: Page, expected: RegExp): Promise<void> {
+  try {
+    await expect(page).toHaveURL(expected);
+  } catch {
+    const errors = await page
+      .locator('.form-error, .alert-error, .errorlist, [role="alert"]')
+      .allTextContents();
+    const detail = errors.map((t) => t.replace(/\s+/g, ' ').trim())
+      .filter(Boolean).join(' | ');
+    throw new Error(
+      `project form did not submit; still at ${page.url()}.
+` +
+      `form errors: ${detail || '(none rendered)'}`);
+  }
+}
+
+/**
+ * Fill the plot form's size (and holding deposit) the way the form now works.
+ *
+ * `size_marla` became a **hidden**, derived input: the visible pair is
+ * `size_unit` + `size_value` (`properties/forms.py::PlotForm`). So
+ * `getByLabel('Size Marla')` resolves to nothing and the test simply hangs for
+ * its full 30s timeout — the reported error is then whatever the `finally`
+ * cleanup raises, which points at the wrong line entirely. `holding_deposit` is
+ * also required and renders with a default of `0`, which the serializer and
+ * form both reject (`0 < deposit <= price`). None of these controls has a `for`
+ * attribute, so they are addressed by name (tests/HEALING.md:27-31).
+ */
+async function fillPlotSizeViaUi(
+  page: Page,
+  sizeValue: string,
+  opts: { holdingDeposit?: string } = {},
+): Promise<void> {
+  await page.locator('select[name="size_unit"]').selectOption('marla');
+  await page.locator('input[name="size_value"]').fill(sizeValue);
+  await page.locator('input[name="holding_deposit"]')
+    .fill(opts.holdingDeposit ?? '1000');
+}
+
+/**
+ * Pick the plot's phase on the create/edit form.
+ *
+ * `PlotForm.clean` refuses a plot whose project has phases but which names
+ * none ("Select a phase: this project has phases defined."), and every fixture
+ * project now has one. The `#id_phase` select starts EMPTY and is repopulated
+ * by `templates/plot_form.html` from `/api/project-phases/?project=…` after the
+ * project changes, so the option cannot be selected until that fetch lands —
+ * hence the wait on the option count rather than an immediate selectOption.
+ */
+async function selectPhaseViaUi(page: Page): Promise<void> {
+  const phase = page.locator('select[name="phase"]');
+  await expect(phase.locator('option')).not.toHaveCount(1);
+  const value = await phase.locator('option[value]:not([value=""])').first().getAttribute('value');
+  await phase.selectOption(value!);
+}
 
 test.describe('Properties — Forms (admin)', () => {
   test.beforeEach(async ({ page }) => { await loginViaApi(page.request, 'admin'); });
@@ -177,9 +382,10 @@ test.describe('Properties — Forms (admin)', () => {
       await page.getByLabel('Name').fill(name);
       await page.getByLabel('Location').fill('QA Location');
       await page.getByLabel('Total Plots').fill('12');
-      await page.getByRole('button', { name: 'Create', exact: true }).click();
+      await addPhaseViaUi(page);
+      await page.getByRole('button', { name: /^(Create|Create Plot|Create Project)$/ }).click();
 
-      await expect(page).toHaveURL(/\/properties\/$/);
+      await expectProjectFormSubmitted(page, /\/properties\/$/);
       await expect(page.getByText(`Project "${name}" created successfully!`)).toBeVisible();
 
       projectId = await findProjectId(request, name);
@@ -199,7 +405,14 @@ test.describe('Properties — Forms (admin)', () => {
       await page.goto(`/properties/project/${projectId}/edit/`);
       await page.getByLabel('Name').fill(`${name}-EDITED`);
       await page.getByLabel('Location').fill('QA Location Updated');
-      await page.getByRole('button', { name: 'Update', exact: true }).click();
+      // The inline phase formset is re-validated on every project save, and
+      // `ProjectPhaseForm.clean_price_per_marla` demands > 0. The DRF
+      // ProjectSerializer does NOT (it only validates the field when supplied),
+      // so the API-created fixture phase carries the model default of 0 and the
+      // edit form refuses to submit until this is filled.
+      await page.locator('[data-phase-form]').first()
+        .locator('input[name$="-price_per_marla"]').fill('150000');
+      await page.getByRole('button', { name: /^(Update|Update Plot|Update Project)$/ }).click();
 
       await expect(page).toHaveURL(/\/properties\/$/);
       const body = await (await request.get(`/api/projects/${projectId}/`)).json();
@@ -256,9 +469,10 @@ test.describe('Properties — Forms (admin)', () => {
       await page.getByRole('link', { name: '+ Add Plot' }).click();
       await page.getByLabel('Plot Number').fill(plotNumber);
       await page.locator('select[name="project"]').selectOption({ label: name });
-      await page.getByLabel('Size Marla').fill('10');
+      await selectPhaseViaUi(page);
+      await fillPlotSizeViaUi(page, '10');
       await page.getByLabel('Price').fill('500000');
-      await page.getByRole('button', { name: 'Create', exact: true }).click();
+      await page.getByRole('button', { name: /^(Create|Create Plot|Create Project)$/ }).click();
 
       await expect(page).toHaveURL(/\/properties\/$/);
       await expect(page.getByText(`Plot ${plotNumber} created successfully!`)).toBeVisible();
@@ -298,7 +512,7 @@ test.describe('Properties — Forms (admin)', () => {
     try {
       await page.goto(`/properties/plot/${plotId}/edit/`);
       await page.getByLabel('Price').fill('600000');
-      await page.getByRole('button', { name: 'Update', exact: true }).click();
+      await page.getByRole('button', { name: /^(Update|Update Plot|Update Project)$/ }).click();
 
       await expect(page).toHaveURL(/\/properties\/$/);
       const body = await (await request.get(`/api/plots/${plotId}/`)).json();
@@ -344,7 +558,7 @@ test.describe('Properties — Forms (admin)', () => {
       await page.getByLabel('Progress Date').fill('2026-02-01');
       await page.locator('select[name="status"]').selectOption({ label: 'In Progress' });
       await page.getByLabel('Order').fill('1');
-      await page.getByRole('button', { name: 'Create', exact: true }).click();
+      await page.getByRole('button', { name: /^(Create|Create Plot|Create Project)$/ }).click();
 
       await expect(page).toHaveURL(/\/projects\/milestones\/$/);
       await expect(page.getByText('Milestone created successfully!')).toBeVisible();
@@ -386,7 +600,7 @@ test.describe('Properties — Forms (admin)', () => {
       await page.goto(`/projects/milestones/${milestoneId}/edit/`);
       await page.getByLabel('Completion Percent').fill('75');
       await page.locator('select[name="status"]').selectOption({ label: 'In Progress' });
-      await page.getByRole('button', { name: 'Update', exact: true }).click();
+      await page.getByRole('button', { name: /^(Update|Update Plot|Update Project)$/ }).click();
 
       await expect(page).toHaveURL(/\/projects\/milestones\/$/);
       const info = orm(['get_milestone', String(milestoneId)]);
@@ -555,13 +769,19 @@ test.describe('Properties — Edge cases (admin)', () => {
       await page.goto('/properties/plot/create/');
       await page.getByLabel('Plot Number').fill(plotNumber);
       await page.locator('select[name="project"]').selectOption({ label: name });
-      await page.getByLabel('Size Marla').fill('10');
+      await selectPhaseViaUi(page);
+      await fillPlotSizeViaUi(page, '10');
       await page.getByLabel('Price').fill('500000');
-      await page.getByRole('button', { name: 'Create', exact: true }).click();
+      await page.getByRole('button', { name: /^(Create|Create Plot|Create Project)$/ }).click();
 
-      // Form re-renders (200, not 500) with the generic error alert.
+      // Form re-renders (200, not 500). `plot_form.html` renders the
+      // `{% form_error_summary form %}` inclusion tag: heading "Please correct
+      // the following:", with the offending field named underneath.
       await expect(page).toHaveURL(/\/properties\/plot\/create\/$/);
-      await expect(page.getByText('Please correct the errors below.')).toBeVisible();
+      await expect(page.getByText('Please correct the following:')).toBeVisible();
+      await expect(
+        page.getByText(/already exists in this project and block/).first(),
+      ).toBeVisible();
 
       const plots = (await (await request.get(`/api/plots/?project=${projectId}`)).json()) as Array<{ plot_number: string }>;
       expect(plots.filter((p) => p.plot_number === plotNumber).length).toBe(1);
@@ -579,13 +799,19 @@ test.describe('Properties — Edge cases (admin)', () => {
       await page.goto('/properties/plot/create/');
       await page.getByLabel('Plot Number').fill(plotNumber);
       await page.locator('select[name="project"]').selectOption({ label: name });
-      await page.getByLabel('Size Marla').fill('10');
+      await selectPhaseViaUi(page);
+      await fillPlotSizeViaUi(page, '10');
       // Note: `clean_price` uses `if price and price <= 0`, so a ZERO price slips
       // through (latent bug) — assert the negative case, which IS rejected.
       await page.getByLabel('Price').fill('-100');
-      await page.getByRole('button', { name: 'Create', exact: true }).click();
+      await page.getByRole('button', { name: /^(Create|Create Plot|Create Project)$/ }).click();
 
-      await expect(page.getByText('Price must be greater than 0')).toBeVisible();
+      // `exact` is required: the page now shows the same sentence three times
+      // (error summary item, the field error, and the longer auto-fill variant
+      // "Price must be greater than 0. It is auto-calculated from the phase…").
+      await expect(
+        page.getByText('Price must be greater than 0', { exact: true }),
+      ).toBeVisible();
 
       const plots = (await (await request.get(`/api/plots/?project=${projectId}`)).json()) as Array<{ plot_number: string }>;
       expect(plots.some((p) => p.plot_number === plotNumber)).toBeFalsy();
@@ -596,19 +822,21 @@ test.describe('Properties — Edge cases (admin)', () => {
 
   test('Empty required fields rejected (browser)', async ({ page }) => {
     await page.goto('/properties/plot/create/');
-    await page.getByRole('button', { name: 'Create', exact: true }).click();
+    await page.getByRole('button', { name: /^(Create|Create Plot|Create Project)$/ }).click();
 
-    // The form re-renders (stays on create) with the generic error alert and
-    // the required inputs still present — nothing was persisted.
+    // The form re-renders (stays on create) with the error summary and the
+    // required inputs still present — nothing was persisted. The summary comes
+    // from `{% form_error_summary form %}`, whose heading is "Please correct
+    // the following:".
     await expect(page).toHaveURL(/\/properties\/plot\/create\/$/);
-    await expect(page.getByText('Please correct the errors below.')).toBeVisible();
+    await expect(page.getByText('Please correct the following:')).toBeVisible();
     await expect(page.getByLabel('Plot Number')).toBeVisible();
   });
 
-  test('PROP-EC-10 — Plot edit on a booked plot re-lists it (RED)', async ({ page, request }) => {
-    // CONFIRMED BUG: plot_edit_view has no status guard (specs/properties.md
-    // PROP-EC-10). Editing a booked plot's status to Available succeeds and
-    // re-lists it, while the booking still references it.
+  test('PROP-EC-10 — Plot edit on a booked plot is refused', async ({ page, request }) => {
+    // Was RED (plot_edit_view had no status guard, specs/properties.md
+    // PROP-EC-10). `core/views.py::plot_edit_view` now refuses `booked`/`sold`
+    // before the form is ever built, so the edit page redirects to the list.
     const token = await login(request, 'admin');
     const name = `PROP-EC10-${uniq()}`;
     const projectId = await createProject(request, token, name);
@@ -617,12 +845,10 @@ test.describe('Properties — Edge cases (admin)', () => {
     await createBooking(request, token, customer.id, plotId, '500000.00', '50000.00');
     try {
       await page.goto(`/properties/plot/${plotId}/edit/`);
-      await page.locator('select[name="status"]').selectOption({ label: 'Available' });
-      await page.getByRole('button', { name: 'Update', exact: true }).click();
       await expect(page).toHaveURL(/\/properties\/$/);
+      await expect(page.getByText(/is Booked and cannot be edited/)).toBeVisible();
 
-      // CORRECT behaviour: a booked plot must stay booked (edit denied or
-      // ignored). The app re-lists it as available -> this assertion is RED.
+      // A booked plot stays booked — there is no form to submit.
       const plot = await (await request.get(`/api/plots/${plotId}/`)).json();
       expect(plot.status).toBe('booked');
     } finally {
@@ -666,67 +892,70 @@ test.describe('Properties — Security', () => {
   test.describe('role gaps (sales UI)', () => {
     test.beforeEach(async ({ page }) => { await loginViaApi(page.request, 'sales'); });
 
-    test('PROP-SEC-02 — sales can create a project (RED)', async ({ page, request }) => {
-      // CONFIRMED BUG: docs/qa/findings-confirmed.md F3 — project_create_view is
-      // @login_required only, so a sales user can create projects.
+    /**
+     * PROP-SEC-02..05 were RED against docs/qa/findings-confirmed.md F3, when
+     * these four views were `@login_required` only. They are now
+     * `@management_or_above` (core/views.py:953, 1076, 1107, 1810), so the GET
+     * is refused before anything renders and the old "fill the form, then check
+     * the URL" shape timed out on the first `fill()` — a pass reported as a
+     * failure. Assert the denial itself.
+     */
+
+    test('PROP-SEC-02 — sales cannot create a project (role gate)', async ({ page, request }) => {
       const token = await login(request, 'admin');
       const name = `PROP-SEC02-${uniq()}`;
       try {
         await page.goto('/properties/project/create/');
-        await page.getByLabel('Name').fill(name);
-        await page.getByLabel('Location').fill('QA Location');
-        await page.getByLabel('Total Plots').fill('5');
-        await page.getByRole('button', { name: 'Create', exact: true }).click();
 
-        // CORRECT behaviour: sales must be denied -> redirect to dashboard.
         await expect(page).toHaveURL(/\/dashboard\/$/);
+        await expect(
+          page.getByText('You do not have permission to access this page.'),
+        ).toBeVisible();
+        expect(await findProjectId(request, name)).toBe(0);
       } finally {
         const id = await findProjectId(request, name);
         await deleteProject(request, token, id);
       }
     });
 
-    test('PROP-SEC-03 — sales can create a plot and set price (RED)', async ({ page, request }) => {
-      // CONFIRMED BUG: docs/qa/findings-confirmed.md F3 — plot_create_view is
-      // @login_required only.
+    test('PROP-SEC-03 — sales cannot create a plot (role gate)', async ({ page, request }) => {
       const token = await login(request, 'admin');
       const name = `PROP-SEC03-${uniq()}`;
       const projectId = await createProject(request, token, name);
       try {
         await page.goto('/properties/plot/create/');
-        await page.getByLabel('Plot Number').fill(`SEC03-${uniq()}`);
-        await page.locator('select[name="project"]').selectOption({ label: name });
-        await page.getByLabel('Size Marla').fill('10');
-        await page.getByLabel('Price').fill('9999999');
-        await page.getByRole('button', { name: 'Create', exact: true }).click();
 
         await expect(page).toHaveURL(/\/dashboard\/$/);
+        await expect(
+          page.getByText('You do not have permission to access this page.'),
+        ).toBeVisible();
+        const plots = (await (await request.get(`/api/plots/?project=${projectId}`)).json()) as unknown[];
+        expect(plots.length).toBe(0);
       } finally {
         await deleteProject(request, token, projectId);
       }
     });
 
-    test('PROP-SEC-04 — sales can edit any plot price/status (RED)', async ({ page, request }) => {
-      // CONFIRMED BUG: docs/qa/findings-confirmed.md F3 — plot_edit_view is
-      // @login_required only (no role or ownership guard).
+    test('PROP-SEC-04 — sales cannot edit a plot price/status (role gate)', async ({ page, request }) => {
       const token = await login(request, 'admin');
       const name = `PROP-SEC04-${uniq()}`;
       const projectId = await createProject(request, token, name);
-      const plotId = await createPlot(request, token, projectId, `SEC04-${uniq()}`);
+      const plotId = await createPlot(request, token, projectId, `SEC04-${uniq()}`, '500000.00');
       try {
         await page.goto(`/properties/plot/${plotId}/edit/`);
-        await page.getByLabel('Price').fill('1234567');
-        await page.getByRole('button', { name: 'Update', exact: true }).click();
 
         await expect(page).toHaveURL(/\/dashboard\/$/);
+        await expect(
+          page.getByText('You do not have permission to access this page.'),
+        ).toBeVisible();
+        const plot = await (await request.get(`/api/plots/${plotId}/`)).json();
+        expect(plot.price).toBe('500000.00');
       } finally {
         await deleteProject(request, token, projectId);
       }
     });
 
-    test('PROP-SEC-05 — sales can create a reservation (RED)', async ({ page, request }) => {
-      // CONFIRMED BUG: docs/qa/findings-confirmed.md F3 — reservation_create_view
-      // is @login_required only.
+    test('PROP-SEC-05 — sales cannot create a reservation (role gate)', async ({ page, request }) => {
       const token = await login(request, 'admin');
       const name = `PROP-SEC05-${uniq()}`;
       const projectId = await createProject(request, token, name);
@@ -734,12 +963,13 @@ test.describe('Properties — Security', () => {
       const customer = await createCustomer(request, token, `QA${uniq()}`);
       try {
         await page.goto('/properties/reserve/');
-        await page.locator('select[name="customer"]').selectOption({ value: String(customer.id) });
-        await page.locator('select[name="plot"]').selectOption({ value: String(plotId) });
-        await page.getByLabel('Token Amount').fill('10000');
-        await page.getByRole('button', { name: /Create Reservation/ }).click();
 
         await expect(page).toHaveURL(/\/dashboard\/$/);
+        await expect(
+          page.getByText('You do not have permission to access this page.'),
+        ).toBeVisible();
+        const plot = await (await request.get(`/api/plots/${plotId}/`)).json();
+        expect(plot.status).toBe('available');
       } finally {
         await deleteProject(request, token, projectId);
         await deleteCustomer(request, token, customer.id);

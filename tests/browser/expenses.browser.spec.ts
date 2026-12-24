@@ -13,13 +13,12 @@
  *   - EXP-SEC-04/05      stored XSS via the receipt FileField (F4)
  *   - EXP-SEC-06         unauthenticated /media/ serving
  *
- * Dev server must run on http://127.0.0.1:8000 with DJANGO_DEBUG=True.
+ * The dev server is whatever `baseURL` the active config points at, with
+ * DJANGO_DEBUG=True.
  */
 import { test, expect, Page } from '@playwright/test';
 import { loginViaApi } from '../helpers/auth';
 import { ledgerRowsFor } from '../helpers/ledger';
-
-const BASE_URL = 'http://127.0.0.1:8000';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
@@ -48,6 +47,17 @@ async function createProject(page: Page, opts: { name?: string; status?: string 
       location: 'QA',
       total_plots: 0,
       status: opts.status ?? 'booking_open',
+      // A project needs at least one phase unless its status is `coming_soon`
+      // (properties/serializers.py: "A project must have at least one phase
+      // unless its status is Coming Soon"). These fixtures predate that rule,
+      // which is why every one of them got a 400. The phase mirrors the
+      // project's status so a Completed/Inactive project never carries a
+      // Booking Open phase, which is separately refused. `total_plots` is
+      // derived from the phase sum, so the project-level value is ignored.
+      phases: [{
+        name: 'P1', phase_number: 1, total_plots: 200,
+        status: opts.status ?? 'booking_open', price_per_marla: '100',
+      }],
     },
     headers: { 'X-CSRFToken': await csrf(page) },
   });
@@ -96,9 +106,27 @@ async function uiCreateExpense(
   await page.getByLabel(/Expense Date/).fill(today());
   await page.getByLabel(/Description/).fill(opts.description);
   await page.getByLabel(/Paid To/).fill('ACME');
+  await fillExpenseAccountsViaUi(page);
   await page.getByRole('button', { name: 'Add Expense' }).click();
   await expect(page).toHaveURL(/\/expenses\/$/);
   return findExpensePk(page, opts.description);
+}
+
+/**
+ * Fill the three account fields `ExpenseForm` requires but this suite never set:
+ * `expense_account`, `paid_from` and `payment_method`. Omitting them makes
+ * `finance.accounting` reject the submit with the **non-field** error "Select an
+ * expense account.", so the page simply re-renders and the only symptom was a
+ * `toHaveURL` timeout. These selects render without a `for` attribute, so they
+ * are reached by name — the exception `tests/HEALING.md:27-31` sanctions.
+ */
+async function fillExpenseAccountsViaUi(page: Page): Promise<void> {
+  // Resolve by id rather than option text: `selectOption`'s `label` must be a
+  // string, so a regex is rejected outright ("expected string, got object").
+  const heads = await expenseAccountHeads(page.request);
+  await page.locator('select[name="payment_method"]').selectOption('cash');
+  await page.locator('select[name="paid_from"]').selectOption(String(heads.cash));
+  await page.locator('select[name="expense_account"]').selectOption(String(heads.expense));
 }
 
 /** Create a project + a pending expense via the UI, returning both ids. */
@@ -132,6 +160,17 @@ test.afterAll(async ({ request }) => {
   // Delete created projects (cascades any remaining expenses).
   for (const id of createdProjectIds) {
     try {
+      // Children first: `DELETE /api/projects/<id>/` now refuses (400)
+      // while the project has plots, rather than cascading them and their
+      // bookings away silently (PROP-SEC-07).
+      const plots = await (await request.get(`/api/plots/?project=${id}`)).json();
+      for (const plot of Array.isArray(plots) ? plots : []) {
+        const bks = await (await request.get(`/api/bookings/?plot=${plot.id}`)).json();
+        for (const bk of Array.isArray(bks) ? bks : []) {
+          await request.delete(`/api/bookings/${bk.id}/`, { headers: header });
+        }
+        await request.delete(`/api/plots/${plot.id}/`, { headers: header });
+      }
       await request.delete(`/api/projects/${id}/`, { headers: header });
     } catch {
       /* already gone */
@@ -142,6 +181,39 @@ test.afterAll(async ({ request }) => {
 // ─────────────────────────────────────────────────────────────────────────────
 // Happy-path flows (UI driven)
 // ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Resolve the account heads `ExpenseForm` requires.
+ *
+ * The form's fields are `['project', 'expense_account', 'paid_from', ...,
+ * 'payment_method', ...]`, but this fixture only ever posted project /
+ * description / amount / type / paid_to / date. `finance.accounting`
+ * then refused it with "Select an expense account." — a **non-field** error, so
+ * the only visible symptom was a 200 where a 302 was expected. The fixture
+ * predates those fields; the app is right.
+ *
+ * Resolved from the live chart of accounts rather than hard-coded ids, which
+ * differ per database: the expense account must be a non-root head under `5`
+ * (`validate_expense_account`), and `paid_from` must be flagged `cash` or
+ * `bank` to match `payment_method` (`validate_cash_bank_account`).
+ */
+let cachedHeads: { expense: number; cash: number } | null = null;
+async function expenseAccountHeads(
+  ctx: APIRequestContext,
+): Promise<{ expense: number; cash: number }> {
+  if (cachedHeads) return cachedHeads;
+  const res = await ctx.get('/api/account-heads/');
+  const heads = (await res.json()) as Array<{
+    id: number; code: string; account_kind: string | null; is_active: boolean;
+  }>;
+  const expense = heads.find(
+    (h) => h.code.startsWith('5.') && h.code.split('.').length >= 3 && h.is_active);
+  const cash = heads.find((h) => h.account_kind === 'cash' && h.is_active);
+  expect(expense, 'an expense account head under 5 must exist').toBeTruthy();
+  expect(cash, 'a cash account head must exist').toBeTruthy();
+  cachedHeads = { expense: expense!.id, cash: cash!.id };
+  return cachedHeads;
+}
 
 test.describe('EXP — browser flows', () => {
   test.beforeEach(async ({ page }) => { await loginViaApi(page.request, 'admin'); });
@@ -243,11 +315,17 @@ test.describe('EXP — edge cases (browser)', () => {
       await page.getByLabel(/Amount/).fill(amount);
       await page.getByLabel(/Expense Date/).fill(today());
       await page.getByLabel(/Description/).fill(description);
+      // Fill the required account fields, otherwise the re-render is caused by
+      // "Select an expense account." and the amount is never reached.
+      await fillExpenseAccountsViaUi(page);
       await page.getByRole('button', { name: 'Add Expense' }).click();
 
       // Re-rendered (no redirect) with the raw DB-constraint non-field error.
+      // The text appears twice (summary + inline), so pin the inline <li>.
       await expect(page).toHaveURL(/\/expenses\/create\/$/);
-      await expect(page.getByText(/expense_amount_positive/)).toBeVisible();
+      await expect(
+        page.getByText('Constraint “expense_amount_positive” is violated.', { exact: true }),
+      ).toBeVisible();
 
       const listHtml = await (await page.request.get('/expenses/')).text();
       expect(listHtml).not.toContain(description);
@@ -267,24 +345,22 @@ test.describe('EXP — edge cases (browser)', () => {
     expect(await getStatus(page, eid)).toBe('approved');
   });
 
-  test('EXP-EC-01 — approve/reject/mark-paid mutate on GET (RED)', async ({ page }) => {
-    // Documented defect (F4): the three views have no request.method guard, so a
-    // plain browser GET performs the mutation. Asserting the SECURE behaviour —
-    // GET must NOT change status — which fails today.
-
+  test('EXP-EC-01 — approve/reject/mark-paid refuse GET (F4 fixed)', async ({ page }) => {
+    // F4 is FIXED: expenses/views.py stamps @require_POST on all three views, so
+    // a GET is 405 and nothing moves. `page.goto()` cannot be used to assert this
+    // — Chromium turns a 405 into net::ERR_HTTP_RESPONSE_CODE_FAILURE — so the
+    // navigation is issued through the page's own request context instead.
     const a = await newPendingExpense(page, 'EXP-EC-01', '6001.00');
     const b = await newPendingExpense(page, 'EXP-EC-01', '6002.00');
     const c = await newPendingExpense(page, 'EXP-EC-01', '6003.00');
 
-    await page.goto(`/expenses/${a.eid}/approve/`);
-    await page.goto(`/expenses/${b.eid}/reject/`);
-    await page.goto(`/expenses/${c.eid}/mark-paid/`);
+    for (const [eid, route] of [[a.eid, 'approve'], [b.eid, 'reject'], [c.eid, 'mark-paid']] as const) {
+      const res = await page.request.get(`/expenses/${eid}/${route}/`, { maxRedirects: 0 });
+      expect(res.status(), route).toBe(405);
+    }
 
-    // CONFIRMED BUG: docs/qa/findings-confirmed.md F4 — GET mutates status.
     expect(await getStatus(page, a.eid)).toBe('pending');
-    // CONFIRMED BUG: docs/qa/findings-confirmed.md F4
     expect(await getStatus(page, b.eid)).toBe('pending');
-    // CONFIRMED BUG: docs/qa/findings-confirmed.md F4
     expect(await getStatus(page, c.eid)).toBe('pending');
   });
 });
@@ -310,11 +386,16 @@ test.describe('EXP — security (browser, RED)', () => {
         `<svg xmlns="http://www.w3.org/2000/svg" onload="alert(document.domain)"><script>fetch('/expenses/')</script></svg>`,
       ),
     });
+    // Without these the submit is refused for a missing expense account, and the
+    // re-render this test asserts would prove nothing about the upload.
+    await fillExpenseAccountsViaUi(page);
     await page.getByRole('button', { name: 'Add Expense' }).click();
 
-    // CONFIRMED BUG: FileField accepts arbitrary content types — the SVG should
-    // be rejected and the form re-rendered.
+    // FIXED: receipt_attachment carries a FileExtensionValidator, so the SVG is
+    // refused by name and the form re-renders with that error.
     await expect(page).toHaveURL(/\/expenses\/create\/$/);
+    // The message renders twice (error summary + inline field error).
+    await expect(page.getByText(/File extension .svg. is not allowed/).first()).toBeVisible();
   });
 
   test('EXP-SEC-05 — HTML receipt upload is rejected (RED)', async ({ page }) => {
@@ -329,14 +410,17 @@ test.describe('EXP — security (browser, RED)', () => {
       mimeType: 'text/html',
       buffer: Buffer.from('<script>alert(document.domain)</script>'),
     });
+    // See EXP-SEC-04: without the account fields the re-render proves nothing.
+    await fillExpenseAccountsViaUi(page);
     await page.getByRole('button', { name: 'Add Expense' }).click();
 
-    // CONFIRMED BUG: FileField accepts arbitrary content types — the HTML should
-    // be rejected and the form re-rendered.
+    // FIXED: the FileExtensionValidator refuses .html.
     await expect(page).toHaveURL(/\/expenses\/create\/$/);
+    // The message renders twice (error summary + inline field error).
+    await expect(page.getByText(/File extension .html. is not allowed/).first()).toBeVisible();
   });
 
-  test('EXP-SEC-06 — unauthenticated /media/ serving (RED)', async ({ page, playwright }) => {
+  test('EXP-SEC-06 — unauthenticated /media/ serving (RED)', async ({ page, playwright, baseURL }) => {
     const project = await createProject(page);
     const description = qa('EXP-SEC-06');
 
@@ -350,6 +434,7 @@ test.describe('EXP — security (browser, RED)', () => {
       mimeType: 'image/png',
       buffer: Buffer.from('invoice'),
     });
+    await fillExpenseAccountsViaUi(page);
     await page.getByRole('button', { name: 'Add Expense' }).click();
     await expect(page).toHaveURL(/\/expenses\/$/);
 
@@ -358,7 +443,9 @@ test.describe('EXP — security (browser, RED)', () => {
     const m = detailHtml.match(/href="(\/media\/[^"]+)"/);
     expect(m).toBeTruthy();
 
-    const anon = await playwright.request.newContext({ baseURL: BASE_URL });
+    // Use the configured baseURL — the hard-coded 127.0.0.1:8000 pointed this
+    // request at a different instance's server.
+    const anon = await playwright.request.newContext({ baseURL });
     const res = await anon.get(m![1], { maxRedirects: 0 });
     await anon.dispose();
 

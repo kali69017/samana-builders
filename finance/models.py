@@ -695,16 +695,19 @@ class Voucher(models.Model):
                 'must unlock it before it can be edited.'
             )
         if not self.voucher_number:
+            # Allocated through `IdSequence` like every other prefixed id
+            # (finding F26). Note the delete-then-reuse path other models had is
+            # *unreachable* here — `delete()` and `VoucherQuerySet.delete()`
+            # both refuse, which is the ledger's real protection. What this
+            # fixes is narrower: the old code keyed on the highest **id** rather
+            # than the highest **suffix**, so vouchers created out of id order
+            # (a data import, a restored backup with explicit pks) could still
+            # collide. `IdSequence` keys on an arbitrary prefix string, so the
+            # voucher type is the prefix and each type counts independently.
+            from core.models import IdSequence
             with transaction.atomic():
-                last = (
-                    Voucher.objects.filter(voucher_type=self.voucher_type)
-                    .select_for_update().order_by('-id').first()
-                )
-                if last:
-                    last_num = int(last.voucher_number.split('-')[1])
-                    self.voucher_number = f'{self.voucher_type}-{str(last_num + 1).zfill(5)}'
-                else:
-                    self.voucher_number = f'{self.voucher_type}-00001'
+                self.voucher_number = IdSequence.allocate(
+                    self.voucher_type, Voucher, 'voucher_number')
         super().save(*args, **kwargs)
         if is_new:
             self._log_event('created', self.created_by)

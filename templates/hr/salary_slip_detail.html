@@ -32,14 +32,14 @@
             <div class="card-header"><h3>Components</h3></div>
             <div class="table-container">
                 <table>
-                    <thead><tr><th>Component</th><th>Type</th><th>Amount</th>{% if can_manage_hr and slip.status == 'draft' %}<th class="no-sort">Action</th>{% endif %}</tr></thead>
+                    <thead><tr><th>Component</th><th>Type</th><th>Amount</th>{% if can_manage_hr and slip.status != 'paid' %}<th class="no-sort">Action</th>{% endif %}</tr></thead>
                     <tbody>
                         {% for item in items %}
                         <tr>
                             <td><strong>{{ item.component.name }}</strong></td>
                             <td><span class="badge badge-{% if item.component.component_type == 'earning' %}success{% else %}warning{% endif %}">{{ item.component.get_component_type_display }}</span></td>
                             <td>Rs. {{ item.amount|floatformat:0 }}</td>
-                            {% if can_manage_hr and slip.status == 'draft' %}
+                            {% if can_manage_hr and slip.status != 'paid' %}
                             <td><form method="post" action="{% url 'hr_salary_slip_remove_item' item.pk %}" onsubmit="return confirm('Remove this item?');">{% csrf_token %}<button type="submit" class="btn btn-danger btn-sm">Remove</button></form></td>
                             {% endif %}
                         </tr>
@@ -51,7 +51,7 @@
             </div>
         </div>
 
-        {% if can_manage_hr and slip.status == 'draft' %}
+        {% if can_manage_hr and slip.status != 'paid' %}
         <div class="card animate-fade-up">
             <div class="card-header"><h3>Add / Edit Component (overtime, bonus, deduction)</h3></div>
             <form method="post" action="{% url 'hr_salary_slip_add_item' slip.pk %}">

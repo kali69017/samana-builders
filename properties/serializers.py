@@ -189,6 +189,14 @@ class ProjectPhaseSerializer(serializers.ModelSerializer):
     id = serializers.IntegerField(required=False)  # writable so nested edits can reference existing phases
     available_plots = serializers.SerializerMethodField()
     is_sold_out = serializers.ReadOnlyField()
+    # The model field carries `default=0`, so ModelSerializer made this
+    # optional and a phase could be created with no price at all. The web form
+    # (`ProjectPhaseForm.clean_price_per_marla`) demands > 0, so such a project
+    # could not then be edited through the UI — the page just re-rendered with
+    # "Price per marla must be greater than 0". Declared explicitly so the two
+    # agree. Partial updates still skip it (DRF drops `required` when
+    # `partial=True`).
+    price_per_marla = serializers.DecimalField(max_digits=15, decimal_places=2)
 
     class Meta:
         model = ProjectPhase
@@ -291,6 +299,19 @@ class ProjectSerializer(serializers.ModelSerializer):
             attrs['total_plots'] = sum(
                 Decimal(str(p.total_plots or 0)) for p in self.instance.phases.all()
             )
+        # A nested phase inside a PATCH escapes the field-level `required`,
+        # because DRF skips required checks on every descendant of a partial
+        # root. A *new* phase (no `id`) must still carry a price, or the
+        # project becomes uneditable through the web form.
+        for ph in attrs.get('phases') or []:
+            if ph.get('id'):
+                continue
+            price = ph.get('price_per_marla')
+            if price is None or price <= 0:
+                raise serializers.ValidationError(
+                    {'phases': 'Each new phase needs a price per marla greater than 0.'}
+                )
+
         seen_numbers = set()
         for ph in phases:
             number = ph.get('phase_number')

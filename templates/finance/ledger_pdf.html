@@ -60,25 +60,32 @@
     <table>
         <thead>
             <tr>
-                <th>Date</th><th>Voucher</th><th>Type</th><th>Account</th><th>Contra Account</th><th>Narration</th>
-                <th class="num">Debit</th><th class="num">Credit</th>{% if report.head %}<th class="num">Ledger balance</th>{% endif %}
+                {% if show.date %}<th>Date</th>{% endif %}
+                {% if show.voucher_number %}<th>Voucher</th>{% endif %}
+                {% if show.voucher_type %}<th>Type</th>{% endif %}
+                {% if show.account %}<th>Account</th>{% endif %}
+                {% if show.contra_accounts %}<th>Contra Account</th>{% endif %}
+                {% if show.narration %}<th>Narration</th>{% endif %}
+                {% if show.debit %}<th class="num">Debit</th>{% endif %}
+                {% if show.credit %}<th class="num">Credit</th>{% endif %}
+                {% if report.head and show.balance %}<th class="num">Ledger balance</th>{% endif %}
             </tr>
         </thead>
         <tbody>
             {% for row in report.rows %}
             <tr>
-                <td>{{ row.date|date:"d M Y" }}</td>
-                <td>{{ row.voucher_number }}</td>
-                <td>{{ row.voucher_type }}</td>
-                <td>{{ row.account.code }} - {{ row.account.name }}</td>
-                <td>{% for contra in row.contra_accounts %}{{ contra.code }} - {{ contra.name }}{% if not forloop.last %}, {% endif %}{% empty %}-{% endfor %}</td>
-                <td>{{ row.narration|default:"-" }}</td>
-                <td class="num">{{ row.debit|floatformat:2 }}</td>
-                <td class="num">{{ row.credit|floatformat:2 }}</td>
-                {% if report.head %}<td class="num">{{ row.balance|floatformat:2 }}</td>{% endif %}
+                {% if show.date %}<td>{{ row.date|date:"d M Y" }}</td>{% endif %}
+                {% if show.voucher_number %}<td>{{ row.voucher_number }}</td>{% endif %}
+                {% if show.voucher_type %}<td>{{ row.voucher_type }}</td>{% endif %}
+                {% if show.account %}<td>{{ row.account.code }} - {{ row.account.name }}</td>{% endif %}
+                {% if show.contra_accounts %}<td>{% for contra in row.contra_accounts %}{{ contra.code }} - {{ contra.name }}{% if not forloop.last %}, {% endif %}{% empty %}-{% endfor %}</td>{% endif %}
+                {% if show.narration %}<td>{{ row.narration|default:"-" }}</td>{% endif %}
+                {% if show.debit %}<td class="num">{{ row.debit|floatformat:2 }}</td>{% endif %}
+                {% if show.credit %}<td class="num">{{ row.credit|floatformat:2 }}</td>{% endif %}
+                {% if report.head and show.balance %}<td class="num">{{ row.balance|floatformat:2 }}</td>{% endif %}
             </tr>
             {% empty %}
-            <tr><td colspan="{% if report.head %}9{% else %}8{% endif %}">No ledger entries.</td></tr>
+            <tr><td colspan="{{ visible_columns|length }}">No ledger entries.</td></tr>
             {% endfor %}
         </tbody>
     </table>

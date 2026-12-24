@@ -27,6 +27,18 @@ def _role_allows(request, roles):
     return user_role_allows(request, roles)
 
 
+def _write_allows(request, view, roles):
+    """Role test plus the registry's write capability, so a revoke binds here.
+
+    Before this, a super-admin who revoked (say) ``users.manage`` closed the web
+    form and left ``POST /api/users/`` open: the write branch passed a different
+    role tuple from the read branch, so ``request_allows`` could not match a
+    capability and degraded to the plain role test.
+    """
+    from core.permissions import api_write_allows
+    return api_write_allows(request, view, roles)
+
+
 class IsAdminOrReadOnly(permissions.BasePermission):
     """Read + write for admin/super_admin only (users, master data)."""
     def has_permission(self, request, view):
@@ -34,7 +46,7 @@ class IsAdminOrReadOnly(permissions.BasePermission):
             return False
         if request.method in permissions.SAFE_METHODS:
             return _role_allows(request, ADMIN_ROLES)
-        return _role_allows(request, ADMIN_ROLES)
+        return _write_allows(request, view, ADMIN_ROLES)
 
 
 class IsAdminOrManagementRead(permissions.BasePermission):
@@ -44,7 +56,7 @@ class IsAdminOrManagementRead(permissions.BasePermission):
             return False
         if request.method in permissions.SAFE_METHODS:
             return _role_allows(request, MANAGEMENT_ROLES)
-        return _role_allows(request, ADMIN_ROLES)
+        return _write_allows(request, view, ADMIN_ROLES)
 
 
 class IsCRMViewer(permissions.BasePermission):
@@ -54,7 +66,7 @@ class IsCRMViewer(permissions.BasePermission):
             return False
         if request.method in permissions.SAFE_METHODS:
             return _role_allows(request, (*MANAGEMENT_ROLES, 'sales'))
-        return _role_allows(request, ADMIN_ROLES)
+        return _write_allows(request, view, ADMIN_ROLES)
 
 
 class IsPaymentsRead(permissions.BasePermission):
@@ -64,7 +76,7 @@ class IsPaymentsRead(permissions.BasePermission):
             return False
         if request.method in permissions.SAFE_METHODS:
             return _role_allows(request, PAYMENTS_ACCESS_ROLES)
-        return _role_allows(request, ADMIN_ROLES)
+        return _write_allows(request, view, ADMIN_ROLES)
 
 
 class IsSuperAdmin(permissions.BasePermission):
@@ -93,15 +105,17 @@ class IsStaffOrAbove(permissions.BasePermission):
 
 
 class IsManagementOrAbove(permissions.BasePermission):
-    """Allow super_admin/admin/management (audit logs, booking state transitions)."""
+    """Allow super_admin/admin/management (audit logs, booking state transitions).
+
+    Funnels through ``user_role_allows`` rather than comparing the role string
+    itself, so revoking ``audit.view`` closes the API as well as the web page.
+    The tuple is ``MANAGEMENT_ROLES``, identical to the capability's, which is
+    what lets ``request_allows`` honour the override instead of degrading.
+    """
     def has_permission(self, request, view):
         if not request.user or not request.user.is_authenticated:
             return False
-        if request.user.is_superuser:
-            return True
-        if hasattr(request.user, 'profile'):
-            return request.user.profile.role in ['super_admin', 'admin', 'management']
-        return False
+        return _role_allows(request, MANAGEMENT_ROLES)
 
 
 class UserViewSet(viewsets.ModelViewSet):

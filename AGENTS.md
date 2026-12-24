@@ -2,27 +2,32 @@
 
 Django 6.0.7 ERP plus corporate website. SQLite for development, PostgreSQL 16 for production. `CLAUDE.md` remains the long-form project context. This file is the current operating guide for agents and operators.
 
-Last updated: 2026-11-22.
+Last updated: 2026-12-04.
 
 ## Production status
 
-The production release is complete.
+The production release is live.
 
 - Production host app directory: `/opt/samana`
 - Remote: `https://github.com/kali69017/samana-builders.git`
 - Branch: `main`
-- Current production release commit: `58408d9`
+- Current production release commit: `f6243b5`
+- Previous release commit with the account-head transaction fix: `b797625`
+- Earlier release commit with maker-checker: `58408d9`
 - Earlier release commit with the legacy finance conversion fix: `7149a83`
 - Postgres container: `samana-db-1`
 - Database name and user: both `samana`
 - Services: `db`, `web`, `worker`, `scheduler`, `caddy`
 - Public site: `https://samanabuilders.com/`
-- Production database was wiped on 2026-11-22. Only the `superadmin` user remains.
+- Production was wiped on 2026-11-22 and has since received live business data.
+- Current production state on 2026-12-04: 5 users, 4 customers, 4 bookings, 13 payments, 18 vouchers, 31 account heads, 104 migrations and 0 expense categories.
 - Production superuser username: `superadmin`. The password is not recorded here.
-- Finance integrity check passed after the wipe with all balances at 0.00.
-- 29 account heads and 103 migrations remain after the wipe.
-- Expense categories are empty after the wipe. Create the real categories in the ERP.
-- Pre-wipe backup: `/root/backups/samana-before-wipe-2026-11-22-134148.dump`, 344K.
+- Finance integrity check passed after the latest deploy with posted debit equal to posted credit and Customer Advances 0.00.
+- Expense categories are still empty. Create the real categories in the ERP.
+- Pre-deploy backups for the latest releases:
+  - `/root/backups/samana-before-account-head-fix-2026-11-23-104349.dump`, 330K.
+  - `/root/backups/samana-before-ledger-contra-2026-11-23-113343.dump`, 331K.
+- The 2026-11-22 wipe backup remains at `/root/backups/samana-before-wipe-2026-11-22-134148.dump`, 344K.
 - The host cron backup is installed and was manually tested.
 
 ## Environment (Windows development)
@@ -57,7 +62,7 @@ D:\samana\.venv312\Scripts\python.exe manage.py process_notification_queue --dry
 D:\samana\.venv312\Scripts\python.exe manage.py retry_failed_notifications --dry-run
 ```
 
-Current full suite: 1,267 tests, OK. Runtime is roughly 15 to 25 minutes depending on disk and WAL state.
+Last full suite before the ledger contra-account change: 1,298 tests, OK. Finance suite after the change: 284 tests, OK. The full suite has not been rerun after the contra-account change. Full runtime is roughly 15 to 25 minutes depending on disk and WAL state.
 
 Default local login: `admin` / `admin123`. Staff land on `/dashboard/`, customers on `/portal/`.
 
@@ -114,7 +119,28 @@ Chart of accounts:
 - Accounts Payable: `2.1.3`, role `payable`.
 - Revenue: `4.1.1`, role `revenue`.
 - The old Fixed Assets head `1.2.5 Advances & Bookings` is removed by data migration.
-- Production has 29 account heads after migration.
+- Production currently has 31 account heads.
+
+### Ledger contra account column
+
+- The ledger report shows a dedicated `Contra Account` column after `Account`.
+- The column is present in the ERP page, the PDF export and the Excel export.
+- For each ledger row, it lists the other account or accounts on the same voucher, excluding the row's own account.
+- Multi-line vouchers show every other account, de-duplicated and sorted by account code.
+- The existing `Account` column and every debit, credit, opening, running and closing balance calculation are unchanged.
+- No schema or migration change.
+- Core logic: `finance/reports.py::build_ledger_report` and `_contra_accounts_by_voucher`.
+- UI: `templates/finance/ledger.html`.
+- PDF: `templates/finance/ledger_pdf.html`.
+- Excel: `finance/views.py::ledger_export_excel_view`.
+- Tests: `finance.tests_reports` and `finance.tests_ui`.
+
+### Account head edits
+
+- `finance/models.py::AccountHead.save` wraps the update path in `transaction.atomic()`.
+- This fixes a PostgreSQL-only 500 from `select_for_update()` running outside a transaction.
+- The failure was reproducible on `/finance/account-heads/<id>/edit/` when saving a normal name change.
+- Regression test: `finance.tests_ui.AccountHeadEditTransactionTests.test_edit_head_name_uses_a_transaction`.
 
 `finance_integrity_check` checks:
 
@@ -270,7 +296,7 @@ Current migration chain includes:
 - `payments/0008`: finance account links.
 - `payments/0009`: idempotency keys.
 
-`makemigrations --check --dry-run` reports no changes as of 2026-11-18.
+`makemigrations --check --dry-run` reports no changes as of 2026-12-04.
 
 ## Data cleanup and wipe scripts
 
@@ -282,8 +308,8 @@ It keeps:
 - `UserProfile` roles.
 - `NotificationPreference`.
 - `django_migrations` and `django_content_type`.
-- The 29 seeded account heads.
-- The seven default expense categories.
+- The seeded account heads present at the time of the wipe.
+- The default expense categories, if present.
 - System role accounts.
 
 It wipes all business data, vouchers, voucher audit logs, `VoucherDeletionLog`, notification logs, sessions, audits and delivery booking rows. It resets `sqlite_sequence` only for wiped tables and runs `PRAGMA foreign_key_check`.
@@ -312,7 +338,20 @@ Production stack:
 
 `web`, `worker` and `scheduler` build the same repository image and use the same `x-app-env` environment.
 
-Release history on 2026-11-23:
+Latest release history on 2026-11-23:
+
+- Release commit: `f6243b5`.
+- Previous commit `b797625` fixed a PostgreSQL-only 500 on account-head edit by wrapping `AccountHead.save` updates in `transaction.atomic()`.
+- `f6243b5` added the ledger `Contra Account` column to the ERP page, PDF export and Excel export. No migration.
+- Pre-deploy backups:
+  - `/root/backups/samana-before-account-head-fix-2026-11-23-104349.dump`, 330K.
+  - `/root/backups/samana-before-ledger-contra-2026-11-23-113343.dump`, 331K.
+- Images rebuilt for `web`, `worker` and `scheduler`; services restarted.
+- `migrate --check` reported no pending migrations.
+- Finance integrity check passed with posted debit equal to posted credit and Customer Advances 0.00.
+- Home page and login page returned HTTP 200.
+
+Earlier release history on 2026-11-23:
 
 - Release commit: `58408d9`.
 - Payment vouchers post only on the transition to verified.
@@ -361,7 +400,9 @@ See `DEPLOY.md` for the full command sequence, rollback commands and server vali
 
 ## Testing and E2E
 
-- Django full suite: 1,267 tests, OK.
+- Last full suite before the ledger contra-account change: 1,298 tests, OK.
+- Finance suite after the ledger contra-account change: 284 tests, OK.
+- The full suite has not been rerun after the contra-account change.
 - Python 3.12 shared venv: `D:\samana\.venv312\Scripts\python.exe`.
 - Playwright uses system Chrome. Do not run `npx playwright install`, the CDN is blocked.
 - Playwright runbook: `RUNBOOK.md`.
@@ -370,6 +411,19 @@ See `DEPLOY.md` for the full command sequence, rollback commands and server vali
 - E2E reports and screenshots are ignored.
 - Release screenshots were stored in `e2e2-report/screenshots` and are not committed.
 - Confirmed bug tests must not be weakened.
+
+## Known transaction gaps
+
+These are concurrency and atomicity risks found in the 2026-12-04 audit. They are not schema issues.
+
+- Refund approval and processing are not fully atomic or locked on every path. Repeated or concurrent approval can change the booking balance more than once, and a refund can be marked processed before its voucher is posted.
+- Expense, office expense and project cost payment save the status before posting the voucher. A failure can leave the source approved or paid without a matching ledger entry.
+- Voucher API create and update are not atomic. A voucher header can be saved without all of its lines.
+- Payment bounce API saves the payment status before updating its receipts.
+- Web booking create does not lock the plot. The API path does. Concurrent web creates can double-book a plot.
+- Booking cancel, confirm, transfer and reopen update the plot and booking in separate steps.
+- ID number generators hold the row lock only while reading the last number. If the caller has no outer transaction, two concurrent creates can collide.
+- `post_source_voucher` checks for an existing voucher outside its atomic block. The unique constraint prevents duplicates, but the losing request can get an error.
 
 ## Known open items
 
@@ -380,6 +434,5 @@ See `DEPLOY.md` for the full command sequence, rollback commands and server vali
 - Manual journals posted directly to Customer Advances can make the integrity check fail by design.
 - SQLite concurrent writes are hardened, but production uses PostgreSQL.
 - Worker logs zero-row polling every 10 seconds.
-- The production database contains only `superadmin`. Create the real company data and open the first admin session.
-- Expense categories are empty after the wipe. Create the categories used by the business.
+- Expense categories are still empty. Create the categories used by the business.
 - The pre-wipe production data is preserved in `/root/backups/samana-before-wipe-2026-11-22-134148.dump`.

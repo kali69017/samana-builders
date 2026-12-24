@@ -1,0 +1,101 @@
+{% extends 'base.html' %}
+{% load static %}
+
+{% block title %}Import Preview - Samana Builders ERP{% endblock %}
+
+{% block content %}
+<div class="app-layout">
+    <div class="sidebar-overlay" onclick="closeSidebar()"></div>
+    {% include 'includes/sidebar.html' %}
+    <main class="main-content">
+        <div class="page-header">
+            <h1>Import Preview</h1>
+            <div class="page-actions">
+                <a href="{% url 'plot_import_upload' %}" class="btn btn-secondary">Cancel &amp; Upload Another</a>
+            </div>
+        </div>
+
+        <div class="stats-grid">
+            <div class="stat-card"><div class="stat-icon">🏗️</div><div class="stat-meta"><div class="stat-value">{{ record.project.name }}</div><div class="stat-label">Target project</div></div></div>
+            <div class="stat-card"><div class="stat-icon">📄</div><div class="stat-meta"><div class="stat-value">{{ parsed.total_count }}</div><div class="stat-label">Rows in file</div></div></div>
+            <div class="stat-card"><div class="stat-icon green">✅</div><div class="stat-meta"><div class="stat-value">{{ parsed.valid_count }}</div><div class="stat-label">Ready to import</div></div></div>
+            <div class="stat-card"><div class="stat-icon red">⚠️</div><div class="stat-meta"><div class="stat-value">{{ parsed.error_count }}</div><div class="stat-label">Rows with errors</div></div></div>
+        </div>
+
+        <div class="alert alert-{% if parsed.error_count %}warning{% else %}info{% endif %}" style="margin-bottom:16px;">
+            <span>{% if parsed.error_count %}⚠️{% else %}ℹ️{% endif %}</span>
+            <span>
+                {% if parsed.error_count %}
+                    {{ parsed.error_count }} row(s) cannot be imported and will be skipped.
+                    Only the {{ parsed.valid_count }} valid row(s) will be created.
+                    Fix the file and re-upload if you need all of them.
+                {% else %}
+                    All {{ parsed.valid_count }} row(s) passed validation.
+                {% endif %}
+                Nothing has been saved yet.
+            </span>
+        </div>
+
+        <div class="card animate-fade-up">
+            <div class="card-header">
+                <h3>Rows</h3>
+                <span class="badge badge-info">{{ parsed.valid_count }} ready · {{ parsed.error_count }} error{{ parsed.error_count|pluralize }}</span>
+            </div>
+            <div class="table-container">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Row</th>
+                            <th>Plot</th>
+                            <th>Block</th>
+                            <th>Phase</th>
+                            <th>Size</th>
+                            <th>Price</th>
+                            <th>Status</th>
+                            <th>Result</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for row in parsed.rows %}
+                        <tr>
+                            <td>{{ row.row_number }}</td>
+                            <td><strong>{{ row.display.plot_number }}</strong></td>
+                            <td>{{ row.display.block }}</td>
+                            <td>{{ row.display.phase }}</td>
+                            <td>{{ row.display.size }}</td>
+                            <td>{{ row.display.price }}</td>
+                            <td>{{ row.display.status }}</td>
+                            <td>
+                                {% if row.ok %}
+                                <span class="badge badge-success">OK</span>
+                                {% else %}
+                                <span class="badge badge-danger">Error</span>
+                                <ul style="margin:6px 0 0 16px; padding:0; font-size:12px;">
+                                    {% for error in row.errors %}<li>{{ error }}</li>{% endfor %}
+                                </ul>
+                                {% endif %}
+                            </td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <div class="card animate-fade-up stagger-1">
+            <div style="padding:20px; display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
+                {% if parsed.valid_count %}
+                <form method="post" action="{% url 'plot_import_confirm' record.pk %}"
+                      onsubmit="return confirm('Create {{ parsed.valid_count }} plot(s) in {{ record.project.name }}? This cannot be undone from here.');">
+                    {% csrf_token %}
+                    <button type="submit" class="btn btn-primary">Import {{ parsed.valid_count }} valid row{{ parsed.valid_count|pluralize }}</button>
+                </form>
+                {% else %}
+                <span class="badge badge-danger">No valid rows — nothing to import</span>
+                {% endif %}
+                <a href="{% url 'plot_import_upload' %}" class="btn btn-secondary">Cancel</a>
+            </div>
+        </div>
+    </main>
+</div>
+{% endblock %}

@@ -5,8 +5,17 @@ earning or deduction; an ``EmployeeSalary`` assigns a monthly value per
 component; a ``PayrollRun`` generates a ``SalarySlip`` per employee whose
 ``SalarySlipItem`` rows carry the actual amounts for that month.
 """
+from django.core.validators import FileExtensionValidator
 from django.db import models
+from core.storage import protected_storage
 from django.contrib.auth.models import User
+
+# Employee documents are scans of identity papers, contracts and certificates.
+# Matching the one existing precedent in this codebase (``Expense.receipt_attachment``),
+# uploads are restricted by extension; the size cap is enforced in the form so
+# the limit can be reported to the user as a validation error.
+EMPLOYEE_DOCUMENT_EXTENSIONS = ['pdf', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'doc', 'docx']
+EMPLOYEE_DOCUMENT_MAX_BYTES = 10 * 1024 * 1024  # 10 MB
 
 
 # Annual per-type leave entitlements in days. HR can adjust these numbers;
@@ -16,6 +25,57 @@ LEAVE_POLICY_ALLOWANCES = {
     'sick': 10,
     'casual': 6,
 }
+
+
+def leave_balance(employee, year=None):
+    """Leave allowance, days used and days remaining per type, for one year.
+
+    Extracted from `my_leave_view`, which was the only place this existed —
+    HR had no way to see an employee's balance anywhere.
+
+    **The year filter is the fix, not a refinement.** The original counted every
+    approved leave in the employee's entire history against an *annual*
+    allowance, so after two years everyone permanently read 0 days remaining.
+    Leave is counted against the year its `start_date` falls in; a request
+    spanning New Year is attributed to the year it began, which is how the
+    approval was framed when it was granted.
+    """
+    from django.db.models import Sum
+    from django.utils import timezone
+
+    # localdate(): on 1 January, a UTC container would still report the old
+    # year for the first five hours of Karachi time, so an employee's fresh
+    # annual entitlement would appear not to have reset yet.
+    year = year or timezone.localdate().year
+    used_by_type = {
+        row['leave_type']: row['total'] or 0
+        for row in employee.leaves.filter(
+            status='approved', start_date__year=year,
+        ).values('leave_type').annotate(total=Sum('days'))
+    }
+    rows = []
+    for value, label in Leave.LEAVE_TYPE_CHOICES:
+        allowance = LEAVE_POLICY_ALLOWANCES.get(value, 0)
+        used = used_by_type.get(value, 0)
+        rows.append({
+            'value': value,
+            'label': label,
+            'allowance': allowance,
+            'used': used,
+            # `unpaid` has no allowance, so "remaining" is meaningless for it;
+            # None renders as a dash rather than a misleading 0.
+            'remaining': max(allowance - used, 0) if allowance else None,
+            'over': allowance and used > allowance,
+        })
+    return rows
+
+
+def annual_leave_remaining(employee, year=None):
+    """Convenience: days of annual leave left this year."""
+    for row in leave_balance(employee, year):
+        if row['value'] == 'annual':
+            return row['remaining'] or 0
+    return 0
 
 
 class Department(models.Model):
@@ -72,6 +132,14 @@ class Employee(models.Model):
     last_name = models.CharField(max_length=100)
     department = models.ForeignKey(Department, on_delete=models.SET_NULL, null=True, blank=True, related_name='employees')
     designation = models.ForeignKey(Designation, on_delete=models.SET_NULL, null=True, blank=True, related_name='employees')
+    # Reporting manager. SET_NULL (not PROTECT) so a manager leaving the company
+    # never blocks the deletion of their own record — the reports simply lose
+    # their manager and can be reassigned.
+    manager = models.ForeignKey(
+        'self', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='direct_reports',
+        help_text='The employee this person reports to.',
+    )
     joining_date = models.DateField()
     cnic = models.CharField(max_length=15, blank=True)
     phone = models.CharField(max_length=20, blank=True)
@@ -83,13 +151,46 @@ class Employee(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
+    def clean(self):
+        """Reject a reporting line that points at itself or forms a cycle.
+
+        Mirrors the parent-cycle guard on ``finance.AccountHead.clean`` — the
+        other self-referential tree in this codebase. There is no depth cap
+        here (an org chart may legitimately be deep); only cycles are refused,
+        because one would make ``management_chain`` loop forever.
+        """
+        from django.core.exceptions import ValidationError
+        super().clean()
+        if not self.manager_id:
+            return
+        if self.pk and self.manager_id == self.pk:
+            raise ValidationError({'manager': 'An employee cannot report to themselves.'})
+        if self.pk:
+            node = self.manager
+            while node is not None:
+                if node.pk == self.pk:
+                    raise ValidationError({
+                        'manager': 'That employee already reports to this one, '
+                                   'directly or indirectly.',
+                    })
+                node = node.manager
+
+    @property
+    def management_chain(self):
+        """This employee's managers, nearest first. Cycle-safe."""
+        chain, seen, node = [], {self.pk}, self.manager
+        while node is not None and node.pk not in seen:
+            chain.append(node)
+            seen.add(node.pk)
+            node = node.manager
+        return chain
+
     def save(self, *args, **kwargs):
         if not self.employee_id:
             from django.db import transaction
+            from core.models import IdSequence
             with transaction.atomic():
-                last = Employee.objects.select_for_update().order_by('-id').first()
-                num = int(last.employee_id.split('-')[1]) + 1 if last else 1
-                self.employee_id = f'EMP-{str(num).zfill(5)}'
+                self.employee_id = IdSequence.allocate('EMP', Employee, 'employee_id')
         super().save(*args, **kwargs)
 
     def delete(self, *args, **kwargs):
@@ -121,13 +222,39 @@ class Employee(models.Model):
 
 
 class EmployeeDocument(models.Model):
+    """A titled file attached to an employee (CNIC scan, contract, degree...).
+
+    Several documents per employee are expected, which is why this is a child
+    model rather than a ``FileField`` on ``Employee`` — the same shape as
+    ``payments.PaymentAttachment``.
+    """
     employee = models.ForeignKey(Employee, on_delete=models.CASCADE, related_name='documents')
     title = models.CharField(max_length=100)
-    file = models.FileField(upload_to='employee_documents/%Y/%m/')
+    file = models.FileField(
+        # Stored outside MEDIA_ROOT: Caddy serves /media/* directly with
+        # file_server, so a document kept there is downloadable by URL with no
+        # login (finding F31b). Reachable only through
+        # `employee_document_download`, which checks permission.
+        storage=protected_storage,
+        upload_to='employee_documents/%Y/%m/',
+        validators=[FileExtensionValidator(EMPLOYEE_DOCUMENT_EXTENSIONS)],
+    )
     uploaded_at = models.DateTimeField(auto_now_add=True)
+    uploaded_by = models.ForeignKey(
+        User, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='employee_documents_uploaded',
+    )
+
+    class Meta:
+        ordering = ['-uploaded_at']
 
     def __str__(self):
         return f"{self.title} - {self.employee.full_name}"
+
+    @property
+    def filename(self):
+        import os
+        return os.path.basename(self.file.name) if self.file else ''
 
 
 class EmployeeSalary(models.Model):
@@ -302,6 +429,48 @@ class Attendance(models.Model):
         ordering = ['-date']
         unique_together = ['employee', 'date']
         indexes = [models.Index(fields=['date', 'status'])]
+
+
+class AttendanceImport(models.Model):
+    """One bulk attendance upload, mirroring `properties.models.PlotImport`.
+
+    The uploaded file is kept on the row rather than in the session because the
+    preview and the confirm step each parse it afresh and must agree; a session
+    copy would diverge the moment the user opened a second tab.
+
+    `records_created` and `records_updated` are tracked separately. Unlike
+    plots, re-marking an attendance day is legitimate and expected — correcting
+    a sheet and re-importing is the normal workflow — so "47 created, 212
+    updated" is the number HR needs to see before confirming, not a single
+    total.
+    """
+
+    STATUS_CHOICES = [
+        ('pending', 'Pending'),
+        ('processing', 'Processing'),
+        ('completed', 'Completed'),
+        ('failed', 'Failed'),
+    ]
+
+    file = models.FileField(upload_to='attendance_imports/%Y/%m/')
+    #: Applied to rows whose `date` cell is blank — the common case of a sheet
+    #: that is "one day's attendance" with the date only in its filename.
+    default_date = models.DateField(null=True, blank=True)
+    uploaded_by = models.ForeignKey(
+        User, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='attendance_imports')
+    uploaded_at = models.DateTimeField(auto_now_add=True)
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending')
+    error_log = models.TextField(blank=True)
+    records_created = models.PositiveIntegerField(default=0)
+    records_updated = models.PositiveIntegerField(default=0)
+    rows_failed = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ['-uploaded_at']
+
+    def __str__(self):
+        return f'Attendance import {self.pk} ({self.get_status_display()})'
 
 
 class Leave(models.Model):

@@ -25,7 +25,6 @@ from .services import (
 )
 
 
-FINANCE_ROLES = ('super_admin', 'admin', 'management', 'accounts')
 HR_ROLES = ('super_admin', 'admin', 'management', 'hr')
 PAYROLL_ROLES = ('super_admin', 'admin', 'management', 'hr', 'accounts')
 
@@ -35,10 +34,84 @@ def _handle(exc):
                     status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
 
-class AssistantView(APIView):
-    """POST /api/ai/assistant/  {"question": "..."}"""
-    permission_classes = [permissions.IsAuthenticated]
+class IsAiUser(permissions.BasePermission):
+    """An authenticated user holding an ERP view role — not merely logged in.
 
+    The AI *page* has been gated on `AI_VIEW_ROLES` since it shipped
+    (`core/views.py`, `@role_required(*AI_VIEW_ROLES)`), but every endpoint
+    behind it was `permissions.IsAuthenticated`. A portal customer **is**
+    authenticated, so the gate on the page protected nothing: the API was
+    reachable directly.
+
+    Verified against a real portal customer (`is_portal_customer` True) with AI
+    switched off — 6 of the 12 endpoints let the request through to the
+    handler, including `/api/ai/health/` returning 200 with
+    `api_key_configured` and the model name, and `/api/ai/assistant/`, which
+    answers from a full business snapshot (revenue, bookings, customers) once
+    AI is enabled. The 400s the others returned were *body* validation, i.e.
+    proof the permission layer had already been passed.
+
+    Only `AI_VIEW_ROLES` is applied here. The finer in-body checks stay exactly
+    as they are — HR endpoints still require `HR_ROLES`, payroll
+    `PAYROLL_ROLES`, and the language write `ADMIN_ROLES`. This closes the
+    "customer reaches staff tooling" hole without guessing at the boundaries
+    between staff roles, which are pinned by their own tests.
+    """
+
+    message = 'Your role does not have access to the AI assistant.'
+
+    def has_permission(self, request, view):
+        from core.permissions import AI_VIEW_ROLES, user_role_allows
+        return bool(user_role_allows(request, AI_VIEW_ROLES))
+
+
+class AiApiView(APIView):
+    """`APIView` + the role gate + this module's error envelope.
+
+    The envelope matters. Every endpoint here documents a single response shape
+    (`{"ok": ..., ...}`) and the in-body `_deny_if_not_in` checks already return
+    `{"ok": false, "error": "Insufficient permissions."}` with a 403. A bare
+    DRF `PermissionDenied` would answer `{"detail": "..."}` instead, so adding
+    the permission class alone changed the contract for existing callers — and
+    `AI-SEC-11` caught exactly that, asserting `ok === false` on a denial.
+
+    Translating the exception here keeps one shape for every refusal, whichever
+    layer produced it.
+    """
+
+    permission_classes = [IsAiUser]
+    #: Every call here costs money at OpenRouter, and there was no ceiling of
+    #: any kind (AI-SEC-07) — one authenticated user, or a loop in a browser
+    #: tab, could burn the account's credit unbounded. Two scopes so a tight
+    #: per-minute cap stops a runaway loop while the hourly one bounds a
+    #: patient caller. Rates live in settings under DEFAULT_THROTTLE_RATES.
+    throttle_scope = 'ai'
+
+    def get_throttles(self):
+        from rest_framework.throttling import ScopedRateThrottle
+
+        class _Burst(ScopedRateThrottle):
+            scope_attr = 'throttle_scope'
+
+            def get_cache_key(self, request, view):
+                # Same identity as the per-minute scope, different bucket.
+                key = super().get_cache_key(request, view)
+                return f'{key}:burst' if key else None
+
+        burst = _Burst()
+        burst.scope = 'ai-burst'
+        return [ScopedRateThrottle(), burst]
+
+    def handle_exception(self, exc):
+        from rest_framework.exceptions import NotAuthenticated, PermissionDenied
+        if isinstance(exc, (PermissionDenied, NotAuthenticated)):
+            return Response({'ok': False, 'error': 'Insufficient permissions.'},
+                            status=status.HTTP_403_FORBIDDEN)
+        return super().handle_exception(exc)
+
+
+class AssistantView(AiApiView):
+    """POST /api/ai/assistant/  {"question": "..."}"""
     def post(self, request):
         question = (request.data.get('question') or '').strip()
         if not question:
@@ -54,10 +127,8 @@ class AssistantView(APIView):
         return Response({'ok': True, 'result': answer})
 
 
-class LeadScoreView(APIView):
+class LeadScoreView(AiApiView):
     """POST /api/ai/lead-score/  {"lead_id": N}"""
-    permission_classes = [permissions.IsAuthenticated]
-
     def post(self, request):
         lead_id = request.data.get('lead_id')
         if not lead_id:
@@ -78,10 +149,8 @@ class LeadScoreView(APIView):
         return Response({'ok': True, 'result': result})
 
 
-class PropertyDescriptionView(APIView):
+class PropertyDescriptionView(AiApiView):
     """POST /api/ai/property-description/  {"plot_id": N}"""
-    permission_classes = [permissions.IsAuthenticated]
-
     def post(self, request):
         plot_id = request.data.get('plot_id')
         if not plot_id:
@@ -102,10 +171,8 @@ class PropertyDescriptionView(APIView):
         return Response({'ok': True, 'result': description})
 
 
-class ReminderDraftView(APIView):
+class ReminderDraftView(AiApiView):
     """POST /api/ai/reminder-draft/  {"installment_id": N}"""
-    permission_classes = [permissions.IsAuthenticated]
-
     def post(self, request):
         installment_id = request.data.get('installment_id')
         if not installment_id:
@@ -128,18 +195,14 @@ class ReminderDraftView(APIView):
         return Response({'ok': True, 'result': message})
 
 
-class InsightsView(APIView):
+class InsightsView(AiApiView):
     """GET /api/ai/insights/?focus=revenue|collections|inventory|hr — finance/management only"""
 
     ALLOWED_FOCUS = ('revenue', 'collections', 'inventory', 'hr')
 
-    permission_classes = [permissions.IsAuthenticated]
-
     def get(self, request):
-        role = get_user_role(request)
-        if request.user.is_superuser:
-            role = 'super_admin'
-        if role not in FINANCE_ROLES:
+        from core.capabilities import has_capability
+        if not has_capability(request, 'ai.insights'):
             return Response({'ok': False, 'error': 'Insufficient permissions.'},
                             status=status.HTTP_403_FORBIDDEN)
         focus = (request.query_params.get('focus') or '').strip().lower()
@@ -156,10 +219,8 @@ class InsightsView(APIView):
         return Response({'ok': True, 'result': insights})
 
 
-class HealthView(APIView):
+class HealthView(AiApiView):
     """GET /api/ai/health/ — is the AI layer configured?"""
-    permission_classes = [permissions.IsAuthenticated]
-
     def get(self, request):
         from django.conf import settings
         return Response({
@@ -169,7 +230,7 @@ class HealthView(APIView):
         })
 
 
-class LanguageView(APIView):
+class LanguageView(AiApiView):
     """GET/POST /api/ai/language/ — global assistant language (admin only).
 
     GET returns the current language; POST {'language': 'english'|'roman_urdu'}
@@ -177,8 +238,6 @@ class LanguageView(APIView):
     """
 
     ALLOWED_LANGUAGES = ('english', 'roman_urdu')
-
-    permission_classes = [permissions.IsAuthenticated]
 
     def _deny(self):
         return Response({'ok': False, 'error': 'Insufficient permissions.'},
@@ -220,10 +279,8 @@ def _deny_if_not_in(request, roles):
     return None
 
 
-class HrAssistantView(APIView):
+class HrAssistantView(AiApiView):
     """POST /api/ai/hr/assistant/  {"question": "..."} — HR staff only"""
-    permission_classes = [permissions.IsAuthenticated]
-
     def post(self, request):
         denied = _deny_if_not_in(request, HR_ROLES)
         if denied:
@@ -242,10 +299,8 @@ class HrAssistantView(APIView):
         return Response({'ok': True, 'result': answer})
 
 
-class LeaveReviewView(APIView):
+class LeaveReviewView(AiApiView):
     """POST /api/ai/hr/leave-review/  {"leave_id": N, "decision": "approve"|"reject"}"""
-    permission_classes = [permissions.IsAuthenticated]
-
     def post(self, request):
         denied = _deny_if_not_in(request, HR_ROLES)
         if denied:
@@ -273,10 +328,8 @@ class LeaveReviewView(APIView):
         return Response({'ok': True, 'result': message})
 
 
-class PayrollInsightsView(APIView):
+class PayrollInsightsView(AiApiView):
     """POST /api/ai/hr/payroll/  {"payroll_run_id": N} — payroll roles only"""
-    permission_classes = [permissions.IsAuthenticated]
-
     def post(self, request):
         denied = _deny_if_not_in(request, PAYROLL_ROLES)
         if denied:
@@ -300,10 +353,8 @@ class PayrollInsightsView(APIView):
         return Response({'ok': True, 'result': result})
 
 
-class AttendanceInsightsView(APIView):
+class AttendanceInsightsView(AiApiView):
     """POST /api/ai/hr/attendance/  {"month": 1-12, "year": 2026} — HR roles only"""
-    permission_classes = [permissions.IsAuthenticated]
-
     def post(self, request):
         denied = _deny_if_not_in(request, HR_ROLES)
         if denied:
@@ -327,10 +378,8 @@ class AttendanceInsightsView(APIView):
         return Response({'ok': True, 'result': result})
 
 
-class JobDescriptionView(APIView):
+class JobDescriptionView(AiApiView):
     """POST /api/ai/hr/job-description/  {"designation": str, "department": str} — HR roles only"""
-    permission_classes = [permissions.IsAuthenticated]
-
     def post(self, request):
         denied = _deny_if_not_in(request, HR_ROLES)
         if denied:

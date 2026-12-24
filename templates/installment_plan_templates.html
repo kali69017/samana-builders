@@ -1,0 +1,109 @@
+{% extends 'base.html' %}
+{% load static %}
+
+{% block title %}Plan Templates - Samana Builders ERP{% endblock %}
+
+{% block content %}
+<div class="app-layout">
+    <div class="sidebar-overlay" onclick="closeSidebar()"></div>
+    {% include 'includes/sidebar.html' %}
+    <main class="main-content">
+        <div class="page-header">
+            <h1>Installment Plan Templates</h1>
+            <div class="page-actions">
+                <a href="{% url 'plan_template_create' %}" class="btn btn-primary btn-sm">+ Add Template</a>
+                <a href="{% url 'installment_plans' %}" class="btn btn-secondary btn-sm">All Plans</a>
+            </div>
+        </div>
+
+        <div class="stats-grid">
+            <div class="stat-card"><div class="stat-icon">🧾</div><div class="stat-meta"><div class="stat-value">{{ templates|length }}</div><div class="stat-label">Templates</div></div></div>
+            <div class="stat-card"><div class="stat-icon green">✅</div><div class="stat-meta"><div class="stat-value">{{ active_count }}</div><div class="stat-label">Active</div></div></div>
+        </div>
+
+        <div class="alert alert-info" style="margin-bottom:16px;">
+            <span>ℹ️</span>
+            <span>
+                A template is a preset schedule for one project. Active templates appear in
+                the plan picker when a booking is created for a plot in that project, and can
+                also be applied to an existing plan. Most values are copied onto the plan at
+                that moment — but the <strong>balloon terms are read live</strong>, so editing
+                them changes what existing plans produce if they are ever regenerated.
+            </span>
+        </div>
+
+        <div class="card animate-fade-up">
+            <div class="card-header">
+                <h3>Templates</h3>
+                <span class="badge badge-info">{{ templates|length }}</span>
+            </div>
+            <div class="table-container">
+                {% if templates %}
+                <table class="sortable">
+                    <thead>
+                        <tr>
+                            <th>Template</th>
+                            <th>Project</th>
+                            <th>Installments</th>
+                            <th>Frequency</th>
+                            <th>Down Payment %</th>
+                            <th>Late Fee / Day</th>
+                            <th>Grace Days</th>
+                            <th>Balloon</th>
+                            <th>In use</th>
+                            <th>Status</th>
+                            <th class="no-sort">Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for t in templates %}
+                        <tr>
+                            <td><strong>{{ t.name }}</strong></td>
+                            <td>{{ t.project.name }}</td>
+                            <td>{{ t.total_installments }}</td>
+                            <td>{{ t.get_frequency_display }}</td>
+                            <td>{{ t.down_payment_percentage }}%</td>
+                            <td>{{ t.late_fee_per_day|floatformat:2 }}</td>
+                            <td>{{ t.grace_period_days }}</td>
+                            <td>
+                                {% if t.has_balloon_payment %}
+                                <span class="badge badge-warning" title="Installment #{{ t.balloon_installment_number }} is multiplied by {{ t.balloon_multiplier }}.">#{{ t.balloon_installment_number }} &times;{{ t.balloon_multiplier }}</span>
+                                {% else %}&mdash;{% endif %}
+                            </td>
+                            <td>{{ t.plans_count }}</td>
+                            <td><span class="badge badge-{% if t.is_active %}success{% else %}secondary{% endif %}">{% if t.is_active %}Active{% else %}Inactive{% endif %}</span></td>
+                            <td>
+                                <div class="table-actions">
+                                    <a href="{% url 'plan_template_edit' t.pk %}" class="btn btn-secondary btn-sm">✏️ Edit</a>
+                                    <form method="post" action="{% url 'plan_template_toggle_active' t.pk %}" style="display:inline;">
+                                        {% csrf_token %}
+                                        <button type="submit" class="btn btn-secondary btn-sm">{% if t.is_active %}Deactivate{% else %}Activate{% endif %}</button>
+                                    </form>
+                                    {% if can_delete %}
+                                        {% if t.plans_count %}
+                                        <button type="button" class="btn btn-danger btn-sm" disabled
+                                                title="{{ t.plans_count }} installment plan(s) still reference this template. Deactivate it instead — deleting it would make them regenerate without their balloon payment.">Delete</button>
+                                        {% else %}
+                                        <a href="{% url 'plan_template_delete' t.pk %}" class="btn btn-danger btn-sm">Delete</a>
+                                        {% endif %}
+                                    {% endif %}
+                                </div>
+                            </td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+                {% else %}
+                <div class="empty-state">
+                    <div class="empty-icon">🧾</div>
+                    <h3>No Plan Templates</h3>
+                    <p>A template is a preset installment schedule for one project — create one
+                    and it becomes selectable when booking a plot in that project.</p>
+                    <a href="{% url 'plan_template_create' %}" class="btn btn-primary btn-sm">+ Add Template</a>
+                </div>
+                {% endif %}
+            </div>
+        </div>
+    </main>
+</div>
+{% endblock %}

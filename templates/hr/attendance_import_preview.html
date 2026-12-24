@@ -1,0 +1,118 @@
+{% extends 'base.html' %}
+{% load static %}
+
+{% block title %}Preview Attendance Import - Samana Builders ERP{% endblock %}
+
+{% block content %}
+<div class="app-layout">
+    <div class="sidebar-overlay" onclick="closeSidebar()"></div>
+    {% include 'includes/sidebar.html' %}
+    <main class="main-content">
+        <div class="page-header">
+            <h1>Preview Attendance Import</h1>
+            <div class="page-actions">
+                <a href="{% url 'hr_attendance_import_upload' %}" class="btn btn-secondary">Upload a different file</a>
+            </div>
+        </div>
+
+        <div class="stats-grid">
+            <div class="stat-card animate-fade-up stagger-1">
+                <div class="stat-icon green">＋</div>
+                <div class="stat-value">{{ parsed.create_count }}</div>
+                <div class="stat-label">Will be created</div>
+            </div>
+            <div class="stat-card animate-fade-up stagger-2">
+                <div class="stat-icon amber">⟳</div>
+                <div class="stat-value">{{ parsed.update_count }}</div>
+                <div class="stat-label">Will overwrite an existing mark</div>
+            </div>
+            <div class="stat-card animate-fade-up stagger-3">
+                <div class="stat-icon red">⚠</div>
+                <div class="stat-value">{{ parsed.invalid_count }}</div>
+                <div class="stat-label">Rejected</div>
+            </div>
+        </div>
+
+        {% if parsed.update_count %}
+        <div class="alert alert-warning" style="margin-bottom:16px;">
+            <span>⚠️</span>
+            <span>
+                <strong>{{ parsed.update_count }} row(s) will replace attendance that is already
+                recorded</strong>, including any marked by hand. The "Replaces" column below shows
+                what each one currently says. Check those before confirming — this is the only
+                part of the import that destroys existing data.
+            </span>
+        </div>
+        {% endif %}
+
+        <div class="card animate-fade-up">
+            <div class="card-header">
+                <h3>Row-by-row</h3>
+                <span class="badge badge-info">{{ parsed.rows|length }} rows read</span>
+            </div>
+            <div class="table-container">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Row</th>
+                            <th>Employee</th>
+                            <th>Date</th>
+                            <th>Status</th>
+                            <th>Will do</th>
+                            <th>Replaces</th>
+                            <th>Problems</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for row in parsed.rows %}
+                        <tr>
+                            <td>{{ row.row_number }}</td>
+                            <td>
+                                {% if row.employee %}{{ row.employee.employee_id }} — {{ row.employee.full_name }}
+                                {% else %}<span style="color:var(--text-secondary);">{{ row.employee_id|default:"—" }}</span>{% endif %}
+                            </td>
+                            <td>{{ row.date|date:"d M Y"|default:"—" }}</td>
+                            <td>{{ row.status|default:"—" }}</td>
+                            <td>
+                                {% if row.action == 'create' %}<span class="badge badge-success">Create</span>
+                                {% elif row.action == 'update' %}<span class="badge badge-warning">Overwrite</span>
+                                {% else %}<span class="badge badge-danger">Skip</span>{% endif %}
+                            </td>
+                            <td>
+                                {% if row.existing_status %}<span class="badge badge-secondary">{{ row.existing_status }}</span>
+                                {% else %}—{% endif %}
+                            </td>
+                            <td>
+                                {% if row.errors %}
+                                <ul style="margin:0; padding-left:18px; color:var(--accent-red); font-size:12px;">
+                                    {% for error in row.errors %}<li>{{ error }}</li>{% endfor %}
+                                </ul>
+                                {% else %}<span style="color:var(--accent-green);">OK</span>{% endif %}
+                            </td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <div class="card animate-fade-up stagger-1">
+            <form method="post" action="{% url 'hr_attendance_import_confirm' record.pk %}">
+                {% csrf_token %}
+                <div class="btn-group">
+                    <button type="submit" class="btn btn-primary" {% if not parsed.valid_count %}disabled{% endif %}>
+                        Import {{ parsed.valid_count }} row(s)
+                    </button>
+                    <a href="{% url 'hr_attendance' %}" class="btn btn-secondary">Cancel</a>
+                </div>
+                {% if not parsed.valid_count %}
+                <div class="form-hint" style="margin-top:8px;">
+                    Every row was rejected, so there is nothing to import. Fix the problems above
+                    and upload the sheet again.
+                </div>
+                {% endif %}
+            </form>
+        </div>
+    </main>
+</div>
+{% endblock %}

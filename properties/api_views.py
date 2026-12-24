@@ -3,6 +3,7 @@ from rest_framework.decorators import api_view, action, permission_classes
 from rest_framework.response import Response
 from rest_framework.permissions import AllowAny
 from django.db import models as db_models
+from django.utils import timezone
 from .models import Project, ProjectPhase, Plot, PriceHistory, PlotFeature, ProjectMilestone
 from .serializers import (
     ProjectSerializer, ProjectPhaseSerializer,
@@ -27,18 +28,23 @@ class IsAdminOrSuperAdmin(permissions.BasePermission):
 
 
 class ReadOnlyForLowerRoles(permissions.BasePermission):
-    """Lower roles can view but not modify."""
+    """Lower roles can view but not modify.
+
+    Reads stay outside the capability system on purpose: the rule is "any
+    authenticated non-portal-customer", which is not a role tuple, so there is
+    nothing for ``request_allows`` to match. Writes are ``MANAGEMENT_ROLES`` and
+    do go through the shared gate, so revoking ``properties.manage`` closes the
+    API as well as the project and plot forms.
+    """
     def has_permission(self, request, view):
         if not request.user or not request.user.is_authenticated:
             return False
         if request.method in permissions.SAFE_METHODS:
             from core.permissions import is_portal_customer
             return not is_portal_customer(request.user)
-        if request.user.is_superuser:
-            return True
-        if hasattr(request.user, 'profile'):
-            return request.user.profile.role in ['super_admin', 'admin', 'management']
-        return False
+        from core.permissions import api_write_allows
+        return api_write_allows(
+            request, view, ('super_admin', 'admin', 'management'))
 
 
 class ProjectViewSet(viewsets.ModelViewSet):
@@ -52,6 +58,25 @@ class ProjectViewSet(viewsets.ModelViewSet):
         if status:
             qs = qs.filter(status=status)
         return qs
+
+    def destroy(self, request, *args, **kwargs):
+        """Refuse to delete a project that still has plots.
+
+        `Plot.project` is CASCADE and `Booking.plot` is CASCADE under it, so a
+        bare DELETE here takes the plots, their bookings, those bookings'
+        payments and the receipts with them. `core.views.project_delete_view`
+        has always refused this; the API simply never grew the guard.
+        """
+        project = self.get_object()
+        plot_count = project.plots.count()
+        if plot_count:
+            return Response(
+                {'error': f'Cannot delete project "{project.name}" — it has {plot_count} '
+                          'plot(s). Delete or move those plots first, or mark the project '
+                          'inactive instead.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return super().destroy(request, *args, **kwargs)
 
 
 class ProjectPhaseViewSet(viewsets.ModelViewSet):
@@ -140,6 +165,25 @@ class PlotViewSet(viewsets.ModelViewSet):
                 change_reason='API update'
             )
     
+    def destroy(self, request, *args, **kwargs):
+        """Refuse to delete a plot that has bookings or reservations.
+
+        `Booking.plot` and `Reservation.plot` are both CASCADE, so deleting a
+        booked plot takes its bookings — and, through them, the payments,
+        allocations and receipts. Mirrors `core.views.plot_delete_view`.
+        """
+        plot = self.get_object()
+        booking_count = plot.bookings.count()
+        reservation_count = plot.reservations.count()
+        if booking_count or reservation_count:
+            return Response(
+                {'error': f'Cannot delete plot {plot.plot_number} — it has '
+                          f'{booking_count} booking(s) and {reservation_count} '
+                          'reservation(s). Mark it inactive instead.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return super().destroy(request, *args, **kwargs)
+
     @action(detail=True, methods=['post'])
     def change_status(self, request, pk=None):
         plot = self.get_object()
@@ -147,9 +191,18 @@ class PlotViewSet(viewsets.ModelViewSet):
         if new_status not in dict(Plot.STATUS_CHOICES):
             return Response({'error': f'Invalid status. Must be one of: {dict(Plot.STATUS_CHOICES).keys()}'},
                            status=status.HTTP_400_BAD_REQUEST)
-        old_status = plot.status
+        # Membership of STATUS_CHOICES was the only test here, so `sold ->
+        # available` silently re-listed a sold plot. The web closes this by
+        # refusing to edit a booked/sold plot at all; express the same rule as
+        # a transition table (Plot.MANUAL_STATUS_TRANSITIONS).
+        transition_error = Plot.manual_transition_error(plot.status, new_status)
+        if transition_error:
+            return Response({'error': transition_error},
+                            status=status.HTTP_400_BAD_REQUEST)
+        if new_status == plot.status:
+            return Response(PlotSerializer(plot).data)
         plot.status = new_status
-        plot.save()
+        plot.save(update_fields=['status', 'updated_at'])
         return Response(PlotSerializer(plot).data)
 
 
@@ -162,7 +215,9 @@ class PlotFeatureViewSet(viewsets.ModelViewSet):
 class PriceHistoryViewSet(viewsets.ReadOnlyModelViewSet):
     queryset = PriceHistory.objects.select_related('plot', 'changed_by').all()
     serializer_class = PriceHistorySerializer
-    permission_classes = [permissions.IsAuthenticated]
+    # Was `IsAuthenticated`, which let a portal customer read every plot's
+    # pricing history. Every other properties ViewSet uses this class.
+    permission_classes = [ReadOnlyForLowerRoles]
     
     def get_queryset(self):
         qs = super().get_queryset()
@@ -203,13 +258,12 @@ class ProjectMilestoneViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['post'])
     def set_status(self, request, pk=None):
-        from datetime import date
         milestone = self.get_object()
         new_status = request.data.get('status')
         if new_status not in dict(ProjectMilestone.STATUS_CHOICES):
             return Response({'error': f'Invalid status. Must be one of {list(dict(ProjectMilestone.STATUS_CHOICES).keys())}'},
                             status=status.HTTP_400_BAD_REQUEST)
         milestone.status = new_status
-        milestone.completed_date = date.today() if new_status == 'completed' else None
+        milestone.completed_date = timezone.localdate() if new_status == 'completed' else None
         milestone.save()
         return Response(ProjectMilestoneSerializer(milestone).data)

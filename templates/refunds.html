@@ -42,12 +42,19 @@
             <div class="card-header">
                 <h3>All Refunds</h3>
                 <form method="get">
+                    <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+                    <input type="text" name="search" value="{{ search }}"
+                        class="form-control" placeholder="Search booking, customer or reason…"
+                        style="min-width:240px; flex:1;">
+
                     <select name="status" class="form-control" onchange="this.form.submit()" style="width:auto;">
                         <option value="">All Statuses</option>
                         {% for key, label in status_choices %}
                         <option value="{{ key }}" {% if status_filter == key %}selected{% endif %}>{{ label }}</option>
                         {% endfor %}
                     </select>
+                    <button type="submit" class="btn btn-primary btn-sm">Filter</button>
+                    </div>
                 </form>
             </div>
             <div class="table-container">
@@ -97,7 +104,13 @@
                             </td>
                             <td>{{ refund.created_at|date:"d M Y" }}</td>
                             <td>
-                                {% if refund.status == 'pending' %}
+                                {% comment %}
+                                PAY-SEC-08: `accounts` can open this page (refunds.view)
+                                but the approve / process routes refuse it, so an ungated
+                                button is an action that always errors. Gate each one on
+                                the capability that governs its own route.
+                                {% endcomment %}
+                                {% if refund.status == 'pending' and 'refunds.approve' in user_capabilities %}
                                 <div class="table-actions">
                                     <form method="post" action="{% url 'refund_approve' refund.pk %}" style="display:inline;">
                                         {% csrf_token %}
@@ -110,7 +123,7 @@
                                         <button type="submit" class="btn btn-danger btn-sm">Reject</button>
                                     </form>
                                 </div>
-                                {% elif refund.status == 'approved' %}
+                                {% elif refund.status == 'approved' and 'refunds.process' in user_capabilities %}
                                 <div class="table-actions">
                                     <form method="post" action="{% url 'refund_process' refund.pk %}" style="display:inline;">
                                         {% csrf_token %}

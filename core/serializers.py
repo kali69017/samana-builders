@@ -27,6 +27,13 @@ class UserSerializer(serializers.ModelSerializer):
 
 
 class UserCreateSerializer(serializers.Serializer):
+    # `POST /api/users/` returned a 201 that did not say which user had been
+    # created: this is a plain Serializer, so only declared fields are rendered
+    # and `id` was not one of them. Any client following up on the new user —
+    # `toggle_active`, a role change, anything — had to re-look it up by
+    # username. Same shape of defect as the customer create serializer
+    # (finding F18) and read-only, so adding it cannot break a caller.
+    id = serializers.IntegerField(read_only=True)
     username = serializers.CharField(max_length=150)
     email = serializers.EmailField()
     password = serializers.CharField(write_only=True)

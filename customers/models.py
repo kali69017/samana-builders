@@ -66,13 +66,9 @@ class Customer(models.Model):
     def save(self, *args, **kwargs):
         if not self.customer_id:
             from django.db import transaction
+            from core.models import IdSequence
             with transaction.atomic():
-                last_customer = Customer.objects.select_for_update().order_by('-id').first()
-                if last_customer:
-                    last_num = int(last_customer.customer_id.split('-')[1])
-                    self.customer_id = f'CUS-{str(last_num + 1).zfill(5)}'
-                else:
-                    self.customer_id = 'CUS-00001'
+                self.customer_id = IdSequence.allocate('CUS', Customer, 'customer_id')
         super().save(*args, **kwargs)
     
     def __str__(self):

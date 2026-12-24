@@ -79,6 +79,23 @@
                 {% csrf_token %}
                 <button type="submit" class="btn btn-danger btn-sm" onclick="return confirm('Reverse this verified payment? This will reduce the booking advance.');">⟲ Reverse Payment</button>
             </form>
+            {% if can_amend_payment %}
+            <a href="{% url 'payment_edit' payment.pk %}" class="btn btn-warning btn-sm"
+               title="Correct this payment: the ledger is reversed and reposted and the receipt is reissued.">✎ Amend Payment</a>
+            {% endif %}
+        </div>
+        {% elif payment.status == 'bounced' or payment.status == 'rejected' or payment.status == 'reversed' %}
+        <div class="card animate-fade-up" style="padding:16px 24px; display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-top:16px;">
+            <strong style="font-size:14px;">This payment is {{ payment.get_status_display|lower }}.</strong>
+            {% if payment.bounce_reason %}
+            <span class="badge badge-warning" title="{{ payment.bounce_reason }}">Reason recorded</span>
+            {% endif %}
+            {% if can_manage_users %}
+            <a href="{% url 'payment_edit' payment.pk %}" class="btn btn-warning btn-sm"
+               title="Correct this payment's details. It is not posted to the ledger, so editing it has no accounting effect.">✎ Edit Payment</a>
+            {% else %}
+            <span class="muted" style="font-size:13px;">Only an administrator can correct a {{ payment.get_status_display|lower }} payment.</span>
+            {% endif %}
         </div>
         {% endif %}
 
@@ -301,7 +318,7 @@
                     <div class="card-header"><h3>🧾 Receipt</h3></div>
                     <div class="detail-grid" style="border:none; padding:16px;">
                         {% if payment.receipt_generated %}
-                        {% with receipt=payment.receipts.first %}
+                        {% with receipt=payment.current_receipt %}
                         {% if receipt %}
                         <div class="detail-item">
                             <div class="detail-label">Receipt Number</div>

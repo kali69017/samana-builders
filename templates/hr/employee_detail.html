@@ -24,6 +24,7 @@
                 <div class="detail-item"><div class="detail-label">Employee ID</div><div class="detail-value">{{ employee.employee_id }}</div></div>
                 <div class="detail-item"><div class="detail-label">Department</div><div class="detail-value">{{ employee.department.name|default:"-" }}</div></div>
                 <div class="detail-item"><div class="detail-label">Designation</div><div class="detail-value">{{ employee.designation.title|default:"-" }}</div></div>
+                <div class="detail-item"><div class="detail-label">Reports To</div><div class="detail-value">{% if employee.manager %}<a href="{% url 'hr_employee_detail' employee.manager.pk %}">{{ employee.manager.full_name }}</a>{% else %}-{% endif %}</div></div>
                 <div class="detail-item"><div class="detail-label">Status</div><div class="detail-value"><span class="badge badge-{% if employee.status == 'active' %}success{% elif employee.status == 'on_leave' %}warning{% else %}danger{% endif %}">{{ employee.get_status_display }}</span></div></div>
             </div>
             <div class="card">
@@ -35,6 +36,35 @@
             <div class="card">
                 <div class="detail-item"><div class="detail-label">Monthly Gross</div><div class="detail-value" style="color:var(--accent-green);">Rs. {{ monthly_gross|floatformat:0 }}</div></div>
                 <div class="detail-item"><div class="detail-label">Salary Slips</div><div class="detail-value">{{ slips|length }}</div></div>
+                <div class="detail-item"><div class="detail-label">Direct Reports</div><div class="detail-value">{{ direct_reports|length }}</div></div>
+            </div>
+        </div>
+
+        <div class="card animate-fade-up">
+            <div class="card-header">
+                <h3>Leave Balance — {% now "Y" %}</h3>
+            </div>
+            <div class="table-container">
+                <table>
+                    <thead><tr><th>Type</th><th>Allowance</th><th>Used</th><th>Remaining</th></tr></thead>
+                    <tbody>
+                        {% for row in leave_balance_rows %}
+                        <tr>
+                            <td>{{ row.label }}</td>
+                            <td>{% if row.allowance %}{{ row.allowance }} days{% else %}<span style="color:var(--text-secondary);">No limit</span>{% endif %}</td>
+                            <td>{{ row.used }}</td>
+                            <td>
+                                {% if row.remaining is None %}
+                                <span style="color:var(--text-secondary);">—</span>
+                                {% else %}
+                                <strong style="color:{% if row.remaining == 0 %}var(--accent-red){% else %}var(--accent-green){% endif %};">{{ row.remaining }} days</strong>
+                                {% endif %}
+                                {% if row.over %}<span class="badge badge-danger">Over</span>{% endif %}
+                            </td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
             </div>
         </div>
 
@@ -56,7 +86,12 @@
                             <td><span class="badge badge-{% if es.component.component_type == 'earning' %}success{% else %}warning{% endif %}">{{ es.component.get_component_type_display }}</span></td>
                             <td>Rs. {{ es.amount|floatformat:0 }}</td>
                             {% if can_manage_hr %}
-                            <td><form method="post" action="{% url 'hr_employee_salary_delete' es.pk %}" onsubmit="return confirm('Remove this component?');">{% csrf_token %}<button type="submit" class="btn btn-danger btn-sm">Remove</button></form></td>
+                            <td>
+                                <div class="table-actions">
+                                    <a href="{% url 'hr_employee_salary_edit' es.pk %}" class="btn btn-secondary btn-sm" title="Change this amount">✏️ Edit</a>
+                                    <form method="post" action="{% url 'hr_employee_salary_delete' es.pk %}" onsubmit="return confirm('Remove this component?');" style="display:inline;">{% csrf_token %}<button type="submit" class="btn btn-danger btn-sm">Remove</button></form>
+                                </div>
+                            </td>
                             {% endif %}
                         </tr>
                         {% endfor %}
@@ -64,6 +99,49 @@
                 </table>
                 {% else %}
                 <div class="empty-state"><div class="empty-icon">📊</div><h3>No Salary Structure</h3><p>Add salary components to define this employee's monthly pay.</p></div>
+                {% endif %}
+            </div>
+        </div>
+
+        <div class="card animate-fade-up">
+            <div class="card-header">
+                <h3>Documents</h3>
+            </div>
+            {% if can_manage_hr %}
+            <form method="post" action="{% url 'hr_employee_document_upload' employee.pk %}"
+                  enctype="multipart/form-data" class="filters" style="align-items:flex-end;">
+                {% csrf_token %}
+                <div class="filter-group">
+                    <label for="{{ document_form.title.id_for_label }}">Title</label>
+                    {{ document_form.title }}
+                </div>
+                <div class="filter-group">
+                    <label for="{{ document_form.documents.id_for_label }}">File(s)</label>
+                    {{ document_form.documents }}
+                </div>
+                <button type="submit" class="btn btn-primary btn-sm">Upload</button>
+            </form>
+            {% endif %}
+            <div class="table-container">
+                {% if documents %}
+                <table>
+                    <thead><tr><th>Title</th><th>File</th><th>Uploaded</th><th>By</th>{% if can_manage_hr %}<th class="no-sort">Action</th>{% endif %}</tr></thead>
+                    <tbody>
+                        {% for doc in documents %}
+                        <tr>
+                            <td><strong>{{ doc.title }}</strong></td>
+                            <td><a href="{% url 'employee_document_download' doc.pk %}">{{ doc.filename }}</a></td>
+                            <td>{{ doc.uploaded_at|date:"d M Y" }}</td>
+                            <td>{% if doc.uploaded_by %}{{ doc.uploaded_by.get_full_name|default:doc.uploaded_by.username }}{% else %}-{% endif %}</td>
+                            {% if can_manage_hr %}
+                            <td><form method="post" action="{% url 'hr_employee_document_delete' doc.pk %}" onsubmit="return confirm('Delete this document? The file is removed permanently.');">{% csrf_token %}<button type="submit" class="btn btn-danger btn-sm">Delete</button></form></td>
+                            {% endif %}
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+                {% else %}
+                <div class="empty-state"><div class="empty-icon">📄</div><h3>No Documents</h3><p>Attach CNIC scans, the signed contract or certificates.</p></div>
                 {% endif %}
             </div>
         </div>

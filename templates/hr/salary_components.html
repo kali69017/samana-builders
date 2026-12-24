@@ -20,13 +20,26 @@
             <div class="table-container">
                 {% if components %}
                 <table class="sortable">
-                    <thead><tr><th>Name</th><th>Type</th><th>Status</th></tr></thead>
+                    <thead><tr><th>Name</th><th>Type</th><th>Status</th><th>In use</th>{% if can_manage_hr %}<th class="no-sort">Actions</th>{% endif %}</tr></thead>
                     <tbody>
                         {% for comp in components %}
                         <tr>
                             <td><strong>{{ comp.name }}</strong></td>
                             <td><span class="badge badge-{% if comp.component_type == 'earning' %}success{% else %}warning{% endif %}">{{ comp.get_component_type_display }}</span></td>
                             <td><span class="badge badge-{% if comp.is_active %}success{% else %}secondary{% endif %}">{% if comp.is_active %}Active{% else %}Inactive{% endif %}</span></td>
+                            <td>{{ comp.usage_count }}</td>
+                            {% if can_manage_hr %}
+                            <td>
+                                <div class="table-actions">
+                                    <a href="{% url 'hr_salary_component_edit' comp.pk %}" class="btn btn-secondary btn-sm">✏️ Edit</a>
+                                    {% if comp.usage_count %}
+                                    <span class="badge badge-secondary" title="Used by {{ comp.usage_count }} salary row(s) or payslip item(s). Deactivate it instead of deleting.">In use</span>
+                                    {% else %}
+                                    <a href="{% url 'hr_salary_component_delete' comp.pk %}" class="btn btn-danger btn-sm">Delete</a>
+                                    {% endif %}
+                                </div>
+                            </td>
+                            {% endif %}
                         </tr>
                         {% endfor %}
                     </tbody>

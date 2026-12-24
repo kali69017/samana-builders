@@ -26,6 +26,9 @@
         <div class="card animate-fade-up">
             <form method="get">
                 <div class="filters">
+                    <input type="text" name="search" value="{{ search }}"
+                        class="form-control" placeholder="Search voucher no., narration or account…"
+                        style="min-width:240px; flex:1;">
                     <select name="type" class="form-control">
                         <option value="">All types</option>
                         {% for value, label in voucher_types %}

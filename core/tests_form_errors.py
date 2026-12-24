@@ -11,6 +11,7 @@ CREATE_URLS = [
     '/refunds/create/',
     '/expenses/create/',
     '/finance/project-costs/create/',
+    '/installment-plan-templates/create/',
     '/finance/office-expenses/create/',
     '/finance/vouchers/create/?type=JV',
     '/finance/vouchers/create/?type=CR',

@@ -1,0 +1,132 @@
+{% extends 'base.html' %}
+{% load static %}
+
+{% block title %}Permissions — {{ target.username }} - Samana Builders ERP{% endblock %}
+
+{% block content %}
+<div class="app-layout">
+    <div class="sidebar-overlay" onclick="closeSidebar()"></div>
+    {% include 'includes/sidebar.html' %}
+    <main class="main-content">
+        <div class="page-header">
+            <h1>Permissions — {{ target.get_full_name|default:target.username }}</h1>
+            <div class="page-actions">
+                <a href="{% url 'user_edit' target.pk %}" class="btn btn-secondary">Edit User</a>
+                <a href="{% url 'users' %}" class="btn btn-secondary">Back to Users</a>
+            </div>
+        </div>
+
+        <div class="stats-grid">
+            <div class="stat-card"><div class="stat-icon">👤</div><div class="stat-meta"><div class="stat-value">{{ role_display }}</div><div class="stat-label">Role (supplies the defaults)</div></div></div>
+            <div class="stat-card"><div class="stat-icon">✅</div><div class="stat-meta"><div class="stat-value">{{ effective_count }} / {{ total_count }}</div><div class="stat-label">Capabilities in effect</div></div></div>
+            <div class="stat-card"><div class="stat-icon green">＋</div><div class="stat-meta"><div class="stat-value">{{ granted_count }}</div><div class="stat-label">Extra grants</div></div></div>
+            <div class="stat-card"><div class="stat-icon red">－</div><div class="stat-meta"><div class="stat-value">{{ revoked_count }}</div><div class="stat-label">Revoked from role</div></div></div>
+        </div>
+
+        <div class="alert alert-info" style="margin-bottom:16px;">
+            <span>ℹ️</span>
+            <span>
+                Boxes are pre-ticked from the <strong>{{ role_display }}</strong> role.
+                Leave a box as it is and this user keeps inheriting it from their role —
+                including after a role change. Tick or untick one and it becomes an
+                explicit override, shown as <em>Granted</em> or <em>Revoked</em> below.
+                Super Admin accounts are not editable here: the role already grants
+                everything.
+            </span>
+        </div>
+
+        <form method="post">
+            {% csrf_token %}
+
+            {% for group in groups %}
+            <div class="card animate-fade-up">
+                <div class="card-header">
+                    <h3>{{ group.name }}</h3>
+                    <span class="badge badge-info">{{ group.modules|length }} module{{ group.modules|pluralize }}</span>
+                </div>
+                <div class="table-container">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Module</th>
+                                <th style="width:60px;">Allow</th>
+                                <th>Access level</th>
+                                <th>Code</th>
+                                <th>Status</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {% for module in group.modules %}
+                            {% for row in module.rows %}
+                            <tr{% if forloop.first %} style="border-top:2px solid var(--border);"{% endif %}>
+                                <td>
+                                    {% if forloop.first %}
+                                    <strong>{{ module.label }}</strong>
+                                    {% if module.read_only %}
+                                    {# Derived, never granted — see LEVEL_BY_SUFFIX in core/capabilities.py #}
+                                    <div><span class="badge badge-secondary">Read-only</span></div>
+                                    {% elif not module.has_access %}
+                                    <div><span class="badge badge-danger">No access</span></div>
+                                    {% endif %}
+                                    {% endif %}
+                                </td>
+                                <td>
+                                    <input type="checkbox" class="form-check-input"
+                                           name="capabilities" value="{{ row.code }}"
+                                           id="cap_{{ row.code }}"
+                                           {% if row.effective %}checked{% endif %}>
+                                </td>
+                                <td>
+                                    <label for="cap_{{ row.code }}">
+                                        <strong>{{ row.level }}</strong>
+                                        <div style="font-size:12px; color:var(--text-secondary);">{{ row.label }}</div>
+                                    </label>
+                                </td>
+                                <td><code style="font-size:12px;">{{ row.code }}</code></td>
+                                <td>
+                                    {% if row.override == 'grant' %}
+                                    <span class="badge badge-success">Granted (not a {{ role_display }} default)</span>
+                                    {% elif row.override == 'revoke' %}
+                                    <span class="badge badge-danger">Revoked (is a {{ role_display }} default)</span>
+                                    {% else %}
+                                    <span class="badge badge-secondary">Role default: {{ row.default|yesno:"on,off" }}</span>
+                                    {% endif %}
+                                </td>
+                            </tr>
+                            {% endfor %}
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+            {% endfor %}
+
+            <div class="card animate-fade-up">
+                <div style="padding:20px; display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
+                    <button type="submit" class="btn btn-primary">Save Permissions</button>
+                    <button type="submit" name="reset" value="1" class="btn btn-secondary"
+                            onclick="return confirm('Clear all {{ override_count }} override(s) and return {{ target.username }} to the {{ role_display }} defaults?');">
+                        Reset to {{ role_display }} defaults
+                    </button>
+                    <a href="{% url 'users' %}" class="btn btn-secondary">Cancel</a>
+                    {% if override_count %}
+                    <span class="badge badge-warning">{{ override_count }} override{{ override_count|pluralize }} active</span>
+                    {% endif %}
+                </div>
+            </div>
+        </form>
+
+        <div class="alert alert-warning" style="margin-bottom:16px;">
+            <span>⚠️</span>
+            <span>
+                Two things a grant cannot do. It cannot defeat the
+                <strong>maker-checker rule</strong> — whoever recorded a payment still
+                cannot verify it, even with <code>payments.verify</code>. And the
+                sidebar still hides some entries from Project Manager and Contractor by
+                role, so a granted module may be reachable by URL before it appears in
+                their menu.
+            </span>
+        </div>
+    </main>
+</div>
+{% endblock %}

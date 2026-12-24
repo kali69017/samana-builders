@@ -1,0 +1,288 @@
+"""Tests for the Trial Balance report.
+
+The report's defining property is that the two column totals tie. That holds
+because ``Σ debit == Σ credit`` over all posted lines is an invariant of the
+ledger (``Voucher.post`` refuses an unbalanced voucher), and because the net
+for each account is split into columns by its own sign rather than by the
+account's nature.
+"""
+from datetime import date
+from decimal import Decimal
+from io import BytesIO
+
+from django.contrib.auth.models import User
+from django.test import TestCase
+from django.urls import reverse
+
+from core.models import UserProfile
+
+from .models import AccountHead, Voucher, VoucherLine
+from .reports import build_trial_balance
+
+ZERO = Decimal('0.00')
+
+
+class TrialBalanceBase(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_superuser('tb', 'tb@example.com', 'pass12345')
+        # The chart of accounts is seeded by migration finance/0011.
+        self.cash = AccountHead.objects.get(system_role='cash_default')
+        self.bank = AccountHead.objects.get(system_role='bank_default')
+        self.capital = AccountHead.objects.get(code='3.1')
+        self.revenue = AccountHead.objects.get(system_role='revenue')
+        self.advances = AccountHead.objects.get(system_role='customer_advances')
+        self.office_exp = AccountHead.objects.get(system_role='office_expenses')
+
+    def _voucher(self, when, lines, vtype='JV', post=True):
+        voucher = Voucher.objects.create(voucher_type=vtype, date=when, created_by=self.user)
+        for head, debit, credit in lines:
+            VoucherLine.objects.create(
+                voucher=voucher, account_head=head,
+                debit=Decimal(debit), credit=Decimal(credit))
+        if post:
+            voucher.post(self.user)
+        return voucher
+
+    def _row(self, report, head):
+        for row in report['rows']:
+            if row['account'].pk == head.pk:
+                return row
+        return None
+
+
+class TrialBalanceComputationTest(TrialBalanceBase):
+    def test_debit_and_credit_columns_from_a_single_voucher(self):
+        self._voucher(date(2026, 1, 1), [(self.cash, '35400', '0'),
+                                         (self.capital, '0', '35400')])
+        report = build_trial_balance(as_of=date(2026, 1, 31))
+        self.assertEqual(self._row(report, self.cash)['debit'], Decimal('35400'))
+        self.assertEqual(self._row(report, self.cash)['credit'], ZERO)
+        self.assertEqual(self._row(report, self.capital)['credit'], Decimal('35400'))
+        self.assertEqual(self._row(report, self.capital)['debit'], ZERO)
+
+    def test_totals_tie(self):
+        self._voucher(date(2026, 1, 1), [(self.cash, '35400', '0'),
+                                         (self.capital, '0', '35400')])
+        self._voucher(date(2026, 1, 5), [(self.office_exp, '3700', '0'),
+                                         (self.cash, '0', '3700')])
+        self._voucher(date(2026, 1, 9), [(self.bank, '10800', '0'),
+                                         (self.revenue, '0', '10800')])
+        report = build_trial_balance(as_of=date(2026, 1, 31))
+        self.assertEqual(report['total_debit'], report['total_credit'])
+        self.assertEqual(report['difference'], ZERO)
+        self.assertTrue(report['is_balanced'])
+
+    def test_totals_equal_the_sum_of_the_columns(self):
+        self._voucher(date(2026, 1, 1), [(self.cash, '100', '0'), (self.capital, '0', '100')])
+        self._voucher(date(2026, 1, 2), [(self.office_exp, '40', '0'), (self.cash, '0', '40')])
+        report = build_trial_balance(as_of=date(2026, 1, 31))
+        self.assertEqual(report['total_debit'], sum(r['debit'] for r in report['rows']))
+        self.assertEqual(report['total_credit'], sum(r['credit'] for r in report['rows']))
+
+    def test_net_is_used_not_gross(self):
+        """Cash in 100 then out 40 shows a single 60 debit, not 100 and 40."""
+        self._voucher(date(2026, 1, 1), [(self.cash, '100', '0'), (self.capital, '0', '100')])
+        self._voucher(date(2026, 1, 2), [(self.office_exp, '40', '0'), (self.cash, '0', '40')])
+        row = self._row(build_trial_balance(as_of=date(2026, 1, 31)), self.cash)
+        self.assertEqual(row['debit'], Decimal('60'))
+        self.assertEqual(row['credit'], ZERO)
+
+    def test_draft_vouchers_are_excluded(self):
+        self._voucher(date(2026, 1, 1), [(self.cash, '100', '0'), (self.capital, '0', '100')])
+        self._voucher(date(2026, 1, 2), [(self.cash, '999', '0'), (self.capital, '0', '999')],
+                      post=False)
+        row = self._row(build_trial_balance(as_of=date(2026, 1, 31)), self.cash)
+        self.assertEqual(row['debit'], Decimal('100'))
+
+    def test_as_of_date_excludes_later_vouchers(self):
+        self._voucher(date(2026, 1, 1), [(self.cash, '100', '0'), (self.capital, '0', '100')])
+        self._voucher(date(2026, 3, 1), [(self.cash, '500', '0'), (self.capital, '0', '500')])
+        row = self._row(build_trial_balance(as_of=date(2026, 1, 31)), self.cash)
+        self.assertEqual(row['debit'], Decimal('100'))
+
+    def test_as_of_date_is_inclusive(self):
+        self._voucher(date(2026, 1, 31), [(self.cash, '100', '0'), (self.capital, '0', '100')])
+        row = self._row(build_trial_balance(as_of=date(2026, 1, 31)), self.cash)
+        self.assertEqual(row['debit'], Decimal('100'))
+
+    def test_as_of_date_still_ties_mid_period(self):
+        self._voucher(date(2026, 1, 1), [(self.cash, '100', '0'), (self.capital, '0', '100')])
+        self._voucher(date(2026, 3, 1), [(self.bank, '500', '0'), (self.revenue, '0', '500')])
+        report = build_trial_balance(as_of=date(2026, 2, 1))
+        self.assertTrue(report['is_balanced'])
+        self.assertEqual(report['total_debit'], Decimal('100'))
+
+    def test_zero_balance_accounts_hidden_by_default(self):
+        self._voucher(date(2026, 1, 1), [(self.cash, '100', '0'), (self.capital, '0', '100')])
+        self._voucher(date(2026, 1, 2), [(self.capital, '100', '0'), (self.cash, '0', '100')])
+        report = build_trial_balance(as_of=date(2026, 1, 31))
+        self.assertEqual(report['rows'], [])
+        self.assertTrue(report['is_balanced'])
+
+    def test_zero_balance_accounts_shown_on_request(self):
+        self._voucher(date(2026, 1, 1), [(self.cash, '100', '0'), (self.capital, '0', '100')])
+        self._voucher(date(2026, 1, 2), [(self.capital, '100', '0'), (self.cash, '0', '100')])
+        report = build_trial_balance(as_of=date(2026, 1, 31), include_zero=True)
+        self.assertGreater(len(report['rows']), 0)
+        self.assertEqual(report['total_debit'], ZERO)
+        self.assertEqual(report['total_credit'], ZERO)
+
+    def test_only_leaf_accounts_are_listed(self):
+        self._voucher(date(2026, 1, 1), [(self.cash, '100', '0'), (self.capital, '0', '100')])
+        report = build_trial_balance(as_of=date(2026, 1, 31), include_zero=True)
+        self.assertTrue(all(row['account'].is_leaf for row in report['rows']))
+        codes = {row['code'] for row in report['rows']}
+        self.assertNotIn('1', codes)  # the Assets root must never appear
+
+    def test_rows_are_in_account_code_order(self):
+        self._voucher(date(2026, 1, 1), [(self.cash, '100', '0'), (self.capital, '0', '100')])
+        self._voucher(date(2026, 1, 2), [(self.office_exp, '40', '0'), (self.bank, '0', '40')])
+        report = build_trial_balance(as_of=date(2026, 1, 31))
+        codes = [row['code'] for row in report['rows']]
+        self.assertEqual(codes, sorted(codes))
+
+    def test_active_only_filter_restricts_rows(self):
+        self._voucher(date(2026, 1, 1), [(self.cash, '100', '0'), (self.capital, '0', '100')])
+        self.bank.is_active = False
+        self.bank.save(update_fields=['is_active'])
+        report = build_trial_balance(as_of=date(2026, 1, 31),
+                                     active_only=True, include_zero=True)
+        self.assertNotIn(self.bank.pk, {row['account'].pk for row in report['rows']})
+        self.assertTrue(report['active_only'])
+
+    def test_contra_position_is_flagged(self):
+        """A credit-normal account carrying a debit balance is marked contra."""
+        self._voucher(date(2026, 1, 1), [(self.advances, '500', '0'), (self.cash, '0', '500')])
+        row = self._row(build_trial_balance(as_of=date(2026, 1, 31)), self.advances)
+        self.assertEqual(row['nature'], 'credit')
+        self.assertEqual(row['debit'], Decimal('500'))
+        self.assertTrue(row['is_contra'])
+
+    def test_normal_position_is_not_flagged_contra(self):
+        self._voucher(date(2026, 1, 1), [(self.cash, '500', '0'), (self.advances, '0', '500')])
+        self.assertFalse(self._row(build_trial_balance(as_of=date(2026, 1, 31)),
+                                   self.advances)['is_contra'])
+
+    def test_empty_ledger_is_balanced(self):
+        report = build_trial_balance(as_of=date(2026, 1, 31))
+        self.assertEqual(report['rows'], [])
+        self.assertTrue(report['is_balanced'])
+        self.assertEqual(report['account_count'], 0)
+
+    def test_aggregation_runs_in_a_constant_number_of_queries(self):
+        """Must not be O(accounts) — AccountHead.balance would be 2 per account."""
+        self._voucher(date(2026, 1, 1), [(self.cash, '100', '0'), (self.capital, '0', '100')])
+        self._voucher(date(2026, 1, 2), [(self.bank, '50', '0'), (self.revenue, '0', '50')])
+        self._voucher(date(2026, 1, 3), [(self.office_exp, '20', '0'), (self.advances, '0', '20')])
+        with self.assertNumQueries(2):  # one for the heads, one for the aggregate
+            build_trial_balance(as_of=date(2026, 1, 31))
+
+
+class TrialBalanceViewTest(TrialBalanceBase):
+    def setUp(self):
+        super().setUp()
+        self.accounts_user = User.objects.create_user(
+            'tb-accounts', 'a@example.com', 'pass12345')
+        UserProfile.objects.create(user=self.accounts_user, role='accounts')
+        self.sales_user = User.objects.create_user('tb-sales', 's@example.com', 'pass12345')
+        UserProfile.objects.create(user=self.sales_user, role='sales')
+        self._voucher(date(2026, 1, 1), [(self.cash, '35400', '0'),
+                                         (self.capital, '0', '35400')])
+
+    def test_page_renders_for_a_finance_role(self):
+        self.client.force_login(self.accounts_user)
+        response = self.client.get(reverse('finance_trial_balance'))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'Trial Balance')
+        self.assertContains(response, self.cash.code)
+
+    def test_page_denied_for_sales(self):
+        self.client.force_login(self.sales_user)
+        response = self.client.get(reverse('finance_trial_balance'))
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.url, reverse('dashboard'))
+        self.assertContains(self.client.get(reverse('finance_trial_balance'), follow=True),
+                            'permission')
+
+    def test_as_of_filter_is_applied(self):
+        self._voucher(date(2026, 6, 1), [(self.bank, '9999', '0'),
+                                         (self.revenue, '0', '9999')])
+        self.client.force_login(self.accounts_user)
+        response = self.client.get(reverse('finance_trial_balance'), {'as_of': '2026-01-31'})
+        self.assertNotContains(response, '9999')
+
+    def test_invalid_as_of_date_is_reported_not_silently_ignored(self):
+        self.client.force_login(self.accounts_user)
+        response = self.client.get(reverse('finance_trial_balance'),
+                                   {'as_of': 'not-a-date'}, follow=True)
+        self.assertContains(response, 'not a valid date')
+
+    def test_excel_export_returns_a_workbook(self):
+        from openpyxl import load_workbook
+        self.client.force_login(self.accounts_user)
+        response = self.client.get(reverse('finance_trial_balance_export_excel'))
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('spreadsheetml', response['Content-Type'])
+        wb = load_workbook(BytesIO(response.content))
+        rows = list(wb.active.values)
+        self.assertEqual(rows[2], ('Account', 'Account #', 'Debit Amount', 'Credit Amount'))
+        self.assertEqual(rows[-1][0], 'Totals')
+        self.assertEqual(rows[-1][2], rows[-1][3])  # totals tie in the export too
+
+    def test_pdf_export_returns_a_pdf(self):
+        self.client.force_login(self.accounts_user)
+        response = self.client.get(reverse('finance_trial_balance_export_pdf'))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response['Content-Type'], 'application/pdf')
+        self.assertTrue(response.content.startswith(b'%PDF'))
+
+    def test_exports_are_denied_for_sales(self):
+        self.client.force_login(self.sales_user)
+        for name in ['finance_trial_balance_export_excel', 'finance_trial_balance_export_pdf']:
+            with self.subTest(view=name):
+                response = self.client.get(reverse(name))
+                self.assertEqual(response.status_code, 302)
+                self.assertEqual(response.url, reverse('dashboard'))
+
+    def _untie_the_ledger(self):
+        """Create a genuine imbalance the way production could reach one.
+
+        A locked voucher refuses new lines, so the only route is the supervisor
+        ``unlock`` path: unlock leaves ``status='posted'`` (it only clears
+        ``is_locked``), so a line added afterwards is counted by the report
+        while no balance assertion re-runs. This is exactly the scenario
+        ``finance_integrity_check`` exists to catch.
+        """
+        voucher = Voucher.objects.filter(status='posted').first()
+        voucher.unlock(self.user, 'Deliberate imbalance for the export-guard test')
+        VoucherLine.objects.create(
+            voucher=voucher, account_head=self.bank, debit=Decimal('5'), credit=ZERO)
+        return voucher
+
+    def test_exports_blocked_when_out_of_balance(self):
+        """A report that does not add up must not be exportable."""
+        self._untie_the_ledger()
+        report = build_trial_balance(as_of=date(2026, 12, 31))
+        self.assertFalse(report['is_balanced'])
+        self.assertEqual(report['difference'], Decimal('5'))
+
+        self.client.force_login(self.accounts_user)
+        for name in ['finance_trial_balance_export_excel', 'finance_trial_balance_export_pdf']:
+            with self.subTest(view=name):
+                response = self.client.get(reverse(name), {'as_of': '2026-12-31'})
+                self.assertEqual(response.status_code, 302)
+                self.assertEqual(response.url, reverse('finance_trial_balance'))
+                followed = self.client.get(reverse(name), {'as_of': '2026-12-31'}, follow=True)
+                self.assertContains(followed, 'out of balance')
+
+    def test_page_warns_when_out_of_balance(self):
+        self._untie_the_ledger()
+        self.client.force_login(self.accounts_user)
+        response = self.client.get(reverse('finance_trial_balance'), {'as_of': '2026-12-31'})
+        self.assertContains(response, 'does not balance')
+        self.assertContains(response, 'Export disabled')
+
+    def test_row_links_to_the_account_ledger(self):
+        self.client.force_login(self.accounts_user)
+        response = self.client.get(reverse('finance_trial_balance'), {'as_of': '2026-01-31'})
+        self.assertContains(response, f'head={self.cash.pk}')

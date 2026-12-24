@@ -1,3 +1,5 @@
+import re
+
 from rest_framework import serializers
 from .models import (
     Department, Designation, SalaryComponent, Employee, EmployeeDocument,
@@ -43,29 +45,83 @@ class EmployeeSalarySerializer(serializers.ModelSerializer):
         read_only_fields = ['id']
 
 
+class EmployeeDocumentSerializer(serializers.ModelSerializer):
+    file_url = serializers.SerializerMethodField()
+    filename = serializers.ReadOnlyField()
+    uploaded_by_name = serializers.CharField(
+        source='uploaded_by.get_full_name', read_only=True, allow_null=True)
+
+    class Meta:
+        model = EmployeeDocument
+        fields = ['id', 'employee', 'title', 'file', 'file_url', 'filename',
+                  'uploaded_at', 'uploaded_by', 'uploaded_by_name']
+        read_only_fields = ['id', 'uploaded_at', 'uploaded_by']
+
+    def get_file_url(self, obj):
+        if not obj.file:
+            return None
+        request = self.context.get('request')
+        return request.build_absolute_uri(obj.file.url) if request else obj.file.url
+
+
 class EmployeeSerializer(serializers.ModelSerializer):
     full_name = serializers.ReadOnlyField()
     department_name = serializers.CharField(source='department.name', read_only=True, allow_null=True)
     designation_name = serializers.CharField(source='designation.title', read_only=True, allow_null=True)
+    manager_name = serializers.CharField(source='manager.full_name', read_only=True, allow_null=True)
     status_display = serializers.CharField(source='get_status_display', read_only=True)
     salaries = EmployeeSalarySerializer(many=True, read_only=True)
+    documents = EmployeeDocumentSerializer(many=True, read_only=True)
 
     def validate_cnic(self, value):
+        """Canonicalise before comparing, exactly as ``EmployeeForm`` does.
+
+        HR-EC-07: this used to filter on the literal string the caller sent,
+        while the web form stores the canonical ``12345-6789012-3``. POSTing
+        the same national identity number undashed therefore sailed past the
+        duplicate check and returned 201. `EmployeeForm.clean_cnic` is the
+        source of truth — it defines the shape the column holds — so the digits
+        are compared, and the stored value is the dashed form either way.
+
+        Existing rows are matched on their digits too, so a row saved in either
+        shape (directly through the ORM, or before this fix) still collides.
+        """
         value = (value or '').strip()
-        if value:
-            qs = Employee.objects.filter(cnic=value)
-            if self.instance:
-                qs = qs.exclude(pk=self.instance.pk)
-            if qs.exists():
-                raise serializers.ValidationError('An employee with this CNIC already exists.')
+        if not value:
+            return value
+        digits = re.sub(r'\D', '', value)
+        if len(digits) != 13:
+            raise serializers.ValidationError(
+                'CNIC must be exactly 13 digits (dashes optional).')
+        canonical = f'{digits[:5]}-{digits[5:12]}-{digits[12:]}'
+        qs = Employee.objects.filter(cnic__in=[canonical, digits])
+        if self.instance:
+            qs = qs.exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise serializers.ValidationError('An employee with this CNIC already exists.')
+        return canonical
+
+    def validate_manager(self, value):
+        """Refuse a self-reference or a reporting cycle (mirrors Employee.clean)."""
+        if value is None or self.instance is None:
+            return value
+        if value.pk == self.instance.pk:
+            raise serializers.ValidationError('An employee cannot report to themselves.')
+        node = value
+        while node is not None:
+            if node.pk == self.instance.pk:
+                raise serializers.ValidationError(
+                    'That employee already reports to this one, directly or indirectly.')
+            node = node.manager
         return value
 
     class Meta:
         model = Employee
         fields = ['id', 'employee_id', 'first_name', 'last_name', 'full_name',
                   'department', 'department_name', 'designation', 'designation_name',
+                  'manager', 'manager_name',
                   'joining_date', 'cnic', 'phone', 'email', 'address', 'status', 'status_display',
-                  'notes', 'salaries', 'created_at', 'updated_at']
+                  'notes', 'salaries', 'documents', 'created_at', 'updated_at']
         read_only_fields = ['id', 'employee_id', 'created_at', 'updated_at']
 
 

@@ -1023,6 +1023,47 @@ document.addEventListener('DOMContentLoaded', function() {
     });
   });
 });
+
+// ---------------------------------------------------------------------------
+// Mobile nav accessibility (FE-A11Y-06).
+//
+// The menu state lives in `data-navigation-status` on `.g_nav_wrap`, flipped
+// by the Webflow bundle. The toggle carried no `aria-expanded` anywhere on the
+// page, so a screen-reader user was told nothing about whether the menu was
+// open, and Escape did not close it — leaving a full-screen overlay with no
+// keyboard way out.
+//
+// Mirrored with a MutationObserver rather than by patching the generated
+// bundle: whoever flips the attribute, the announced state follows. Purely
+// additive, so re-exporting the Webflow page cannot silently drop it.
+// ---------------------------------------------------------------------------
+document.addEventListener('DOMContentLoaded', function() {
+  var navWrap = document.querySelector('.g_nav_wrap');
+  var toggle = document.querySelector('[data-navigation-toggle="toggle"]');
+  if (!navWrap || !toggle) return;
+
+  function isOpen() {
+    return navWrap.getAttribute('data-navigation-status') === 'active';
+  }
+
+  function syncAria() {
+    var open = isOpen();
+    toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    toggle.setAttribute('aria-label', open ? 'Close Nav Menu' : 'Open Nav Menu');
+  }
+
+  syncAria();
+  new MutationObserver(syncAria).observe(navWrap, {
+    attributes: true,
+    attributeFilter: ['data-navigation-status']
+  });
+
+  document.addEventListener('keydown', function(e) {
+    if (e.key !== 'Escape' || !isOpen()) return;
+    navWrap.setAttribute('data-navigation-status', 'not-active');
+    toggle.focus();
+  });
+});
 </script>
 
 </body></html>

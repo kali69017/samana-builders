@@ -21,6 +21,8 @@ node_modules/
 test-results/
 playwright-report/
 tests/.auth/
+blob-report/
+playwright/.cache/
 .idea/
 .vscode/
 *.egg-info/
@@ -30,6 +32,9 @@ frontend/node_modules/
 frontend/dist/
 backups/
 media/
+# Employee CNIC scans and contracts (EmployeeDocument). Ignored for the same
+# reason as media/, and more urgently: this is the sensitive half.
+protected_media/
 staticfiles/
 test_run_output.txt
 test_report.md
@@ -39,3 +44,6 @@ goldcity.jpeg
 
 db.sqlite3.bak-*
 research/.hermes-tmp.*
+
+# Isolated Playwright instances (deploy/pw_instances.py) - generated, never committed.
+pw/

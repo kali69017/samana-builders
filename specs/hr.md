@@ -392,6 +392,182 @@ All requests use session auth. Unless noted, writes require an `hr`-role user.
 - **Evidence on failure**: `approved_by` not stamped; pay ledger count ≠ paid count; pay
   succeeds on a non-processed run.
 
+### 2026-12 additions — reporting manager, documents, editable salary components
+
+> `HR-HP-07..12`, `HR-EC-11..18` and `HR-SEC-06..10` cover the HR features shipped in the
+> 2026-12 batch. Extra preconditions: a second employee to act as a manager; upload files (a
+> small PDF, an `.exe`, an 11 MB blob); a **paid** salary slip and an **approved** one.
+> New routes: `POST /hr/employees/<pk>/documents/upload/`,
+> `POST /hr/employee-documents/<pk>/delete/`, `/hr/salary/<pk>/edit/`,
+> `POST /hr/salary/<pk>/delete/` — all `hr_required`.
+
+**HR-HP-07 — Create an employee with a reporting manager**
+- **Preconditions**: logged in as `qa_hr`; employee `M` exists and is not resigned/terminated.
+- **Steps**:
+  1. GET `/hr/employees/create/`; confirm the **Manager** select offers `M` and that its blank
+     option reads **No reporting manager**.
+  2. Fill the required fields, select `M` as Manager, submit.
+  3. Open the new employee's detail page.
+- **Expected result**: the detail page shows **Reports To** as a link to `/hr/employees/<M>/`.
+  The select excludes anyone with status `resigned` or `terminated`, and on an *edit* form it
+  also excludes the employee being edited.
+- **Evidence on failure**: Manager absent from the form (the field is new — if `Meta.fields`
+  missed it, the page renders without it and the value is silently dropped); a resigned
+  employee offered as a manager; **Reports To** showing a raw pk.
+
+**HR-HP-08 — The manager's own page shows the direct-report count**
+- **Preconditions**: HR-HP-07 has run.
+- **Steps**: Open `/hr/employees/<M>/`.
+- **Expected result**: a **Direct Reports** figure equal to `M.direct_reports.count()`. Note
+  the template renders `{{ direct_reports|length }}` — a **count only**, with no list of names
+  or links — so do not assert on the report's name here.
+- **Evidence on failure**: count stuck at 0, or counting resigned reports.
+
+**HR-HP-09 — Upload an employee document**
+- **Preconditions**: an employee exists; logged in as `qa_hr`.
+- **Steps**: On the detail page's **Documents** card set **Title** to `CNIC copy`, choose a
+  small PDF in **File(s)**, click **Upload**.
+- **Expected result**: message *"1 document(s) uploaded."*; the table row shows the title, the
+  filename, the upload time and the uploading user. Selecting **two** files with one title
+  stores each under its own filename instead (the supplied title wins only for a single file).
+- **Evidence on failure**: a 200 with no row created — the known failure mode here was
+  `request.FILES` being omitted from the form construction, which drops every upload silently.
+
+**HR-HP-10 — Delete an employee document**
+- **Preconditions**: HR-HP-09 has run.
+- **Steps**: Click **Delete** on the document row and accept the JS confirm.
+- **Expected result**: *"Document "<title>" deleted."*; the row is gone; the file is detached.
+  The confirm is a browser dialog, not a second page.
+- **Evidence on failure**: the row removed but the file still served at its media URL.
+
+**HR-HP-11 — Edit a salary component, including a deduction**
+- **Preconditions**: an employee with both an earning and a **deduction** component assigned.
+- **Steps**: On the detail page's **Salary Structure** card click **✏️ Edit** on the deduction
+  row; change the amount; submit.
+- **Expected result**: redirect to the employee detail with *"Salary component updated."*; the
+  new amount shown; `monthly_gross` still counts earnings only. The **Action** column is
+  rendered for `can_manage_hr`. The structure change affects **future** slips only — an
+  existing slip's `SalarySlipItem` rows were copied at generation time.
+- **Evidence on failure**: deductions not editable (the edit/delete views existed but were
+  unreachable until this batch — the fix was an Action column); an existing slip's totals
+  changing retroactively.
+
+**HR-HP-12 — Delete an unused salary component assignment**
+- **Preconditions**: a component assigned to an employee but referenced by no slip.
+- **Steps**: Click **Remove** on the row; accept the confirm.
+- **Expected result**: *"Salary component removed."*; the row is gone; an AuditLog entry is
+  written; `monthly_gross` drops by that amount if it was an earning.
+- **Evidence on failure**: no audit row (the deletion was previously unlogged); `monthly_gross`
+  stale.
+
+**HR-EC-11 — An employee cannot report to themselves**
+- **Preconditions**: an existing employee.
+- **Steps**: Open their edit form and attempt to set **Manager** to themselves (inject the
+  option — the queryset excludes it).
+- **Expected result**: rejected with *"An employee cannot report to themselves."*
+- **Evidence on failure**: a self-referencing row stored, which makes `management_chain` loop.
+
+**HR-EC-12 — A reporting cycle is rejected**
+- **Preconditions**: employee `A` reports to `B`.
+- **Steps**: Edit `B` and set its Manager to `A`.
+- **Expected result**: rejected with *"That employee already reports to this one, directly or
+  indirectly."* Test a three-deep cycle (A→B→C then C→A) as well, since the guard must walk
+  the whole chain and not just the immediate parent.
+- **Evidence on failure**: the cycle stored. `management_chain` then recurses until it
+  exhausts the stack — a 500 on an unrelated page.
+
+**HR-EC-13 — Deleting a manager leaves their reports intact**
+- **Preconditions**: `A` reports to `M`.
+- **Steps**: Delete employee `M`; reopen `A`.
+- **Expected result**: `A` still exists and its **Reports To** is now empty — the FK is
+  `SET_NULL`, not `CASCADE` or `PROTECT`.
+- **Evidence on failure**: `A` deleted along with the manager (catastrophic), or the delete
+  refused with a `ProtectedError` 500.
+
+**HR-EC-14 — A disallowed file extension is rejected**
+- **Preconditions**: an employee; an `.exe` and an `.svg` file.
+- **Steps**: Attempt to upload each via the Documents card.
+- **Expected result**: rejected per file, naming the file and the allowed list — `pdf, png,
+  jpg, jpeg, gif, webp, doc, docx`. No `EmployeeDocument` row created. (`.svg` matters
+  specifically: it is a scriptable image type and is deliberately not on the list.)
+- **Evidence on failure**: an executable or SVG stored under `MEDIA_ROOT` and served back.
+
+**HR-EC-15 — A file over the 10 MB cap is rejected**
+- **Preconditions**: an ~11 MB file with an allowed extension.
+- **Steps**: Attempt the upload.
+- **Expected result**: rejected naming the file and the 10 MB limit; nothing stored. (The exact
+  10,485,760-byte boundary is asserted in the Django suite, not here.)
+- **Evidence on failure**: the file accepted, or the request failing with a server error rather
+  than a form error.
+
+**HR-EC-16 — Submitting the upload form with no file selected**
+- **Preconditions**: an employee.
+- **Steps**: Click **Upload** with a title filled in but no file chosen. Then try a zero-byte
+  file with an allowed extension.
+- **Expected result**: a clear rejection in both cases (*"appears to be empty"* for the
+  zero-byte file); no empty document row created.
+- **Evidence on failure**: a row created with no file, which then 404s or 500s when its link is
+  followed.
+
+**HR-EC-17 — Deleting a salary component that a slip uses is guarded**
+- **Preconditions**: a `SalaryComponent` referenced by at least one `SalarySlipItem`.
+- **Steps**: Attempt to delete that component from `/hr/salary-components/`.
+- **Expected result**: refused (or warned) with the usage count; the component survives.
+  Without the guard the delete cascades away historical payslip line items, silently rewriting
+  past payroll.
+- **Evidence on failure**: the component deleted and a past slip's total changing.
+
+**HR-EC-18 — A deduction reduces slip net on recalculation**
+- **Preconditions**: a **draft** slip for an employee carrying one earning and one deduction.
+- **Steps**: Edit the deduction's amount upward; trigger the slip's recalculation; read gross,
+  deductions and net.
+- **Expected result**: gross counts earnings only; total deductions rises; **net = gross −
+  deductions** and is never negative without an explicit warning.
+- **Evidence on failure**: the deduction added to gross; net unchanged after the edit.
+
+**HR-SEC-06 — Only HR roles can upload an employee document**
+- **Preconditions**: `qa_sales`, then `qa_accounts`.
+- **Steps**: For each, POST to `/hr/employees/<pk>/documents/upload/` with a valid PDF.
+- **Expected result**: redirect to `/dashboard/` with a permission message; no document stored.
+  Note `qa_accounts` *can* view the employee detail page (`payroll_access`) but must not be
+  able to attach documents (`hr_required`) — the two gates differ on this page.
+- **Evidence on failure**: accounts uploading to an employee record.
+
+**HR-SEC-07 — Document delete is POST-only**
+- **Preconditions**: a stored document.
+- **Steps**: GET `/hr/employee-documents/<pk>/delete/`.
+- **Expected result**: **405** (or a redirect) and the document still exists. A GET must never
+  delete — it is reachable by any link, image tag or prefetch.
+- **Evidence on failure**: the document gone after a GET.
+
+**HR-SEC-08 — An uploaded document is not readable anonymously**
+- **Preconditions**: a stored document; its media URL noted.
+- **Steps**: In a fresh context with no session, GET the media URL directly.
+- **Expected result**: not served to an anonymous caller. Employee documents are CNIC copies
+  and contracts. **Record the actual behaviour precisely** — if the dev server or Caddy serves
+  `/media/*` unconditionally, that is a real PII exposure and must be filed as a finding, not
+  passed over.
+- **Evidence on failure**: the file downloading with no authentication.
+
+**HR-SEC-09 — A paid slip refuses item changes**
+- **Preconditions**: a salary slip with `status='paid'`.
+- **Steps**: POST `/hr/slips/<pk>/add-item/`, then `/hr/slip-items/<item_pk>/remove/`.
+- **Expected result**: both refused with *"Slip items cannot be edited once the slip is paid."*
+  and the slip's totals unchanged. Money has already left; the slip is history.
+- **Evidence on failure**: a paid slip's total changing after the payment was recorded, so the
+  slip and the `SalaryPayment` (and its ledger voucher) disagree.
+
+**HR-SEC-10 — DISCREPANCY: an approved slip has no controls but accepts direct POSTs**
+- **Preconditions**: a salary slip with `status='approved'`.
+- **Steps**: Open `/hr/slips/<pk>/` and confirm the Add/Update and **Remove** controls are
+  **absent**. Then POST directly to `/hr/slips/<pk>/add-item/`.
+- **Expected result**: **record what happens.** The template gates the controls on
+  `status == 'draft'` while the views only block `status == 'paid'`, so the POST is expected to
+  **succeed** — an approved slip is editable by URL while showing no UI for it. Either the
+  template is too strict or the view is too lax; they must agree.
+- **Evidence on failure**: — this scenario *is* the finding. File it with both line references
+  and a severity, and note which side should change.
+
 ## 4. Data isolation rules
 
 - **Unique months/years**: `PayrollRun` is globally unique on `(month, year)` — each test that
@@ -438,3 +614,24 @@ All requests use session auth. Unless noted, writes require an `hr`-role user.
 - HR-API-05 — GET/POST /api/salary-payments/
 - HR-API-06 — GET/POST /api/attendance/
 - HR-API-07 — approve/pay actions
+- HR-HP-07 — Create an employee with a reporting manager
+- HR-HP-08 — The manager's own page lists the new report
+- HR-HP-09 — Upload an employee document
+- HR-HP-10 — Delete an employee document
+- HR-HP-11 — Edit a salary component, including a deduction
+- HR-HP-12 — Delete an unused salary component assignment
+- HR-EC-11 — An employee cannot report to themselves
+- HR-EC-12 — A reporting cycle is rejected
+- HR-EC-13 — Deleting a manager leaves their reports intact
+- HR-EC-14 — A disallowed file extension is rejected
+- HR-EC-15 — A file over the 10 MB cap is rejected
+- HR-EC-16 — Submitting the upload form with no file selected
+- HR-EC-17 — Deleting a salary component that a slip uses is guarded
+- HR-EC-18 — A deduction reduces slip net on recalculation
+- HR-SEC-06 — Only HR roles can upload an employee document
+- HR-SEC-07 — Document delete is POST-only
+- HR-SEC-08 — An uploaded document is not readable anonymously
+- HR-SEC-09 — A paid slip refuses item changes
+- HR-SEC-10 — DISCREPANCY: an approved slip has no controls but accepts direct POSTs
+
+47 scenarios: 12 HP, 18 EC, 10 SEC, 7 API. (28 original + 19 added 2026-12.)

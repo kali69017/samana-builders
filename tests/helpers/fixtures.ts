@@ -54,7 +54,10 @@ export async function createProject(
   request: APIRequestContext, token: string, tag: string,
 ): Promise<number> {
   const res = await request.post('/api/projects/', {
-    data: { name: `QA Proj ${tag}`, location: 'Lahore' },
+    // `status` is required: properties/serializers.py rejects a project with no
+    // phases unless it is Coming Soon (committed 75f89f2). Without it every
+    // caller of this helper fails at setup with a 400. See finding F18.
+    data: { name: `QA Proj ${tag}`, location: 'Lahore', status: 'coming_soon' },
     headers: csrf(token),
   });
   if (res.status() !== 201) throw new Error(`create project: HTTP ${res.status()} ${await res.text()}`);
@@ -70,6 +73,9 @@ export async function createPlot(
   const res = await request.post('/api/plots/', {
     data: {
       plot_number: plotNumber, project: projectId, size_marla: '5.00',
+      // size_unit/size_value are required by PlotSerializer; size_marla
+      // alone returns 400 (finding F18, second stale helper).
+      size_unit: 'marla', size_value: '5.00',
       price: opts.price ?? '108000.00',
       holding_deposit: opts.holdingDeposit ?? '0.00',
       status: opts.status ?? 'available',

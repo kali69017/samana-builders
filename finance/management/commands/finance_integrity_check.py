@@ -6,7 +6,7 @@ from django.db.models import Sum
 from bookings.models import Booking
 from finance.models import Voucher, VoucherLine
 from finance.accounting import customer_advance_head
-from payments.models import Payment, Refund
+from payments.models import Payment, PaymentAmendment, Refund
 
 
 class Command(BaseCommand):
@@ -88,9 +88,15 @@ class Command(BaseCommand):
         bookings = {booking.pk: booking for booking in Booking.objects.all()}
         payments = {payment.pk: payment for payment in Payment.objects.all()}
         refunds = {refund.pk: refund for refund in Refund.objects.all()}
+        # A super-admin amendment writes two vouchers keyed on the amendment's
+        # own pk. They must be attributed to the payment's booking or a
+        # delivered booking's Revenue would look short by the corrected delta.
+        amendment_booking = dict(
+            PaymentAmendment.objects.values_list('pk', 'payment__booking_id'))
         advances_by_booking = {}
         revenue_by_booking = {}
-        linked_types = ('Payment', 'PaymentReversal', 'Refund', 'BookingDelivery')
+        linked_types = ('Payment', 'PaymentReversal', 'Refund', 'BookingDelivery',
+                        'PaymentAmendmentReversal', 'PaymentAmendmentRepost')
         for line in VoucherLine.objects.filter(
                 voucher__status='posted',
                 voucher__reference_type__in=linked_types,
@@ -102,6 +108,9 @@ class Command(BaseCommand):
                 payment = payments.get(reference_id)
                 if payment is not None:
                     booking = bookings.get(payment.booking_id)
+            elif reference_type in ('PaymentAmendmentReversal',
+                                    'PaymentAmendmentRepost'):
+                booking = bookings.get(amendment_booking.get(reference_id))
             elif reference_type == 'Refund':
                 refund = refunds.get(reference_id)
                 if refund is not None:

@@ -1,7 +1,7 @@
 from django.shortcuts import render
 from django.contrib.auth.decorators import login_required
 
-from core.permissions import management_or_above, get_user_role, SUPER_ADMIN, ADMIN
+from core.permissions import management_or_above, get_user_role
 from .models import NotificationLog
 
 
@@ -15,8 +15,9 @@ def notifications_view(request):
     # Object-level scoping: super_admin/admin see the whole log; other roles see
     # only the rows they created. This stops one management user from harvesting
     # every customer's contact details.
+    from core.capabilities import has_capability
     role = get_user_role(request)
-    can_view_full = role in (SUPER_ADMIN, ADMIN)
+    can_view_full = has_capability(request, 'notifications.view_all')
     if can_view_full:
         scope = NotificationLog.objects.all()
     else:

@@ -1,4 +1,5 @@
 from django import forms
+from django.core.validators import FileExtensionValidator
 from decimal import Decimal as _Decimal
 from .models import (
     Project, ProjectPhase, Plot, PlotFeature, ProjectMilestone,
@@ -397,3 +398,30 @@ class ProjectMilestoneForm(forms.ModelForm):
             'status': forms.Select(attrs={'class': 'form-control'}),
             'order': forms.NumberInput(attrs={'class': 'form-control'}),
         }
+
+class PlotImportForm(forms.Form):
+    """Upload a CSV or Excel file of plot inventory for one project."""
+    project = forms.ModelChoiceField(
+        queryset=Project.objects.exclude(status='inactive'),
+        widget=forms.Select(attrs={'class': 'form-control'}),
+        empty_label='Select the project these plots belong to',
+        help_text='Every row in the file is created under this project.',
+    )
+    file = forms.FileField(
+        label='CSV or Excel file',
+        widget=forms.ClearableFileInput(
+            attrs={'class': 'form-control', 'accept': '.csv,.xlsx'}),
+        validators=[FileExtensionValidator(['csv', 'xlsx'])],
+        help_text='Download the template below to see the expected columns. '
+                  'Excel workbooks (.xlsx) are read from their first sheet.',
+    )
+
+    def clean_file(self):
+        upload = self.cleaned_data['file']
+        # Mirrors RestoreBackupForm's empty-file guard: a 0-byte upload would
+        # otherwise fail later with an opaque "no header row" error.
+        if upload.size == 0:
+            raise forms.ValidationError('The uploaded file appears to be empty.')
+        if upload.size > 5 * 1024 * 1024:
+            raise forms.ValidationError('The file is larger than 5 MB. Split it up.')
+        return upload

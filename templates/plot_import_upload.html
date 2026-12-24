@@ -1,0 +1,101 @@
+{% extends 'base.html' %}
+{% load static %}
+
+{% block title %}Import Plots - Samana Builders ERP{% endblock %}
+
+{% block content %}
+<div class="app-layout">
+    <div class="sidebar-overlay" onclick="closeSidebar()"></div>
+    {% include 'includes/sidebar.html' %}
+    <main class="main-content">
+        <div class="page-header">
+            <h1>Import Plot Inventory</h1>
+            <div class="page-actions">
+                <a href="{% url 'plot_import_template' %}" class="btn btn-secondary">Download CSV Template</a>
+                <a href="{% url 'properties' %}" class="btn btn-secondary">Back to Properties</a>
+            </div>
+        </div>
+
+        <div class="alert alert-info" style="margin-bottom:16px;">
+            <span>ℹ️</span>
+            <span>
+                Upload a CSV or Excel file to add many plots at once. The next screen shows exactly
+                what will be created and lists any rows that cannot be imported —
+                <strong>nothing is saved until you confirm</strong>.
+            </span>
+        </div>
+
+        {% include 'includes/form_errors_summary.html' with form=form %}
+
+        <div class="card animate-fade-up">
+            <div class="card-header"><h3>Upload File</h3></div>
+            <form method="post" enctype="multipart/form-data" class="form-grid" style="padding:20px;">
+                {% csrf_token %}
+                <div class="form-group form-grid-full">
+                    <label for="{{ form.project.id_for_label }}">Project</label>
+                    {{ form.project }}
+                    {% if form.project.help_text %}<small class="form-hint">{{ form.project.help_text }}</small>{% endif %}
+                    {% for error in form.project.errors %}<div class="form-error">{{ error }}</div>{% endfor %}
+                </div>
+                <div class="form-group form-grid-full">
+                    <label for="{{ form.file.id_for_label }}">{{ form.file.label }}</label>
+                    {{ form.file }}
+                    {% if form.file.help_text %}<small class="form-hint">{{ form.file.help_text }}</small>{% endif %}
+                    {% for error in form.file.errors %}<div class="form-error">{{ error }}</div>{% endfor %}
+                </div>
+                <div class="form-actions form-grid-full">
+                    <button type="submit" class="btn btn-primary">Upload &amp; Preview</button>
+                </div>
+            </form>
+        </div>
+
+        <div class="card animate-fade-up stagger-1">
+            <div class="card-header"><h3>Expected Columns</h3></div>
+            <div class="table-container">
+                <table>
+                    <thead><tr><th>Column</th><th>Notes</th></tr></thead>
+                    <tbody>
+                        <tr><td><code>plot_number</code></td><td><strong>Required.</strong> Must be unique within the project and block.</td></tr>
+                        <tr><td><code>block</code></td><td>Optional. Part of the uniqueness key.</td></tr>
+                        <tr><td><code>street_number</code></td><td>Optional.</td></tr>
+                        <tr><td><code>phase_number</code></td><td>Required when the project has phases. Must match an existing phase number.</td></tr>
+                        <tr><td><code>plot_type</code></td><td><code>residential</code> (default), <code>commercial</code> or <code>industrial</code>.</td></tr>
+                        <tr><td><code>size_unit</code></td><td><code>marla</code> (default) or <code>sqyards</code>.</td></tr>
+                        <tr><td><code>size_value</code></td><td>The size in the unit above. Square feet are derived automatically.</td></tr>
+                        <tr><td><code>price</code></td><td>Optional — auto-calculated from the phase rate per marla when left blank.</td></tr>
+                        <tr><td><code>holding_deposit</code></td><td>Required, greater than 0 and not more than the price.</td></tr>
+                        <tr><td><code>development_charge</code>, <code>lease_charge</code>, <code>other_charges</code></td><td>Optional, default 0.</td></tr>
+                        <tr><td><code>status</code></td><td><code>available</code> (default), <code>on_hold</code> or <code>reserved</code>. Booked/sold are set by the booking flow.</td></tr>
+                        <tr><td><code>is_corner</code>, <code>is_park_facing</code></td><td><code>yes</code>/<code>no</code> (also accepts 1/0, true/false).</td></tr>
+                        <tr><td><code>facing_direction</code></td><td>One of N, S, E, W, NE, NW, SE, SW.</td></tr>
+                        <tr><td><code>description</code></td><td>Optional free text.</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        {% if recent %}
+        <div class="card animate-fade-up stagger-2">
+            <div class="card-header"><h3>Recent Imports</h3></div>
+            <div class="table-container">
+                <table>
+                    <thead><tr><th>Date</th><th>Project</th><th>By</th><th>Status</th><th>Created</th><th>Skipped</th></tr></thead>
+                    <tbody>
+                        {% for item in recent %}
+                        <tr>
+                            <td>{{ item.uploaded_at|date:"d M Y H:i" }}</td>
+                            <td>{{ item.project.name }}</td>
+                            <td>{% if item.uploaded_by %}{{ item.uploaded_by.get_full_name|default:item.uploaded_by.username }}{% else %}-{% endif %}</td>
+                            <td><span class="badge badge-{% if item.status == 'completed' %}success{% elif item.status == 'failed' %}danger{% else %}warning{% endif %}">{{ item.get_status_display }}</span></td>
+                            <td>{{ item.plots_created }}</td>
+                            <td>{{ item.plots_failed }}</td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+        {% endif %}
+    </main>
+</div>
+{% endblock %}

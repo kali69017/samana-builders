@@ -1,7 +1,47 @@
-from django.db import models
 from django.contrib.auth.models import User
-from django.utils import timezone
 from django.core.validators import FileExtensionValidator
+from django.db import models
+from django.db.models.fields.files import FieldFile
+from django.urls import NoReverseMatch, reverse
+from django.utils import timezone
+
+from core.storage import protected_storage
+
+# The route the gated download must be registered under. Named here because
+# this module has to produce the URL (see `ReceiptFieldFile`) and the route
+# itself lives in `expenses/urls.py`.
+RECEIPT_DOWNLOAD_URL_NAME = 'expense_receipt_download'
+
+
+class ReceiptFieldFile(FieldFile):
+    """Returns the *gated* download URL instead of a public media URL.
+
+    `ProtectedFileSystemStorage.url()` raises on purpose, which is right for
+    `EmployeeDocument` (its template links the view by name) but would 500 the
+    two expense pages, both of which render `expense.receipt_attachment.url`
+    directly. Overriding it here means those templates keep working and can no
+    longer emit a `/media/` link under any circumstances — the one failure mode
+    this fix exists to remove.
+
+    The URL keys on the **expense**, not the stored filename, so the view can
+    authorise before it opens anything.
+    """
+
+    @property
+    def url(self):
+        self._require_file()   # an empty field still raises ValueError
+        pk = self.instance.pk
+        try:
+            return reverse(RECEIPT_DOWNLOAD_URL_NAME, args=[pk])
+        except NoReverseMatch:
+            # The route is added centrally (it is a core/urls change, not a
+            # model one). Until it lands, return the path it will occupy: a
+            # 404 on a link is recoverable, a 500 on the expense list is not.
+            return f'/expenses/{pk}/receipt/'
+
+
+class ProtectedFileField(models.FileField):
+    attr_class = ReceiptFieldFile
 
 
 class Expense(models.Model):
@@ -59,7 +99,13 @@ class Expense(models.Model):
         verbose_name='Payment Reference / Cheque No.',
         help_text='Cheque No. / Bank Reference / Transaction ID for this expense.',
     )
-    receipt_attachment = models.FileField(
+    receipt_attachment = ProtectedFileField(
+        # Stored outside MEDIA_ROOT: Caddy serves /media/* directly with
+        # file_server, so a vendor invoice kept there was downloadable by URL
+        # with no login at all, whatever the page's role gate said
+        # (EXP-SEC-06). Same move as `hr.EmployeeDocument` (F31b). Reachable
+        # only through the gated `expense_receipt_download` view.
+        storage=protected_storage,
         upload_to='expenses/receipts/', blank=True, null=True,
         validators=[FileExtensionValidator(['pdf', 'png', 'jpg', 'jpeg', 'gif', 'webp'])],
         verbose_name='Receipt / Bill Attachment',

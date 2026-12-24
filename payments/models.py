@@ -6,8 +6,32 @@ from django.utils import timezone
 from bookings.models import Booking, Installment
 
 
+def recompute_booking_balances(booking):
+    """Re-derive a booking's advance, status and installment plan from its rows.
+
+    Extracted from ``Payment._apply_balance_effects`` so an amendment that
+    moves a payment between bookings can recompute the *old* booking with
+    exactly the same logic as the new one.
+    """
+    booking.recalculate_advance_paid()
+    if booking.remaining_balance <= 0:
+        new_status = 'completed'
+    elif booking.delivery_date is None and booking.status == 'completed':
+        new_status = 'active'
+    else:
+        new_status = booking.status
+    if new_status != booking.status:
+        booking.status = new_status
+        booking.save(update_fields=['status', 'updated_at'])
+    if hasattr(booking, 'installment_plan'):
+        booking.installment_plan.recalculate()
+
+
 class PaymentQuerySet(models.QuerySet):
     def update(self, **kwargs):
+        # Deliberately NOT relaxed for amendments: the bulk path stays hard
+        # blocked for everyone. The amendment service always goes through
+        # instance.save(amendment=...), which is the audited route.
         protected = {
             'amount', 'booking', 'booking_id', 'received_into', 'received_into_id',
             'payment_date', 'payment_method',
@@ -15,10 +39,16 @@ class PaymentQuerySet(models.QuerySet):
         if protected:
             from django.core.exceptions import ValidationError
             from finance.models import Voucher
-            payment_ids = self.values_list('pk', flat=True)
-            if Voucher.objects.filter(
-                    reference_type='Payment', reference_id__in=payment_ids,
-                    status='posted').exists():
+            payment_ids = list(self.values_list('pk', flat=True))
+            posted = set(Voucher.objects.filter(
+                reference_type='Payment', reference_id__in=payment_ids,
+                status='posted').values_list('reference_id', flat=True))
+            reversed_out = set(Voucher.objects.filter(
+                reference_type='PaymentReversal', reference_id__in=payment_ids,
+                status='posted').values_list('reference_id', flat=True))
+            # Only a *live* posting is protected — see
+            # Payment._has_live_ledger_exposure.
+            if posted - reversed_out:
                 raise ValidationError(
                     'A posted payment cannot be changed. '
                     'Reverse the payment and create a new one.'
@@ -96,14 +126,71 @@ class Payment(models.Model):
     objects = PaymentQuerySet.as_manager()
 
     def _posted_receipt_exists(self):
+        """True if this payment has *ever* posted a receipt voucher.
+
+        Note this stays true forever once verified, because the ledger is
+        append-only — a reversal is a separate voucher, never an un-posting. Use
+        :meth:`_has_live_ledger_exposure` to ask whether the payment still moves
+        the books.
+        """
         if not self.pk:
             return False
         from finance.models import Voucher
         return Voucher.objects.filter(
             reference_type='Payment', reference_id=self.pk, status='posted').exists()
 
-    def _assert_posted_payment_immutable(self, previous):
-        if not previous or not self._posted_receipt_exists():
+    def _has_live_ledger_exposure(self):
+        """True while this payment still moves the books.
+
+        Posted **and not yet reversed**. A bounced, rejected or reversed payment
+        has both a posted receipt voucher *and* a posted reversal, so its net
+        effect on the ledger is nil — correcting such a payment cannot untie the
+        trial balance, and so does not need the reverse-and-repost amendment
+        machinery. Only a live posting does.
+
+        This is the test the immutability guards use. ``_posted_receipt_exists``
+        would lock a payment forever once it had been verified, even after the
+        money had been reversed back out.
+        """
+        if not self.pk:
+            return False
+        from finance.models import Voucher
+        if not Voucher.objects.filter(
+                reference_type='Payment', reference_id=self.pk,
+                status='posted').exists():
+            return False
+        reversed_out = Voucher.objects.filter(
+            reference_type='PaymentReversal', reference_id=self.pk,
+            status='posted').exists()
+        return not reversed_out
+
+    def _amendment_permits_change(self, amendment):
+        """True only for a live amendment of *this* payment that has already
+        reversed the old posting.
+
+        Requiring the reversing voucher to be posted first is what makes the
+        amendment path safe: a posted payment structurally cannot be mutated
+        until its previous posting has left the ledger, so the trial balance
+        cannot come untied through here. A truthy non-model value (``True``,
+        a pk, an amendment belonging to another payment) fails every clause.
+        """
+        if amendment is None or not getattr(amendment, 'pk', None):
+            return False
+        if getattr(amendment, 'payment_id', None) != self.pk:
+            return False
+        if getattr(amendment, 'applied_at', 'missing') is not None:
+            return False
+        from finance.models import Voucher
+        return Voucher.objects.filter(
+            reference_type='PaymentAmendmentReversal',
+            reference_id=amendment.pk, status='posted').exists()
+
+    def _assert_posted_payment_immutable(self, previous, amendment=None):
+        # Keyed on *live* exposure: a reversed payment contributes nothing to the
+        # ledger, so correcting it is safe and needs no amendment.
+        if not previous or not self._has_live_ledger_exposure():
+            return
+        if self._amendment_permits_change(amendment):
             return
         new_payment_date = self.payment_date
         if isinstance(new_payment_date, str):
@@ -122,7 +209,12 @@ class Payment(models.Model):
                 'Reverse the payment and create a new one.'
             )
 
-    def save(self, *args, **kwargs):
+    def save(self, *args, amendment=None, **kwargs):
+        """``amendment`` is the super-admin correction token — see
+        ``payments.amendments.amend_payment``. It is keyword-only, is never
+        forwarded to the database layer, and is the *only* way a posted
+        payment's financial fields may change.
+        """
         previous = None
         previous_status = None
         if self.pk:
@@ -131,17 +223,13 @@ class Payment(models.Model):
                 'payment_date', 'payment_method').first()
             if previous:
                 previous_status = previous['status']
-                self._assert_posted_payment_immutable(previous)
+                self._assert_posted_payment_immutable(previous, amendment=amendment)
         update_fields = kwargs.get('update_fields')
         status_saved = update_fields is None or 'status' in update_fields
         if not self.payment_id:
+            from core.models import IdSequence
             with transaction.atomic():
-                last_payment = Payment.objects.select_for_update().order_by('-id').first()
-                if last_payment:
-                    last_num = int(last_payment.payment_id.split('-')[1])
-                    self.payment_id = f'PAY-{str(last_num + 1).zfill(5)}'
-                else:
-                    self.payment_id = 'PAY-00001'
+                self.payment_id = IdSequence.allocate('PAY', Payment, 'payment_id')
         with transaction.atomic():
             super().save(*args, **kwargs)
             if status_saved and previous_status != 'verified' and self.status == 'verified':
@@ -150,8 +238,16 @@ class Payment(models.Model):
                     'rejected', 'bounced', 'reversed'):
                 self.post_reversal()
 
+    @property
+    def current_receipt(self):
+        """The receipt in force — the newest one that has not been superseded."""
+        return self.receipts.filter(is_superseded=False).order_by('-id').first()
+
     def _ensure_receipt(self):
-        receipt = self.receipts.order_by('id').first()
+        # Must look at the *current* receipt, not the oldest: after an
+        # amendment the original is superseded, and returning it here would
+        # resurrect a withdrawn document.
+        receipt = self.current_receipt
         if receipt is None:
             receipt = Receipt.objects.create(
                 payment=self, receipt_date=self.payment_date,
@@ -161,6 +257,29 @@ class Payment(models.Model):
             self.receipt_generated = True
             Payment.objects.filter(pk=self.pk).update(receipt_generated=True)
         return receipt
+
+    def supersede_receipt(self, amendment):
+        """Withdraw the current receipt and issue a replacement.
+
+        The superseded number is kept and marked, never reused — that is what a
+        fiscal document sequence requires. Returns ``(old, new)``.
+        """
+        old = self.current_receipt
+        new = Receipt.objects.create(
+            payment=self,
+            receipt_date=self.payment_date,
+            generated_by=amendment.amended_by,
+            amendment=amendment,
+            receipt_template=old.receipt_template if old else 'standard',
+        )
+        if old is not None:
+            old.is_superseded = True
+            old.superseded_by = new
+            old.superseded_at = timezone.now()
+            old.superseded_reason = amendment.reason
+            old.save(update_fields=['is_superseded', 'superseded_by',
+                                    'superseded_at', 'superseded_reason'])
+        return old, new
 
     def _apply_balance_effects(self):
         """Recompute booking and installment balances from payment rows."""
@@ -178,18 +297,7 @@ class Payment(models.Model):
                 self.unallocated_amount = unallocated
                 Payment.objects.filter(pk=self.pk).update(
                     unallocated_amount=unallocated)
-        booking.recalculate_advance_paid()
-        if booking.remaining_balance <= 0:
-            new_status = 'completed'
-        elif booking.delivery_date is None and booking.status == 'completed':
-            new_status = 'active'
-        else:
-            new_status = booking.status
-        if new_status != booking.status:
-            booking.status = new_status
-            booking.save(update_fields=['status', 'updated_at'])
-        if hasattr(booking, 'installment_plan'):
-            booking.installment_plan.recalculate()
+        recompute_booking_balances(booking)
 
     def _handle_verified_transition(self):
         if isinstance(self.payment_date, str):
@@ -443,6 +551,87 @@ class Refund(models.Model):
         ]
 
 
+class PaymentAmendment(models.Model):
+    """One audited super-admin correction of a posted payment.
+
+    Why this model exists at all: ``finance.Voucher`` is unique on
+    ``(reference_type, reference_id)`` and ``post_source_voucher`` returns an
+    existing voucher untouched, so a payment's own ``('Payment', pk)`` voucher
+    can never be re-posted, and ``('PaymentReversal', pk)`` is single-use (and
+    semantically means "this payment is dead" — ``booking_net_advances``
+    excludes such payments). Keying the two correcting vouchers on *this row's*
+    pk instead gives every amendment a fresh, idempotent key, so a payment can
+    be corrected any number of times while the original voucher survives
+    verbatim as the record of what was first posted.
+    """
+
+    #: Changing one of these rewrites the ledger: reverse, repost, reissue receipt.
+    LEDGER_FIELDS = ('amount', 'booking', 'received_into', 'payment_date',
+                     'payment_method')
+    #: No voucher (installments are not accounted for individually), but
+    #: balances on the old and new installment must be re-derived.
+    ALLOCATION_FIELDS = ('installment',)
+    #: Audit-only. These never trip the immutability guards.
+    DESCRIPTIVE_FIELDS = ('payment_type', 'reference_number', 'bank_name',
+                          'cheque_number', 'cheque_date', 'notes', 'method_data')
+    AMENDABLE_FIELDS = LEDGER_FIELDS + ALLOCATION_FIELDS + DESCRIPTIVE_FIELDS
+
+    payment = models.ForeignKey(
+        Payment, on_delete=models.PROTECT, related_name='amendments')
+    sequence = models.PositiveIntegerField(
+        help_text='1 for the first amendment of this payment, 2 for the next...')
+    reason = models.TextField(help_text='Why the payment was corrected. Permanent.')
+    before = models.JSONField(default=dict, blank=True)
+    after = models.JSONField(default=dict, blank=True)
+    changed_fields = models.JSONField(default=list, blank=True)
+    ledger_effect = models.BooleanField(
+        default=False,
+        help_text='True when a financial field changed and vouchers were written.')
+    reversal_voucher = models.ForeignKey(
+        'finance.Voucher', on_delete=models.PROTECT, null=True, blank=True,
+        related_name='payment_amendment_reversals')
+    repost_voucher = models.ForeignKey(
+        'finance.Voucher', on_delete=models.PROTECT, null=True, blank=True,
+        related_name='payment_amendment_reposts')
+    superseded_receipt = models.ForeignKey(
+        'payments.Receipt', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='superseded_by_amendment')
+    new_receipt = models.ForeignKey(
+        'payments.Receipt', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='issued_by_amendment')
+    amended_by = models.ForeignKey(
+        User, on_delete=models.PROTECT, related_name='payment_amendments')
+    created_at = models.DateTimeField(auto_now_add=True)
+    applied_at = models.DateTimeField(
+        null=True, blank=True,
+        help_text='Set once the correction has been fully applied.')
+
+    class Meta:
+        ordering = ['payment', 'sequence']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['payment', 'sequence'],
+                name='payment_amendment_sequence_unique',
+            ),
+        ]
+
+    def delete(self, *args, **kwargs):
+        from django.core.exceptions import ValidationError
+        raise ValidationError(
+            'Payment amendments are an audit record and cannot be deleted.')
+
+    @property
+    def diff(self):
+        """``[(field, before, after), ...]`` for display."""
+        return [
+            (field, self.before.get(field), self.after.get(field))
+            for field in (self.changed_fields or [])
+        ]
+
+    def __str__(self):
+        return f'Amendment #{self.sequence} of {self.payment.payment_id}'
+
+
 class Receipt(models.Model):
     receipt_id = models.CharField(max_length=20, unique=True, editable=False)
     payment = models.ForeignKey(Payment, on_delete=models.CASCADE, related_name='receipts')
@@ -454,29 +643,44 @@ class Receipt(models.Model):
     pdf_file = models.FileField(upload_to='receipts/%Y/%m/', blank=True)
     is_duplicate = models.BooleanField(default=False)
     cancellation_reason = models.TextField(blank=True)
+    # ── Supersession (super-admin amendment) ─────────────────────────────────
+    # A superseded receipt keeps its fiscal number forever — the number is
+    # never reused — and is replaced by `superseded_by`. This is distinct from
+    # `cancellation_reason` / `is_duplicate`, which belong to the bounce flow.
+    is_superseded = models.BooleanField(default=False)
+    superseded_by = models.OneToOneField(
+        'self', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='supersedes')
+    superseded_at = models.DateTimeField(null=True, blank=True)
+    superseded_reason = models.TextField(blank=True)
+    amendment = models.ForeignKey(
+        'payments.PaymentAmendment', on_delete=models.SET_NULL,
+        null=True, blank=True, related_name='receipts_issued',
+        help_text='The amendment that issued this replacement receipt.')
     
     def save(self, *args, **kwargs):
         if not self.receipt_id:
             from django.db import transaction
+            from core.models import IdSequence
             with transaction.atomic():
-                last_receipt = Receipt.objects.select_for_update().order_by('-id').first()
-                if last_receipt:
-                    last_num = int(last_receipt.receipt_id.split('-')[1])
-                    self.receipt_id = f'RCP-{str(last_num + 1).zfill(5)}'
-                else:
-                    self.receipt_id = 'RCP-00001'
+                self.receipt_id = IdSequence.allocate('RCP', Receipt, 'receipt_id')
 
         if not self.receipt_date:
             if self.payment and self.payment.payment_date:
                 self.receipt_date = self.payment.payment_date
             else:
-                from datetime import date
-                self.receipt_date = date.today()
+                # `timezone.localdate()`, not `date.today()`. The containers run
+                # UTC (no TZ is set in the Dockerfile or compose file) while the
+                # business runs Asia/Karachi, so between 00:00 and 05:00 PKT
+                # `date.today()` is still *yesterday* — and for the five hours
+                # after midnight on 1 July that puts a receipt in the fiscal
+                # year which closed that morning. `localdate()` honours
+                # settings.TIME_ZONE regardless of the container clock.
+                self.receipt_date = timezone.localdate()
 
         if not self.receipt_number:
-            from datetime import date
             from django.db import transaction
-            ref_date = self.receipt_date or date.today()
+            ref_date = self.receipt_date or timezone.localdate()
             if ref_date.month >= 7:
                 fy_start = ref_date.year
                 fy_end = ref_date.year + 1

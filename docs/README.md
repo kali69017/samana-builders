@@ -1,37 +1,38 @@
-# Samana Builders ERP — Documentation Index
+# Samana Builders ERP Documentation Index
+
+## Current user guide
+
+The detailed plain-language guide is in [user-guide/README.md](user-guide/README.md). It has one page per work area.
+
+| Page | Contents |
+|---|---|
+| [Start Here](user-guide/01-start-here.md) | Login, dashboard, menu, profile and roles |
+| [Customers](user-guide/02-customers.md) | Customer records, nominee, portal login and do not contact |
+| [Properties](user-guide/03-properties.md) | Projects, phases, plots, reservations and milestones |
+| [Bookings](user-guide/04-bookings.md) | Booking creation, confirmation, cancellation and delivery |
+| [Payments](user-guide/05-payments.md) | Recording, verifying, rejecting, reversing and receipts |
+| [Installments](user-guide/06-installments.md) | Payment plans, due dates and rescheduling |
+| [Refunds](user-guide/07-refunds.md) | Creating, approving and processing refunds |
+| [Leads and Agents](user-guide/08-leads-and-agents.md) | Enquiries, follow up, conversion and commission |
+| [Expenses](user-guide/09-expenses.md) | General expenses, company expenses and project costs |
+| [Finance](user-guide/10-finance.md) | Accounts, vouchers, ledger and controls |
+| [Reports](user-guide/11-reports.md) | Dashboard, financial reports, receivables and sales |
+| [HR](user-guide/12-hr.md) | Employees, attendance, leave and payroll |
+| [Notifications](user-guide/13-notifications.md) | Message logs and the do not contact rule |
+| [AI Tools](user-guide/14-ai.md) | Assistant, insights and HR assistant |
+| [Users and Access](user-guide/15-users-and-access.md) | Accounts, roles, passwords and audit logs |
+| [Settings and Backup](user-guide/16-settings-and-backup.md) | Company details and backups |
+| [Portal and Website](user-guide/17-portal-and-website.md) | Customer portal and public website |
+| [Troubleshooting and Words](user-guide/18-troubleshooting-and-words.md) | Common messages and a short word list |
+| [Access Matrix](user-guide/19-access-matrix.md) | Who can open and change each area |
+| [What Changed in This Release](user-guide/20-whats-new.md) | Pending payments, two-person checks and recent changes |
+
+## Older documents
 
 | Document | Audience | Contents |
 |---|---|---|
-| [USAGE.md](USAGE.md) | All ERP users (sales, accounts, HR, management, admin) | Step-by-step user guide for every module: who can do what + how |
-| [../TEST_PLAN.md](../TEST_PLAN.md) | Developers / QA | Test plan |
-| [../test_report.md](../test_report.md) | Developers / QA | Test results |
+| [USAGE.md](USAGE.md) | All ERP users | Older single-page user guide. The new guide above is more detailed and current. |
+| [../TEST_PLAN.md](../TEST_PLAN.md) | Developers and QA | Test plan |
+| [../test_report.md](../test_report.md) | Developers and QA | Test results |
 | [../sendpk_documentation.md](../sendpk_documentation.md) | Developers | SendPK SMS integration notes |
 | [../README.md](../README.md) | Everyone | Project overview |
-
-## USAGE.md section map
-
-| # | Module | Section |
-|---|---|---|
-| 1 | Roles & access | §1 User Roles |
-| 2 | Login / dashboard / profile | §2 Logging In |
-| 3 | Customers | §3 Customers Module |
-| 4 | Properties (projects & plots) | §4 Properties Module |
-| 5 | Reservations | §4.6 |
-| 6 | Bookings | §5 Bookings Module |
-| 7 | Payments | §6 Payments Module |
-| 8 | Receipts | §6.8 |
-| 9 | Installment plans | §7 Installment Plans |
-| 10 | Leads (CRM) | §8 Leads Module |
-| 11 | Agents | §9 Agents Module |
-| 12 | Expenses | §10.1 |
-| 13 | Finance (offices, costs, ledger) | §10.2 |
-| 14 | Reports (financial, receivables, sales) | §11 Reports |
-| 15 | HR (departments, employees, payroll, attendance, leaves) | §12 HR Module |
-| 16 | AI (assistant, insights, HR tools) | §13 AI Module |
-| 17 | Notifications | §14 Notifications |
-| 18 | User management | §15 User Management |
-| 19 | Audit logs | §16 Audit Logs |
-| 20 | Backup | §17 Database Backup |
-| 21 | Settings & milestones | §18 Settings |
-| 22 | Customer portal | §19 Customer Portal |
-| 23 | Troubleshooting | §20 Quick Troubleshooting |

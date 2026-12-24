@@ -172,8 +172,63 @@ docker compose ps
 ```
 
 The `worker` service drains the notification outbox continuously. The
-`scheduler` service runs `deploy/crontab`: the 08:00 reminder line and the
-02:15 retry line. Both use the same image and `x-app-env` environment as `web`.
+`scheduler` service runs `deploy/crontab` — three daily jobs, all on the
+**container clock, which is UTC** (no `TZ` is set anywhere, so 08:00 below is
+13:00 Asia/Karachi):
+
+| UTC | Job | What it does |
+|---|---|---|
+| 08:00 | `send_installment_reminders --days=7 --cooldown=6` | Installment reminders + overdue alerts |
+| 02:15 | `retry_failed_notifications --days=2` | Retries failed sends |
+| 01:00 | `expire_reservations` | Expires lapsed reservations, releases their plots |
+
+Both services use the same image and `x-app-env` environment as `web`.
+
+`expire_reservations` is new and worth one `--dry-run` on first deploy:
+
+```bash
+docker compose exec scheduler python manage.py expire_reservations --dry-run
+```
+
+Nothing previously expired a reservation — `expires_at` and the `expired`
+status both existed, but the only writer was the convert action, so a lapsed
+reservation stayed `active` and its plot stayed `reserved` for ever, locking
+that inventory out of sale. The command only releases a plot that is **still
+`reserved` and has no other live reservation**, so one that has since been
+booked or sold is left alone; on the dev data every lapsed row turned out to be
+exactly that case. It is idempotent, so a repeat run is harmless.
+
+### One-time step when first deploying the protected-uploads change
+
+`EmployeeDocument.file` moved from `MEDIA_ROOT` to `PROTECTED_MEDIA_ROOT`, so
+that CNIC scans and contracts stop being served directly by Caddy's
+`handle /media/*` (finding F31b). **The database stores a relative path, so the
+files do not move themselves** — after this release Django looks for them under
+the new root and every existing document 404s until they are moved.
+
+Two things are required, and the sequence above does neither on its own:
+
+1. The `web` service needs the `protected_media` volume (already in
+   `docker-compose.yml`). **Caddy must not mount it** — if it does, its
+   `file_server` answers before Django and the permission check is bypassed,
+   which is the whole bug this change exists to fix.
+2. Run the move once, after `docker compose up -d`:
+
+```bash
+docker compose exec web python manage.py move_protected_uploads --dry-run
+docker compose exec web python manage.py move_protected_uploads
+```
+
+Idempotent — a file already in place is left alone, and one missing from both
+roots is reported rather than failing, since a database restored without its
+media volume is a real situation. Safe to re-run if you are unsure whether it
+has been done.
+
+Backups taken before this release do not contain these files at all
+(`build_backup_zip` only swept `MEDIA_ROOT`); from this release they are
+archived under a separate `protected_media/` prefix and the restore summary
+counts them separately, so "0 protected files" on a restore means the archive
+predates the fix rather than that there was nothing to restore.
 
 ## Production release validation on the server
 

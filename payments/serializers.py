@@ -1,6 +1,8 @@
 from rest_framework import serializers
 from django.db.models import Sum
-from .models import Payment, Receipt, Refund, PaymentAllocation, PaymentAttachment
+from .models import (
+    Payment, PaymentAmendment, Receipt, Refund, PaymentAllocation, PaymentAttachment,
+)
 
 
 # ─── ATTACHMENTS ─────────────────────────────────────────────────────────────────
@@ -22,6 +24,34 @@ class PaymentAttachmentSerializer(serializers.ModelSerializer):
 
 
 # ─── RECEIPTS ────────────────────────────────────────────────────────────────────
+
+class PaymentAmendmentSerializer(serializers.ModelSerializer):
+    """Read-only view of an audited payment correction."""
+    amended_by_name = serializers.CharField(
+        source='amended_by.get_full_name', read_only=True, allow_null=True)
+    payment_ref = serializers.CharField(source='payment.payment_id', read_only=True)
+    reversal_voucher_number = serializers.CharField(
+        source='reversal_voucher.voucher_number', read_only=True, allow_null=True)
+    repost_voucher_number = serializers.CharField(
+        source='repost_voucher.voucher_number', read_only=True, allow_null=True)
+    new_receipt_number = serializers.CharField(
+        source='new_receipt.receipt_number', read_only=True, allow_null=True)
+    superseded_receipt_number = serializers.CharField(
+        source='superseded_receipt.receipt_number', read_only=True, allow_null=True)
+
+    class Meta:
+        model = PaymentAmendment
+        fields = ['id', 'payment', 'payment_ref', 'sequence', 'reason',
+                  'before', 'after', 'changed_fields', 'ledger_effect',
+                  'reversal_voucher', 'reversal_voucher_number',
+                  'repost_voucher', 'repost_voucher_number',
+                  'superseded_receipt', 'superseded_receipt_number',
+                  'new_receipt', 'new_receipt_number',
+                  'amended_by', 'amended_by_name', 'created_at', 'applied_at']
+        # Everything is read-only: an amendment is only ever created by the
+        # amend_payment service, never by deserialising user input.
+        read_only_fields = fields
+
 
 class ReceiptSerializer(serializers.ModelSerializer):
     generated_by_name = serializers.CharField(source='generated_by.username', read_only=True, allow_null=True)
@@ -164,7 +194,7 @@ class PaymentSerializer(serializers.ModelSerializer):
                             'created_by', 'verified_by', 'verified_at', 'receipt_generated']
 
     def validate(self, attrs):
-        if self.instance and self.instance.pk and self.instance._posted_receipt_exists():
+        if self.instance and self.instance.pk and self.instance._has_live_ledger_exposure():
             protected = {
                 'amount', 'booking', 'received_into', 'payment_date', 'payment_method',
             } & set(attrs)
@@ -173,6 +203,25 @@ class PaymentSerializer(serializers.ModelSerializer):
                     'A posted payment cannot be changed. '
                     'Reverse the payment and create a new one.'
                 )
+
+        # PAY-EC-12: the cheque rule lived only in PaymentCreateSerializer and
+        # PaymentForm.clean, so a PATCH could turn a cash payment into a cheque
+        # with no cheque number and no bank name.  Tested on the *merged* state
+        # so a partial PATCH that leaves payment_method alone keeps whatever
+        # the instance already has, and a PATCH that only sets a cheque number
+        # on an existing cheque payment is not spuriously refused.
+        def merged(field):
+            if field in attrs:
+                return attrs[field]
+            return getattr(self.instance, field, None) if self.instance else None
+
+        if merged('payment_method') == 'cheque':
+            if not merged('cheque_number'):
+                raise serializers.ValidationError(
+                    {'cheque_number': 'Cheque number is required for cheque payments'})
+            if not merged('bank_name'):
+                raise serializers.ValidationError(
+                    {'bank_name': 'Bank name is required for cheque payments'})
         return attrs
 
     def validate_amount(self, value):

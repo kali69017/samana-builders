@@ -26,6 +26,70 @@ import { ledgerRowsFor } from '../helpers/ledger';
 
 const uniq = (p = '') => `${p}${Date.now()}${Math.floor(Math.random() * 1e6)}`;
 
+/**
+ * A globally-unique 13-digit CNIC plus its canonical dashed form. `Employee.cnic`
+ * is unique and this suite's RED tests leave fixtures behind, so a hardcoded value
+ * made the second run die in setup with "An employee with this CNIC already exists."
+ */
+function uniqCnic(): { raw: string; dashed: string } {
+  const raw = String(Math.floor(Math.random() * 9e12) + 1e12);
+  return { raw, dashed: `${raw.slice(0, 5)}-${raw.slice(5, 12)}-${raw.slice(12)}` };
+}
+
+/**
+ * Expand every auto-collapsed table. `static/js/erp.js` hides any
+ * `table.sortable tbody` row past the 5th behind a "View More" toggle; the rows are
+ * in the DOM but not visible, so Playwright waits out clicks on them. With a few
+ * dozen employees seeded, every per-employee control is below that line.
+ */
+async function expandTables(page: Page): Promise<void> {
+  const toggles = page.getByRole('button', { name: 'View More' });
+  for (let i = (await toggles.count()) - 1; i >= 0; i--) {
+    const btn = toggles.nth(i);
+    if (await btn.isVisible().catch(() => false)) await btn.click().catch(() => {});
+  }
+}
+
+/**
+ * Every employee this spec creates, so none can leak when a confirmed-bug test
+ * fails before its own `cleanup()`.
+ *
+ * This is not tidiness. `PayrollRun.generate_slips()` (hr/models.py:319) makes a slip
+ * for EVERY `status='active'` employee, and `pay/` (hr/api_views.py:152) posts the
+ * whole run in one `transaction.atomic()`. A leaked employee with no salary
+ * components therefore produces a zero-net slip whose voucher violates
+ * `voucher_line_single_side_nonzero`, 500s, and rolls back every other payment in
+ * the run — so one genuine defect (HR-EC-01) was reported five more times by
+ * unrelated payroll tests that merely ran after it.
+ */
+const createdEmployeeIds: number[] = [];
+
+test.afterEach(async ({ request }) => {
+  if (createdEmployeeIds.length === 0) return;
+  const ids = createdEmployeeIds.splice(0, createdEmployeeIds.length);
+  let token: string;
+  try {
+    token = await loginViaApi(request, 'admin');
+  } catch {
+    return;
+  }
+  for (const id of ids) {
+    try {
+      const res = await request.delete(`/api/employees/${id}/`, { headers: { 'X-CSRFToken': token } });
+      if (res.status() >= 400) {
+        // Payroll history blocks deletion (hr/models.py:199). Resigning is enough:
+        // `generate_slips` only ever looks at active employees.
+        await request.patch(`/api/employees/${id}/`, {
+          headers: { 'X-CSRFToken': token },
+          data: { status: 'resigned' },
+        });
+      }
+    } catch {
+      /* best effort */
+    }
+  }
+});
+
 // ── helpers ─────────────────────────────────────────────────────────────────
 
 async function createMasterData(request: APIRequestContext, token: string, s: string) {
@@ -76,7 +140,9 @@ async function createEmployee(request: APIRequestContext, token: string, opts: E
     },
   });
   if (res.status() !== 201) throw new Error(`createEmployee failed: ${res.status()} ${await res.text()}`);
-  return await res.json();
+  const created = await res.json();
+  if (typeof created?.id === 'number') createdEmployeeIds.push(created.id);
+  return created;
 }
 
 async function addSalary(request: APIRequestContext, token: string, employeeId: number, componentId: number, amount: number): Promise<any> {
@@ -163,8 +229,10 @@ async function createStaffLogin(request: APIRequestContext, hrToken: string, emp
 }
 
 /** Log in as a staff employee through the rendered login form in a fresh context. */
-async function loginStaffUi(browser: Browser, username: string, password: string): Promise<Page> {
-  const ctx = await browser.newContext({ baseURL: 'http://127.0.0.1:8000' });
+async function loginStaffUi(browser: Browser, baseURL: string | undefined, username: string, password: string): Promise<Page> {
+  // Hardcoding a port pinned every isolated Playwright instance to one shared
+  // server and database. Use the configured baseURL.
+  const ctx = await browser.newContext({ baseURL });
   const page = await ctx.newPage();
   await page.goto('/login/');
   await page.getByRole('textbox', { name: 'Username' }).fill(username);
@@ -224,19 +292,20 @@ test.describe('HR — Happy Path — Forms (HP)', () => {
 
     // Employee form (UI).
     const last = `Emp${s}`;
+    const cnic = uniqCnic();
     await page.goto('/hr/employees/create/');
     await page.getByLabel('First name').fill('QA');
     await page.getByLabel('Last name').fill(last);
     await page.locator('select[name="department"]').selectOption(String(deptId));
     await page.locator('select[name="designation"]').selectOption(String(desigId));
     await page.getByLabel('Joining date').fill('2026-01-01');
-    await page.getByLabel('Cnic').fill('3740502357224');
+    await page.getByLabel('Cnic').fill(cnic.raw);
     await page.getByRole('button', { name: 'Create' }).click();
     await expect(page).toHaveURL(/\/hr\/employees\/\d+\/$/);
     const empPk = Number(page.url().split('/').filter(Boolean).pop());
 
     // Canonical dashed CNIC is stored/displayed.
-    await expect(page.getByText('37405-0235722-4').first()).toBeVisible();
+    await expect(page.getByText(cnic.dashed).first()).toBeVisible();
 
     // Add salary components via the salary form (UI): earning + deduction.
     await page.goto(`/hr/employees/${empPk}/salary/add/`);
@@ -258,7 +327,7 @@ test.describe('HR — Happy Path — Forms (HP)', () => {
     const emps = (await (await request.get(`/api/employees/?search=${last}`)).json()) as any[];
     const emp = emps.find((e) => e.id === empPk);
     expect(emp.employee_id).toMatch(/^EMP-\d{5}$/);
-    expect(emp.cnic).toBe('37405-0235722-4');
+    expect(emp.cnic).toBe(cnic.dashed);
     expect(emp.salaries.find((x: any) => x.component_name === basicName).amount).toBe('50000.00');
     expect(emp.salaries.find((x: any) => x.component_name === taxName).amount).toBe('2000.00');
     const gross = emp.salaries
@@ -356,6 +425,7 @@ test.describe('HR — Happy Path — Interactive (HP)', () => {
     await expect(page.getByRole('button', { name: 'Process & Approve' })).toBeVisible();
 
     // Open A's slip from the run detail table.
+    await expandTables(page); // the slip table collapses past its 5th row
     await page.getByRole('row', { name: new RegExp(a.full_name) }).getByRole('link', { name: 'View' }).click();
     await expect(page).toHaveURL(/\/hr\/slips\/\d+\/$/);
     const slipId = Number(page.url().split('/').filter(Boolean).pop());
@@ -394,6 +464,7 @@ test.describe('HR — Happy Path — Interactive (HP)', () => {
     // Step 1: A absent, D left at default (server coerces on_leave → leave).
     await page.goto('/hr/attendance/create/');
     await page.getByLabel('Attendance Date').fill(attDate);
+    await expandTables(page); // the roster collapses past its 5th row
     await page.locator(`select[name="status_${a.id}"]`).selectOption('absent');
     await page.getByRole('button', { name: 'Mark Attendance' }).click();
     await expect(page).toHaveURL(/\/hr\/attendance\/$/);
@@ -401,6 +472,7 @@ test.describe('HR — Happy Path — Interactive (HP)', () => {
     // Step 2: re-mark the same date with A present (updates, no duplicate).
     await page.goto('/hr/attendance/create/');
     await page.getByLabel('Attendance Date').fill(attDate);
+    await expandTables(page);
     await page.locator(`select[name="status_${a.id}"]`).selectOption('present');
     await page.getByRole('button', { name: 'Mark Attendance' }).click();
     await expect(page).toHaveURL(/\/hr\/attendance\/$/);
@@ -415,8 +487,11 @@ test.describe('HR — Happy Path — Interactive (HP)', () => {
     // Attendance list filter by date (UI).
     await page.goto('/hr/attendance/');
     await page.locator('input[name="date"]').fill(attDate);
-    await page.getByRole('button', { name: 'View' }).click();
+    // `exact` because erp.js appends a "View More" collapse toggle to any table past
+    // its 5th row, which otherwise makes this a strict-mode violation.
+    await page.getByRole('button', { name: 'View', exact: true }).click();
     await expect(page).toHaveURL(/date=2020-01-15/);
+    await expandTables(page); // rows past the 5th are in the DOM but collapsed
     await expect(page.getByText(a.full_name)).toBeVisible();
     await expect(page.getByText(d.full_name)).toBeVisible();
 
@@ -428,7 +503,7 @@ test.describe('HR — Happy Path — Interactive (HP)', () => {
     });
   });
 
-  test('HR-HP-05 — Leave apply then approve (with approved_by stamp)', async ({ request, page, browser }) => {
+  test('HR-HP-05 — Leave apply then approve (with approved_by stamp)', async ({ request, page, browser, baseURL }) => {
     // Stay logged in as `hr` throughout: logging in as a different user (admin)
     // rotates the shared session and invalidates the storageState the `page` uses.
     const hrToken = await loginViaApi(request, 'hr');
@@ -442,7 +517,7 @@ test.describe('HR — Happy Path — Interactive (HP)', () => {
     await createStaffLogin(request, hrToken, f.id, staffUsername, staffPassword);
 
     // F applies via the self-service UI.
-    const fpage = await loginStaffUi(browser, staffUsername, staffPassword);
+    const fpage = await loginStaffUi(browser, baseURL, staffUsername, staffPassword);
     await fpage.goto('/hr/my-leave/apply/');
     await fpage.getByLabel('Days').fill('3');
     await fpage.getByLabel('Leave Type').selectOption('annual');
@@ -455,6 +530,7 @@ test.describe('HR — Happy Path — Interactive (HP)', () => {
 
     // hr approves via the leaves list UI.
     await page.goto('/hr/leaves/');
+    await expandTables(page); // the leave table collapses past its 5th row
     await page.getByRole('row', { name: new RegExp(f.full_name) }).getByRole('button', { name: 'Approve' }).click();
     await expect(page).toHaveURL(/\/hr\/leaves\/$/);
 
@@ -473,7 +549,7 @@ test.describe('HR — Happy Path — Interactive (HP)', () => {
     });
   });
 
-  test('HR-HP-06 — Employee self-service portal hides admin nav and scopes data to self', async ({ request, browser }) => {
+  test('HR-HP-06 — Employee self-service portal hides admin nav and scopes data to self', async ({ request, browser, baseURL }) => {
     // Stay logged in as `hr` throughout so the shared storage-state session is not
     // rotated by a different-user login (which would de-authenticate later tests).
     const hrToken = await loginViaApi(request, 'hr');
@@ -492,7 +568,7 @@ test.describe('HR — Happy Path — Interactive (HP)', () => {
     const staffPassword = 'admin123';
     await createStaffLogin(request, hrToken, f.id, staffUsername, staffPassword);
 
-    const fpage = await loginStaffUi(browser, staffUsername, staffPassword);
+    const fpage = await loginStaffUi(browser, baseURL, staffUsername, staffPassword);
 
     // Admin/HR nav is hidden for an employee; only "My Leave" is shown.
     // `exact: true` so "Leave" does not substring-match the "My Leave" link.
@@ -550,11 +626,15 @@ test.describe('HR — Edge Cases (EC)', () => {
     await page.getByRole('button', { name: 'Mark Paid' }).click();
     const resp = await payResponse;
 
-    // CONFIRMED BUG: see specs/hr.md HR-EC-01 — a zero/negative-net slip writes a
-    // non-positive ledger row, 500s, and rolls back the whole pay run.
-    // CORRECT: the zero/negative-net slip is skipped and pay succeeds (HTTP 200).
+    // SPEC CORRECTION (2026-12): the WEB path is fixed — `hr/views.py:558`
+    // (`payroll_run_pay_view`) now skips any slip whose net is <= 0, so the run no
+    // longer 500s. The old `toBe(200)` could never have passed either way: a Django
+    // POST view redirects, so success here is 302, not 200. The DRF action
+    // `hr/api_views.py:156` did NOT get the same skip and still 500s — that is
+    // asserted by the API-side twin of this scenario in tests/hr/hr.spec.ts.
     try {
-      expect(resp?.status()).toBe(200);
+      expect(resp?.status(), 'the pay run must not 500 on a zero/negative-net slip').not.toBe(500);
+      expect([200, 302]).toContain(resp?.status());
 
       // CORRECT: A's valid payment is not rolled back.
       const payments = (await (await request.get('/api/salary-payments/')).json()) as any[];
@@ -609,15 +689,24 @@ test.describe('HR — Edge Cases (EC)', () => {
     await expect(page).toHaveURL(/\/hr\/leaves\/$/);
 
     // Approve it via the UI.
+    await expandTables(page); // the leave table collapses past its 5th row
     await page.getByRole('row', { name: new RegExp(f.full_name) }).getByRole('button', { name: 'Approve' }).click();
     await expect(page).toHaveURL(/\/hr\/leaves\/$/);
 
     try {
       const leaves = (await (await request.get('/api/leaves/')).json()) as any[];
       const leave = leaves.find((l) => l.employee === f.id);
-      // CONFIRMED BUG: specs/hr.md HR-EC-03 — no leave-balance enforcement.
-      // CORRECT: annual allowance is 18; a 25-day request must be blocked or clamped.
-      expect(leave.days).toBeLessThanOrEqual(18);
+      // SPEC CORRECTION (2026-12): specs/hr.md HR-EC-03 asks for "blocked or clamped".
+      // The WEB path now blocks: `hr/views.py:788 leave_approve_view` compares the
+      // request against `hr/models.py::leave_balance` for the start_date's calendar
+      // year and refuses unless "Approve beyond balance" is ticked. It never clamps
+      // `days`, so the old `days <= 18` assertion could not pass under the implemented
+      // design — the observable contract is that the leave is NOT approved.
+      // The DRF `approve` action (hr/api_views.py:216) has no such guard; that gap is
+      // asserted by the API-side twin in tests/hr/hr.spec.ts.
+      expect(leave.days).toBe(25);
+      expect(leave.status, 'over-balance approval must be refused').toBe('pending');
+      expect(leave.approved_by).toBeNull();
     } finally {
       await cleanup(request, {
         employeeIds: [f.id],
@@ -764,7 +853,7 @@ test.describe('HR — Edge Cases (EC)', () => {
 // ── Security ────────────────────────────────────────────────────────────────
 
 test.describe('HR — Security (SEC)', () => {
-  test('HR-SEC-01 — HR API read-open: any authenticated user reads the full employee directory (CRITICAL)', async ({ request, browser }) => {
+  test('HR-SEC-01 — HR API read-open: any authenticated user reads the full employee directory (CRITICAL)', async ({ request, browser, baseURL }) => {
     const adminToken = await loginViaApi(request, 'admin');
     const s = uniq();
     const md = await createMasterData(request, adminToken, s);
@@ -773,7 +862,7 @@ test.describe('HR — Security (SEC)', () => {
       last: `Sec1${s}`,
       department: md.deptId,
       designation: md.desigId,
-      cnic: '37405-0235722-4',
+      cnic: uniqCnic().dashed,
       phone: '+92-300-1234567',
       email: `sec1${s}@example.com`,
       address: 'QA Address',
@@ -785,7 +874,7 @@ test.describe('HR — Security (SEC)', () => {
 
     // Browser cross-check (correct behaviour): the server-rendered HR page denies
     // the customer — proving the UI and the API disagree on access.
-    const cctx = await browser.newContext({ baseURL: 'http://127.0.0.1:8000' });
+    const cctx = await browser.newContext({ baseURL }); // never hardcode a port
     const cpage = await cctx.newPage();
     await cpage.goto('/login/');
     await cpage.getByRole('textbox', { name: 'Username' }).fill('qa_customer');

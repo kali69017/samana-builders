@@ -7,9 +7,300 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Real Estate Management ERP + corporate website for Samana Builders & Developers. Django 6.0 + Django REST Framework backend serving two frontends: a server-rendered ERP (Django templates) and a corporate marketing site (also Django templates, with a compiled React build artifact in `frontend/dist/`). SQLite for dev, PostgreSQL for production.
 
 > Current operating guide: `AGENTS.md`.
-> Current production release: `40446b4`.
-> Production was wiped on 2026-11-22. Only `superadmin` remains.
-> This file is historical context and may lag behind `AGENTS.md`.
+> Current production release: `f6243b5`.
+> Production was wiped on 2026-11-22 and has since received live business data.
+> `AGENTS.md` remains the authoritative current operating guide.
+
+> **Nothing in this working tree is committed.** Production runs `f6243b5`; the tree is
+> ~0 commits ahead with **12 pending migrations** and four batches of uncommitted work. Do not
+> commit or push without the owner's explicit say-so.
+>
+> **Two deploy steps are mandatory and easy to miss** — both are one-time, both silently break
+> files if skipped (see `DEPLOY.md`):
+> 1. `python manage.py move_protected_uploads` — employee documents **and** expense receipts
+>    moved out of `MEDIA_ROOT`; the database stores relative paths, so the bytes do not move
+>    themselves and every existing file 404s until this runs.
+> 2. The `protected_media` volume must be mounted on `web` and **never on `caddy`** — if Caddy
+>    can see it, its `file_server` answers before Django and the permission check is bypassed,
+>    which is the entire bug this change exists to fix.
+
+## Security + full browser sweep — local only, NOT pushed (2026-12-22)
+
+The largest batch in this file. A full Playwright pass over the whole ERP (589 scenarios, all
+25 spec files) plus the first-ever run of the Django suite against **PostgreSQL**. Found and
+fixed **7 privilege-escalation holes** and ~25 correctness bugs. Nothing committed; production
+still runs `f6243b5`.
+
+### The seven security holes — one sentence explains six of them
+
+**The web route was gated and its API twin was not.** Every one of these had a correct
+`@management_or_above` / `@admin_or_above` decorator on the HTML view and nothing on the DRF
+action. Maker-checker was enforced where users look and bypassable where they don't.
+
+| Hole | Effect | Fix |
+|---|---|---|
+| `POST /api/save-theme/` | Saving a **colour** minted a role: `get_or_create(UserProfile)` + `role` defaults to `'sales'` → `/api/bookings/` 403 → 200 | `core/views.py` — update only, never create |
+| `POST /profile/` | Same escalation via `UserProfileForm(request.POST)` with no `instance=` | `core/views.py` — bind to an existing profile only |
+| AI API (12 endpoints) | `IsAuthenticated` only; a portal customer reached 6, incl. `/api/ai/health/` leaking `api_key_configured` | `ai/api_views.py::IsAiUser` + `AiApiView` |
+| Portal login overwrite | Re-issuing a customer login orphaned the old `User`, which then escaped portal confinement onto the staff dashboard | `customers/serializers.py`, `customers/forms.py` |
+| Office expense / project cost `approve`+`pay` | `accounts` posted **Rs 100,000** out of the bank via API; web returns 302 | `finance/api_views.py::IsApprover` |
+| Refund `approve`, `mark_bounced` | `accounts` approved money out / reversed a verified payment | `payments/api_views.py::IsAdminOrAbove` |
+| Login user enumeration | Deactivated account answered 403 **regardless of password** — a free account-existence oracle | `api/views.py` — gate the message on the password |
+
+**`UserProfile.role` defaulting to `'sales'` is the root cause of the first two**, and there is
+no safe role to create, so the answer is never to create one implicitly.
+`core/tests_save_theme_escalation.py` carries an **AST-based** guard over the whole codebase for
+both spellings (`get_or_create` and a form bound without `instance=`) — a text-based guard was
+tried first and failed on the comments explaining the fix.
+
+```bash
+python manage.py audit_dashboard_access     # run this against PRODUCTION
+```
+
+`dashboard_view` is gated **deny-by-exception**: `@login_required`, redirect employees, redirect
+portal customers, and *everything else falls through* to the full business dashboard — revenue,
+booking and customer totals. So any account with no `UserProfile`, no `Employee` and no
+`Customer` reads as staff. That is how the orphaned-login escalation above paid off, and the
+command lists every account currently in that state. **It reports only; it never deactivates** —
+on a live system some may be legitimate accounts mid-setup. On the dev database it found 17, of
+which **two were real people with real logins and no role**.
+
+Making `dashboard_view` allow-by-role is the proper fix and is deliberately **not** done here: it
+would lock out every profile-less account, and that set cannot be seen from here. Run the audit
+against production first, then decide.
+
+### Testing infrastructure (new, and the reason the above was findable)
+
+```powershell
+.\deploy\pg_test.ps1                              # whole suite on PostgreSQL
+.\deploy\pg_test.ps1 -TestLabels payments,finance # one or more apps
+```
+
+**A green suite on SQLite says very little about production.** The suite runs SQLite; production
+runs PostgreSQL. `deploy/pg_test.ps1` stands up a throwaway cluster from the installed Postgres
+binaries, runs the suite, and deletes it — **no administrator rights**, never touches an existing
+service. Four real defects were found this way (see the divergence table under *Commands*).
+
+```bash
+python deploy/pw_instances.py create --count 7   # isolated Playwright instances
+cd pw/03 && npx playwright test tests/payments/payments.spec.ts
+```
+
+**Run Playwright from inside the instance directory.** `use.storageState`, the 21
+`test.use({ storageState: 'tests/.auth/<role>.json' })` sites and `auth.setup.ts`'s write path
+are all resolved against the **current working directory**, not the config file. Running
+`-c pw/NN/playwright.config.ts` from the repo root makes all seven instances share one
+`tests/.auth/`, where each overwrites the others' session cookies with ones only valid on its own
+server — they de-authenticate each other continuously and the failures look exactly like
+application bugs. `cd` into the instance and every relative path resolves inside it.
+
+### Things that will bite the next person
+
+- **`Model.objects.create()` is unvalidated throughout.** Length limits are enforced only on
+  form-based paths. Three sweep failures were tests writing over-length data straight to the ORM,
+  and one was a real public 500 (`lead_submit_view`). Any view, importer or API action writing
+  directly to the ORM is one long input away from a PostgreSQL `DataError`.
+- **Don't trust a bug report over the code.** `mark_bounced` was reported as "reverses a verified
+  payment with no status guard". A guard was added; **eight committed tests failed**. Bouncing a
+  verified cheque is the *feature* — banks return cheques days after clearing. Reverted. Always
+  grep for tests asserting the current behaviour before changing it.
+- **`booked` / `sold` are flow-managed.** `change_status` refuses them (a sold plot could be
+  re-listed as `available`). Fixtures needing those states use
+  `tests/fixtures/properties_orm.py set_plot_status`, not the API.
+- **`DELETE /api/projects|plots/` now refuse** while children exist, so Playwright cleanup must
+  delete booking → plot → project. The old helpers swallowed errors, so this would have leaked
+  every fixture row silently.
+- **PostgreSQL sequences are not transactional**, so `TestCase`'s rollback does not rewind them
+  and pks climb across tests; SQLite's `sqlite_sequence` *is* rolled back. A test asserting
+  `args=[1]` passes on SQLite and fails on the backend production runs.
+
+### Still open — two decisions, not effort
+
+1. **May `sales` read price history?** Blocking portal customers was the easy half.
+   `ReadOnlyForLowerRoles` still admits `sales`, and `PlotDetailSerializer.price_history` returns
+   the same rows, so tightening the dedicated endpoint alone achieves nothing. A parity test
+   fails if anyone tightens one side without the other.
+2. **Project-cost API `approve`/`pay` was tightened to management**, overriding three committed
+   tests that used `accounts`. Pinned by `test_api_accounts_cannot_approve_or_pay`; delete
+   `ApproverGatedMixin` from `ProjectCostViewSet` to overrule.
+
+### Operational changes
+
+- **Log rotation** — `docker-compose.yml` `x-logging` (50 MB × 5) on all five services; cron
+  output redirected to `/proc/1/fd/1`; a `LOGGING` block in settings. There was none, and
+  Django's default routes `django.request` errors to `mail_admins` with no `ADMINS` set — **500
+  tracebacks were written nowhere at all** under `DEBUG=False`.
+- **`date.today()` → `timezone.localdate()`**, 21 sites. Containers run UTC, the business runs
+  Asia/Karachi, so for the first five hours of each local day `date.today()` returned *yesterday*
+  — receipts filed into the closed fiscal year, overdue installments under-reported.
+  `core/tests_timezone_dates.py` has an AST guard.
+- **New cron job**: `expire_reservations` at 01:00 UTC. Nothing ever expired a reservation, so
+  lapsed ones held their plots for ever. It only releases a plot still `reserved` with no other
+  live reservation — on the dev data every lapsed row was that careful case.
+- **Expense receipts** moved to `protected_storage` (`expenses/0007`) + gated
+  `expense_receipt_download` view. Like employee documents, **`move_protected_uploads` must be
+  run once after deploy** or existing files 404. It now covers both models.
+
+## In progress — local only, NOT pushed (2026-12-06)
+
+Fifteen features across three batches, plus a fourth batch of sixteen bug fixes found by the
+test pass, are implemented in the working tree and **have not been committed, pushed or
+deployed**. Production still runs `f6243b5`. Do not push without the user's explicit say-so.
+Migrations pending: `hr/0004`, `payments/0010`, `core/0012`-`0013`, `bookings/0009`-`0012`.
+
+| Item | Where | Migration |
+|---|---|---|
+| Numeric inputs no longer change on mouse wheel | `static/js/erp.js` (one delegated `wheel` guard fixes all 55 `NumberInput` fields), `templates/base.html` cache-buster | none |
+| `Employee.manager` + employee documents | `hr/models.py`, `hr/forms.py` (`MultiFileField`), `hr/views.py`, `templates/hr/employee_detail.html` | `hr/0004` |
+| Plot inventory CSV import (upload → preview → confirm) | `properties/importers.py`, `core/views_plot_import.py`, `templates/plot_import_*.html` | none — `PlotImport` already existed |
+| Trial Balance report + Excel/PDF | `finance/reports.py::build_trial_balance`, `finance/views.py`, `templates/finance/trial_balance*.html` | none |
+| Super-admin payment amendment (reverse & repost) | `payments/amendments.py`, `payments/models.py::PaymentAmendment`, `finance/accounting.py` | `payments/0010` |
+| Per-user granular permissions | `core/capabilities.py`, `core/models.py::UserPermission`, `core/views_permissions.py` | `core/0012` |
+
+A second batch of four changes followed, in the same uncommitted tree:
+
+| Item | Where | Migration |
+|---|---|---|
+| Salary deductions editable | `hr/views.py::employee_salary_edit_view` + route; Action column added to `templates/hr/salary_components.html` (its edit/delete views existed but were unreachable); slip-item lock moved from `status != 'draft'` to `status == 'paid'` | none |
+| Closed projects hidden from booking | `Project.BOOKABLE_STATUSES`; `BookingForm.plot` / `ReservationForm.plot` querysets; `BookingCreateSerializer.validate` | none |
+| Bounced/rejected payments editable | `Payment._has_live_ledger_exposure()` replaces `_posted_receipt_exists()` in all five immutability guards; `PaymentBouncedEditForm`; `payment_edit` opened to `admin_or_above` | none |
+| Manual installment-plan CRUD | `InstallmentPlan.is_manually_edited` + `refresh_statuses()` / `renumber()` / `assert_deletable()`; seven new routes in `bookings/views_installments.py` | `bookings/0009` |
+
+A third batch — plan templates and restructuring a live plan — in the same uncommitted tree:
+
+| Item | Where | Migration |
+|---|---|---|
+| Booking picker lost the plan silently | `core/views.py` (the bare `except DoesNotExist: pass` now messages; `is_active` checked on POST as it was on GET; zero-installment template refused), `plan_templates_api_view` given separate `plot_id`/`project_id` resolution + a role gate, `templates/booking_form.html` filters the picker to the plot's project | none |
+| Plan template CRUD | `bookings/views_installments.py` (five views on the `ExpenseCategory` shape), `InstallmentPlanTemplateForm` (`is_active` added, balloon-trio validation), `templates/installment_plan_template*.html` | `bookings/0010` (ordering) |
+| Restructure a running plan | `bookings/restructure.py`, `PlanRestructureForm`, `installment_plan_restructure` + `installment_plan_apply_template` routes, `templates/installment_plan_restructure.html` | `bookings/0011` |
+| Installment API guards | `bookings/api_views.py` `perform_create`/`perform_update`/`perform_destroy` on three ViewSets; `InstallmentSerializer.validate` + `to_internal_value`; `InstallmentPlanSerializer` exposes `template` read-only | none |
+
+A fourth batch — bug fixes from the manual/Playwright test pass, same uncommitted tree:
+
+Eleven findings (F9-F19) were fixed with regression cover during the first fixing pass; a
+further seven (F20-F26) came out of triaging the bookings Playwright suite afterwards, which
+is now **green at 46 of 46**. All local, nothing pushed.
+
+| Item | Where | Migration |
+|---|---|---|
+| Booking transfer page rendered **no form fields** (F20) | new `bookings/forms.py::BookingTransferForm`; `core/views.py::booking_transfer_view` rewritten to use it | none |
+| `booking_detail.html` read two non-existent fields (F20b) | `completed_date` → `delivery_date`, `cancelled_date` → `cancelled_at` | none |
+| `due_day` accepted 0 / >28 and silently applied day 28 (F21) | `MinValueValidator(1)`/`MaxValueValidator(28)` on `InstallmentPlan.due_day`; form's falsy-zero test fixed | `bookings/0012` |
+| PATCH could under-sell a booking below plot cost (F22) | `BookingSerializer.validate` re-applies the price + deposit floors | none |
+| Zero installment amounts hit a DB constraint as a 500 (F23) | `InstallmentPlanSerializer` amount/count/down-payment validators; `recalculate()` paisa fallback with a one-paisa floor | none |
+| `payment_summary` returned money as floats (F24) | `bookings/api_views.py::_money()` on all 15 fields | none |
+| A refunded booking could be **delivered** with no unpaid-balance confirmation (F25) | `Booking.amount_paid` now subtracts approved/processed refunds | none |
+| Every prefixed ID was **reused** after deleting the highest row (F26) | new `core/models.py::IdSequence`; all five generators (`CUS-`/`BKG-`/`PAY-`/`GRP-`/`RCP-`) allocate through it | `core/0013` |
+
+Notes for whoever picks this up:
+
+- **The bookings Playwright suite went 0 → 46 of 46 passing**, reproducible on consecutive
+  runs. **Run it with `--workers=1`** — at the config default of 4 it is flaky because every
+  worker authenticates as the same `admin` user and the contexts contend over one server-side
+  session. The spec file header records this.
+- **Two of the last three reds were tests measuring nothing, and saying so was the fix.**
+  `BOOK-EC-03` posited `advance_paid > 0` with no verified payment, which is **unreachable** —
+  the field is derived by `recalculate_advance_paid()` and `Payment.save()` refreshes it on
+  every verified⇄reversed transition. It now asserts that invariant instead. `BOOK-EC-13` was
+  repointed at the **delivery gate**, where `amount_paid` actually has consequences, and that
+  immediately surfaced F25.
+- **F25 is the one to remember**: `amount_paid` and `advance_paid` both claim to be "money
+  collected" but only one subtracted refunds, and `amount_paid`'s only two readers are the web
+  and API delivery gates. Collect 100,000, refund 60,000, and the gate read `unpaid = 0`.
+- **F26 needed no data migration.** `IdSequence` seeds each prefix from the highest existing
+  suffix on first use, so live data is honoured; `allocate` also skips any candidate that
+  already exists, so a restored backup cannot make it collide.
+- **Most of that suite's failures were harness, not app.** The biggest was that a `page` and
+  the `request` fixture share one server-side session under `test.use({ storageState })`, so
+  either side could kill the other's auth — presenting as a missing form control or a 403 on
+  a read. `tests/helpers/auth.ts::syncSession` now gives the page its own login and
+  `authedGet` re-logins once on a 403.
+- **`specs/bookings.md` §BOOK-HP-10 contradicted §BOOK-EC-09** on `due_day=31` (clamp vs
+  reject). Resolved in favour of EC-09, which labels rejection correct; both the spec and the
+  test were updated.
+- **`recalculate()`'s fix is deliberately surgical** — the existing quantize spread is kept
+  verbatim and the paisa fallback fires only when it would emit a non-positive amount, so no
+  existing installment schedule changes.
+
+Key facts for whoever picks this up:
+
+- **`restructure_plan` exists because Regenerate cannot be used once money has arrived** —
+  `auto_generate()` deletes every row, so `installment_plan_regenerate_view` calls
+  `assert_deletable()` and is refused outright. Restructure keeps settled rows and replaces
+  only the unpaid tail. **No money moves**: installments are never posted to the ledger, and
+  `advance_paid` / `remaining_balance` derive from `Payment` and `Refund` rows alone.
+- **A partly-paid row is reduced to `verified_paid_total`, not frozen.** The new tail sums to
+  exactly `remaining_balance`, so the rows left behind must sum to exactly what was paid —
+  otherwise the schedule totals more than the booking. The resulting invariant is
+  `auto_generate`'s own: `Σ amounts == total_amount − (verified money not allocated to an
+  installment)`, i.e. less the down payment.
+- **`count` is capped at 480.** An absurd count keeps the per-row amount above zero
+  (Rs. 120,000 over two million rows is still 0.06 each) and then `relativedelta` walks the
+  due dates past year 9999 and raises inside dateutil. Found by a test, not by reasoning.
+- **Rounding deliberately reuses `recalculate()`'s rule** — `base = (total/n).quantize('0.01')`
+  with the last row absorbing the remainder — so the `{2083.33, 2083.37}` pin in
+  `api/tests_flaw_fixes.py` keeps meaning something.
+- **`POST /api/installments/` could never work**: `plan` was absent from the serializer, so
+  every create died on a NOT NULL constraint. `installment_number` is now optional and the
+  plan assigns it, which needs `to_internal_value` rather than `validate` because DRF's
+  `UniqueTogetherValidator` demands both halves of the pair *before* `validate` runs.
+- **`InstallmentReschedule` was reused, not replaced** — its `installment` FK was already
+  nullable and `new_installment_count` / `new_installment_amount` had no writer anywhere. A
+  null `installment` now means a plan-level restructure. Added `notes` and
+  `replaced_snapshot`; `delete()` refuses, like `PaymentAmendment`.
+
+- **Three dormant models were wired up rather than rebuilt**: `EmployeeDocument`
+  (`hr/models.py`), `PlotImport` (`properties/models.py`) — both already migrated with no
+  business logic. `PlotBulkCreateForm` is a *range* generator and was deliberately left alone.
+- **Permissions**: roles are now defaults; `UserPermission` rows are per-user grants/revokes.
+  `ROLE_DEFAULTS` is **derived** from the role tuples each capability carries, so a user with
+  no rows behaves exactly as before and **no data migration was needed**. The web layer
+  resolves the capability from `request.resolver_match.url_name`, so **zero of ~165 decorator
+  call sites changed**. `core/tests_capability_parity.py` walks the real URLconf and fails the
+  build if the registry stops matching a decorator, or if a guarded view ships unmapped.
+  `user_permissions` and `payment_edit` are deliberately outside the system
+  (`UNGOVERNED_URL_NAMES`). See `docs/ROLES_AND_PERMISSIONS.md` §12.
+- **Payment amendment** works around `voucher_source_unique` by keying the two correction
+  vouchers on the `PaymentAmendment` row's own pk (`PaymentAmendmentReversal` /
+  `PaymentAmendmentRepost`), so a payment can be amended repeatedly. `Payment.save()` takes a
+  keyword-only `amendment=` token that is only honoured once the reversing voucher is posted;
+  the `PaymentQuerySet.update` and `PaymentSerializer.validate` guards were **not** relaxed.
+- **Trial Balance splits the net by its own sign, not by `AccountHead.nature`** — the
+  nature-signed net used by `build_ledger_report` does not tie across mixed-nature accounts.
+- **Three pre-existing bugs fixed in passing**: `post_payment_reversal` reversed the original
+  rather than the live voucher amount; `finance_integrity_check` omitted the amendment
+  reference types; `hr` employee create/edit omitted `request.FILES`, silently dropping any
+  upload. Also noted but not changed: `PlotForm`'s phase-rate price auto-fill is unreachable
+  from the web form because `price` is required — the importer relaxes it locally.
+- **`_posted_receipt_exists()` vs `_has_live_ledger_exposure()`** — the distinction the
+  bounced-payment work turns on. The ledger is append-only, so a reversal is a *separate*
+  voucher and the first predicate stays true forever once a payment has been verified. Only
+  the second ("posted and not reversed") means the payment still moves the books, and that is
+  what the five immutability guards now test. A bounced payment's receipt voucher and its
+  reversal cancel out, so correcting it is ledger-safe.
+- **"Return to pending" is offered only for a payment that never posted.** Re-verifying a
+  previously-posted one would not re-post — `post_source_voucher` early-returns the existing
+  `('Payment', pk)` voucher — while `booking_net_advances` excludes any payment carrying a
+  posted reversal, so it would read `verified` while adding nothing to the booking.
+- **`InstallmentPlan.is_manually_edited`** mirrors `Plot.price_overridden`: once set,
+  `recalculate()` refreshes each row's status but stops respreading the amounts, so a
+  hand-built schedule survives the next payment. `renumber()` parks numbers in a high range
+  between passes because `installment_number` is a `PositiveIntegerField` and the unique
+  `(plan, installment_number)` constraint rules out a single pass.
+- Migrations rehearsed forward, rolled back and re-applied on a **copy** of `db.sqlite3`
+  (76 users / 19 payments / 67 vouchers intact, fully reversible).
+- `finance_integrity_check` on that copy reports 4 pre-existing data issues (pending payments
+  with no reversal, a Customer Advances mismatch, `BKG-00012` debit balance). Verified
+  byte-identical against the committed logic on the same data — **not** caused by this batch.
+
+## Current release status (2026-12-04)
+
+- Production runs commit `f6243b5`.
+- Commit `b797625` fixed a PostgreSQL-only 500 on account-head edit by wrapping `AccountHead.save` updates in `transaction.atomic()`.
+- Commit `f6243b5` added the ledger `Contra Account` column to the ERP page, PDF export and Excel export.
+- No migration is required for either change.
+- Finance suite after the ledger change: 284 tests, OK.
+- See `AGENTS.md` for current production counts, deployment backups and known transaction gaps.
 
 ## Historical work status (last updated 2026-10-11)
 
@@ -273,7 +564,178 @@ The SMS channel is wired to the SendPK HTTP API (`SMSService`) and **enabled in 
 
 ### Production deploy notes
 
-Recent commits on `main` (through `d2e6d34`, Sep 14) cover prod safety: `DEBUG` defaults to False in production, CSRF trusted origins + secure proxy/cookie settings, and AI/OpenRouter env mappings in compose. Prod is docker-compose on the VPS; env vars (`DJANGO_SECRET_KEY`, `DB_*`, `EMAIL_*`, `SENDPK_*`, `OPENROUTER_API_KEY`) must be supplied there. The two shipped commits above are not yet deployed to the VPS — `git pull` + `docker compose up -d --build` there will deploy them (and the new migrations needed).
+Production runs commit `f6243b5` as of 2026-11-23. The stack is docker compose on the VPS. Env vars (`DJANGO_SECRET_KEY`, `DB_*`, `EMAIL_*`, `SENDPK_*`, `OPENROUTER_API_KEY`) must be supplied there. The update sequence is `git pull origin main`, `docker compose build web worker scheduler`, then `docker compose up -d web worker scheduler`. The account-head transaction fix and the ledger contra-account column need no migration. The earlier note about `d2e6d34` is historical.
+
+## Client meeting notes batch — local only, NOT pushed (2026-12-19)
+
+Nine items from the 2026-12 client meeting, built after an audit of all 20 requirements found
+6 already done, 6 partial and 5 missing. Four items were **deliberately deferred** (see the end
+of this section) because they need a product decision rather than effort.
+
+| # | Item | Where | Migration |
+|---|---|---|---|
+| 1 | Expenses search (both lists) | `expenses/views.py`, `finance/views.py::office_expenses_view` + templates | none |
+| 2 | Closed projects: 3 API holes closed | `BookingSerializer.validate` (PATCH), `ReservationSerializer.validate`, `ReservationViewSet.convert` | none |
+| 3 | 3 ID generators missed by F26 | `Voucher`, `Employee`, `Agent` now use `IdSequence` | none |
+| 4 | Project-grouped plot picker | `bookings/forms.py::GroupedPlotChoiceField` (booking + reservation) | none |
+| 5 | Plot import accepts `.xlsx` | `properties/forms.py`, via the shared reader | none |
+| 5b | **Shared spreadsheet reader** | new `core/spreadsheets.py` | none |
+| 6 | Attendance import (CSV + Excel) | new `hr/importers.py`, `hr/views_attendance_import.py`, `AttendanceImport` | `hr/0005` |
+| 7 | Employee self-service payslips | `hr/views.py` (3 routes) + `templates/hr/payslip_pdf.html`; HR gets the same PDF | none |
+| 8 | HR-visible leave balance | `hr/models.py::leave_balance`, HR leaves list + employee detail | none |
+| 9 | Print rule that blanked pages | `static/css/erp.css` `@media print` | none |
+
+**254 new tests.** Notes for whoever picks this up:
+
+- **`core/spreadsheets.py` is the piece to understand.** One reader for CSV and `.xlsx`, shared
+  by the plot and attendance importers so Excel support exists once. It sniffs format by **magic
+  bytes, not extension** (users rename files both ways), closes the workbook in a `finally`
+  (`read_only` leaves the zip handle open and locks the file on Windows), and does **not**
+  consult `ws.max_row` for the row cap — in read-only mode that comes from an optional
+  `<dimension>` record that non-Excel writers omit or get wrong.
+- **Cell stringification is most of that module.** openpyxl returns real objects, so without it
+  `5.0` reaches a field expecting `5`, `str(Decimal('1000').normalize())` is `'1E+3'`, a date
+  cell is a `datetime` whose `str()` is `'2026-01-05 00:00:00'`, and `bool` — a subclass of
+  `int` — renders as `'1'` unless tested first. The plot-import tests deliberately write **real
+  types** into the workbook; a test that pre-stringified would pass with this wholly broken.
+- **The attendance importer validates against the model, not `AttendanceForm`.** That is the one
+  place it departs from the plot-import pattern it otherwise copies. `AttendanceForm` is a
+  `ModelForm`, so `_post_clean` runs `validate_unique` against
+  `unique_together('employee','date')` — which would mark **every row invalid on re-import**,
+  the exact case the feature exists for. Rows go through
+  `full_clean(exclude=['employee'], validate_unique=False)`.
+- **Attendance dates are ISO-only, rejected rather than guessed.** `03/04/2026` is two different
+  days depending on who wrote the sheet, and a file silently shifted by nine months is the worst
+  failure available here.
+- **Payslip ownership lives inside the queryset.** `_own_slip_or_404` filters on
+  `employee=` and `status__in=`, so "not yours", "not visible yet" and "doesn't exist" are one
+  path returning **404** — a 403 would confirm a colleague's slip exists. The PDF route uses the
+  same guard rather than its own lookup. `draft` slips are hidden; an `approved`-but-unpaid slip
+  carries a "PROVISIONAL — not proof of payment" banner.
+- **The self-service routes are deliberately absent from the capability registry.** Not an
+  oversight: `core/tests_capability_parity.py` only collects views stamped with `_erp_roles` by
+  `_web_gate`, and adding them to `UNGOVERNED_URL_NAMES` would *break* the build, since that
+  test asserts every ungoverned name is role-gated. `hr_my_leave` has worked this way since it
+  shipped. There is a comment in `hr/urls.py` saying so.
+- **The leave-balance bugs were worse than the brief.** The entitlement and arithmetic existed,
+  but `used` was summed over the employee's **entire history** against an *annual* allowance, so
+  everyone read 0 remaining after ~2 years; and approval checked nothing at all. Over-approval
+  is still possible (carried-over and compassionate leave are real) but now needs an explicit
+  "Approve beyond balance" tick.
+- **`IdSequence._highest_existing` is now prefix-scoped.** `Voucher.voucher_number` is
+  `<voucher_type>-00001`, so one column carries several independent sequences; without the
+  filter a brand-new `JV` would seed from the highest `BP`. No-op for the single-prefix models.
+- **Corrected while implementing:** the plan called voucher-number reuse "the serious one". It
+  is **unreachable** — `Voucher.delete()` and `VoucherQuerySet.delete()` both raise. The real
+  benefit is narrower (highest-*id* vs highest-*suffix*). The plan also said to replace five
+  `exclude(status='inactive')` idioms; four of those are correct as they stand, and changing the
+  payment form's would have **hidden bookings in completed projects**, making it impossible to
+  record an installment against one.
+
+**Since resolved (2026-12-22), and this list was stale:** ledger PDF **column selection** is
+built (`templates/finance/ledger.html`, honoured by both exports); the consolidated **Assets**
+total is built as the balance-sheet GL figure (`finance/reporting.py::assets_as_at`) — there is
+still no fixed-asset register, and that limit is deliberate; `coming_soon` **stays bookable**
+(owner, 2026-12-22 — the client was explicit only about hiding Completed and Inactive, and
+removing it would silently block pre-launch sales).
+
+**Still deferred:** the open-ended "make the ERP user-friendly"; a fixed-asset register; and
+**`/media/` is served unauthenticated**, so employee CNIC scans download by URL without a
+login — the fix interacts with how Caddy serves `/media/*`, so it is a deployment decision.
+
+**Not deferred — reinterpreted.** The "five-level Add/Modify/Delete/Report/Read-Only taxonomy"
+framing came from the 12/10 written summary, not from the client's own words, and chasing it
+literally was a mistake. The owner's reading (2026-12-22): *"we already have roles with
+different permissions; the only request is that a super-admin can restrict or allow a
+particular user's access."* That is `core/views_permissions.py`, which already shipped. See the
+API-override section below for the one half of it that was genuinely missing.
+
+## Per-user permission revokes now bind on the API too — local only (2026-12-22)
+
+A super-admin could already grant or revoke any of the 61 capabilities per user
+(`core/views_permissions.py`). **The revoke only ever closed the web page.** Revoke "Record a
+payment" from an `accounts` user and the form redirected, while `POST /api/payments/` kept
+returning 201.
+
+**Why.** `request_allows` is the single gate for web and API, and it consults a user's
+capabilities only when the role tuple it was handed is *identical* to the capability's.
+Every DRF permission class passes a **different tuple for writes than for reads** —
+`IsPaymentsRead` reads on `PAYMENTS_ACCESS_ROLES`, writes on `ADMIN_ROLES` — so on a write the
+tuples never matched, the capability branch was skipped, and the gate degraded to the plain
+role test. Same shape as the six web-gated/API-not holes found in the December sweep.
+
+**The fix** is `core/permissions.py::api_write_allows`, called from the write branch of every
+DRF permission class, plus `API_WRITE_CAPABILITY_BY_BASENAME` in `core/capabilities.py`
+mirroring each endpoint onto the capability its web twin already uses.
+
+**The rule is deliberately narrow: an explicit revoke denies; nothing else changes.** Both
+halves matter, and the second was got wrong first:
+
+- **A grant must not widen.** Several API write tuples diverge from the capability naming the
+  same action — `booking` writes exclude `accounts` while `bookings.create` includes it — so
+  honouring grants would move default access under cover of a wiring fix.
+- **A non-default must not deny.** The obvious rule, `role_floor and code in
+  effective_capabilities(user)`, still subtracts: `sales` may POST a reservation by role, but
+  `properties.manage` is not a sales default, so that version silently took six endpoints away.
+
+That second mistake was caught by **`api/tests_api_permission_matrix.py`**, which is the piece
+worth knowing about. It drives all 43 router endpoints as all 9 roles and pins the resulting
+765 status codes against a recorded baseline. Re-record only when a change of default access is
+intended:
+
+```bash
+RECORD_API_MATRIX=1 DJANGO_DEBUG=True python manage.py test api.tests_api_permission_matrix
+```
+
+Other things worth knowing:
+
+- **Keyed on `view.action`, not the URL.** `/api/payments/` and `/api/payments/<pk>/verify/`
+  both strip to the basename `payment`, so resolving from the URL alone would have applied the
+  *create* capability to a verification.
+- **`permission_overrides()` / `is_revoked()`** were split out of `effective_capabilities()`
+  because the API must distinguish "revoked by a super-admin" from "never a default of this
+  role". Both are absent from the effective set; only the first may close an endpoint. They
+  share the same single per-request query, and `invalidate_capabilities` now clears both memos.
+- **`core/api_views.py::IsSuperAdmin` and `IsStaffOrAbove` are dead code** — `bookings` defines
+  its own `IsStaffOrAbove`. Left alone, but do not assume they guard anything.
+- **Pre-existing bug noticed, not fixed:** `POST /api/payments/<bad pk>/verify/` raises
+  `Payment.DoesNotExist` and 500s, because the action uses `.get()` rather than
+  `get_object_or_404`. Out of scope here; worth a one-line fix.
+- The build gate is `core/tests_capability_parity.py::ApiWriteCapabilityTests` — a new writable
+  viewset must declare a write capability or be named in `UNGOVERNED_API_BASENAMES`. It caught
+  a stale `companysettings` entry during this change (a `GenericViewSet` with no CRUD write).
+
+## Outbound providers are blocked on a DEBUG server (2026-12-17)
+
+`settings._provider_enabled` refuses to send when `DEBUG` is on. It gates **all four**
+providers — email, SendPK SMS, WhatsApp and the AI/OpenRouter calls — because they all route
+through that one helper.
+
+```powershell
+# Normal local work and all browser-driven testing: nothing leaves the machine.
+python manage.py runserver
+
+# Deliberately reach a real provider (verifying a WhatsApp template, confirming
+# SendPK delivery to your own handset). One visible act, not four quiet ones.
+$env:ALLOW_OUTBOUND_IN_DEBUG='True'; python manage.py runserver
+```
+
+**Why it exists.** The pre-existing guard was `TESTING = sys.argv[1:2] == ['test']`, which keeps
+`manage.py test` safe but says nothing about `runserver` — and every Playwright suite drives a
+real dev server. Running them against a `.env` holding production credentials put **278 WhatsApp
+messages** through the Graph API in one afternoon, each with a real `wamid`, to 138 numbers of
+which 37 belong to live `Customer` rows. SendPK attempted 351 and was saved only by an expired
+key and an unwhitelisted IP; the mail relay accepted 566. No application code was wrong —
+sending a booking notification on booking creation is what that code is *for*. The problem was
+that a dev box could do it. See finding **F29**.
+
+Production is unaffected (it runs `DEBUG=False`), and the guard only ever subtracts permission,
+so a disabled `.env` flag still wins. Tests that need a channel live keep using
+`override_settings(SENDPK_ENABLED=True)`, which sets the attribute directly and bypasses the
+helper.
+
+**Open question for the owner:** whether the dev `.env` should carry live WhatsApp/SendPK/SMTP
+keys at all. The guard makes an accident hard; removing the keys makes it impossible.
 
 ## Commands
 
@@ -306,7 +768,44 @@ python manage.py createsuperuser
 python manage.py showmigrations
 ```
 
-**Set `DJANGO_DEBUG=True` when running tests.** With the `.env` default (`DJANGO_DEBUG=False`), `SECURE_SSL_REDIRECT` redirects every test-client request (301), so the suite mass-fails with hundreds of bogus failures. Full suite: 663 tests, ~9 minutes.
+**Set `DJANGO_DEBUG=True` when running tests.** With the `.env` default (`DJANGO_DEBUG=False`), `SECURE_SSL_REDIRECT` redirects every test-client request (301), so the suite mass-fails with hundreds of bogus failures.
+
+**Suite size: 2,429 tests, roughly 27–32 minutes** on SQLite (2,164 before the 2026-12-22
+security batch). PostgreSQL via `deploy/pg_test.ps1` takes a little longer. Single apps are far
+quicker — `finance` ~370, `hr` ~195, `payments` ~160.
+
+**Do not start a full run while you are still editing.** Three runs were wasted this way in one
+session: Python binds modules at start, so a tree edited mid-run reports a mixture of old and new
+code, and the failures are impossible to attribute. Run `manage.py check` and
+`makemigrations --check --dry-run` first — a model changed without its migration shows up as a
+baffling unrelated error in `api.tests_password_reset.test_no_pending_migrations`.
+
+### A green suite on SQLite does not mean production works
+
+Tests run on SQLite; **production runs PostgreSQL**. SQLite silently tolerates
+things PostgreSQL rejects, so the suite is blind to an entire class of bug:
+
+| SQLite | PostgreSQL |
+|---|---|
+| Ignores `VARCHAR(n)` limits | `DataError: value too long` |
+| `cursor.execute()` returns the cursor, so `.fetchone()` can be chained | psycopg2 returns `None` → `AttributeError` |
+| `has_select_for_update = False`, so the "outside of a transaction" check never fires and row locking is a silent no-op | Raises `TransactionManagementError` |
+| A failed statement leaves the transaction usable | Poisons it: *"current transaction is aborted"* |
+| `sqlite_sequence` is rolled back, so the first row of every test is `pk=1` | Sequences are non-transactional; pks climb across tests |
+
+Four real defects were found this way, all of which passed 2,000+ SQLite tests:
+restore silently skipping every sequence reset, a public unauthenticated 500 on
+the corporate lead form, and a test asserting `args=[1]`. Run the suite against
+a throwaway PostgreSQL cluster before any release:
+
+```powershell
+.\deploy\pg_test.ps1                              # whole suite
+.\deploy\pg_test.ps1 -TestLabels payments,finance # one or more apps
+```
+
+It builds its own cluster on port 55433 from the installed PostgreSQL binaries,
+runs the suite, and deletes it. It needs **no administrator rights** and never
+touches an existing PostgreSQL service, data directory or config.
 
 Default login: `admin` / `admin123`. Login URL `/login/`, post-login staff land on `/dashboard/`, customers on `/portal/`.
 
@@ -322,7 +821,7 @@ The domain apps split responsibilities like this:
 
 - **`core/`** — the monolith view layer, plus `UserProfile` (role + theme), `AuditLog`, `Lead`, approval-chain models, permission decorators (`permissions.py`), template context processors, and backup.
 - **`customers/`, `properties/`, `bookings/`, `payments/`** — models, forms, serializers, and DRF `api_views.py` (ViewSets). Their own `views.py` are largely unused for the ERP.
-- **`expenses/`, `notifications/`** — the only apps with their own `urls.py` and active template views.
+- **`finance/`, `hr/`, `expenses/`, `notifications/`** — active template views with their own `urls.py`.
 - **`api/`** — a single DRF `DefaultRouter` (`api/urls.py`) that registers every app's ViewSet; auth/session endpoints live in `api/views.py`.
 
 ### Data model (core business relationships)
@@ -340,7 +839,7 @@ Customer ──< Booking / CustomerLedgerEntry / CustomerNominee / ReceivableAgi
 - **Expenses** are project-scoped and standalone (no customer/booking linkage).
 - **Booking lifecycle**: `pending → confirmed → ...`, plus `cancelled` (cancel releases the plot to `available`; reopen returns it to `pending` and re-reserves it). Confirming requires `advance_paid > 0`; cancelling is blocked while verified payments exist (refund first). Booking amounts are validated against `Plot.total_cost` (price + development/lease/other charges) and `plot.holding_deposit`.
 - **Refunds**: `pending → approved → processed | rejected`; `refundable_amount` = verified payments − non-rejected refunds. Processing posts exactly one ledger row (idempotent).
-- **Account ledger**: `AccountTransaction` is uniquely constrained on (`reference_type`, `reference_id`); refunds, expenses, and salary payments post via idempotent `update_or_create` keyed on that pair.
+- **Account ledger**: double-entry `Voucher` and `VoucherLine` are the book of record. `AccountTransaction` is deprecated and has no writers. Source vouchers are unique on (`reference_type`, `reference_id`). Payment, Refund, Expense, ProjectCost, OfficeExpense, SalaryPayment and BookingDelivery post through `finance/accounting.py`.
 
 ### Auto-generated IDs
 
@@ -348,7 +847,7 @@ IDs are generated in `Model.save()` by parsing the last record's numeric suffix 
 
 ### Role-based access control
 
-Roles: `super_admin`, `admin`, `management`, `accounts`, `sales` (defined in `core/models.py` `UserProfile.ROLE_CHOICES`).
+Roles: `super_admin`, `admin`, `management`, `accounts`, `sales`, `hr`, `project_manager`, `contractor`, `staff` (defined in `core/models.py` `UserProfile.ROLE_CHOICES`).
 
 - Decorators in `core/permissions.py`: `role_required`, `super_admin_required`, `admin_or_above`, `management_or_above`, `finance_or_above`, `payments_access`. They redirect to `/dashboard/` with a message on denial.
 - `core/context_processors.py` (`erp_context`) injects per-role flags (`can_view_payments`, `can_manage_users`, `can_delete`, etc.) into every template for role-aware UI.
@@ -357,7 +856,13 @@ Roles: `super_admin`, `admin`, `management`, `accounts`, `sales` (defined in `co
 
 ### Revenue semantics
 
-**Revenue = the sum of `Booking.advance_paid` across all bookings** — the single source of truth. `advance_paid` is what makes a booking "revenue", not the `Payment` rows. This is a deliberate design decision (see `dashboard_view` in `core/views.py`); don't reintroduce `Payment`-based totals for headline revenue.
+The current reporting model separates three numbers:
+
+- **Collected** is the total of verified payments.
+- **Recognized revenue** comes from posted revenue account lines after delivery.
+- **Customer advances** remain a liability until the booking is delivered.
+
+`finance/reporting.py` supplies the collected, customer advances, recognized revenue, expenses and profit figures used by the dashboard and financial reports. Do not use `Booking.advance_paid` as headline revenue.
 
 ### PDFs
 

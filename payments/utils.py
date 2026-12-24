@@ -1,32 +1,54 @@
+"""Rupee amount → words, in Pakistani (South Asian) numbering.
+
+The scale ladder is Kharab (10^11) → Arab (10^9) → Crore (10^7) → Lakh (10^5)
+→ Thousand (10^3) → Hundred (10^2).  ``Arab`` and ``Kharab`` were missing
+before, so once the crore component reached 100 the helper fell through to
+``str(n)`` and a receipt for Rs 100,000,000,000 printed "Rupees 10000 Crore
+Only" — raw digits on a printed financial document (PAY-EC-13).
+
+The grouping below is byte-for-byte identical to the previous implementation
+for every amount under one Arab, including the single "and" before the final
+tens component.
+"""
+
+#: (divisor, name), largest first.  A component is itself rendered through
+#: ``_num_to_words``, which recurses back through this ladder, so no input can
+#: ever leak digits however large it is.
+_SCALES = (
+    (10 ** 11, 'Kharab'),
+    (10 ** 9, 'Arab'),
+    (10 ** 7, 'Crore'),
+    (10 ** 5, 'Lakh'),
+    (10 ** 3, 'Thousand'),
+    (10 ** 2, 'Hundred'),
+)
+
+
 def amount_in_words(amount):
     if amount is None:
         return "Zero"
     amount = int(round(amount))
     if amount == 0:
         return "Zero"
-    crore = amount // 10000000
-    remainder = amount % 10000000
-    lakh = remainder // 100000
-    remainder = remainder % 100000
-    thousand = remainder // 1000
-    remainder = remainder % 1000
-    hundred = remainder // 100
-    tens = remainder % 100
+    sign = ''
+    if amount < 0:
+        # Previously this produced garbage (``ones[-1]`` → "Nine") or an
+        # IndexError; say what it is instead.
+        sign = 'Minus '
+        amount = -amount
+    return "Rupees " + sign + " ".join(_group_words(amount)) + " Only"
+
+
+def _group_words(n):
+    """Pakistani-grouped word parts for a positive int."""
     parts = []
-    if crore > 0:
-        parts.append(f"{_num_to_words(crore)} Crore")
-    if lakh > 0:
-        parts.append(f"{_num_to_words(lakh)} Lakh")
-    if thousand > 0:
-        parts.append(f"{_num_to_words(thousand)} Thousand")
-    if hundred > 0:
-        parts.append(f"{_num_to_words(hundred)} Hundred")
-    if tens > 0:
-        if parts:
-            parts.append(f"and {_num_to_words(tens)}")
-        else:
-            parts.append(_num_to_words(tens))
-    return "Rupees " + " ".join(parts) + " Only"
+    for divisor, name in _SCALES:
+        if n >= divisor:
+            count, n = divmod(n, divisor)
+            parts.append(f"{_num_to_words(count)} {name}")
+    if n > 0:
+        parts.append(f"and {_num_to_words(n)}" if parts else _num_to_words(n))
+    return parts
 
 
 def _num_to_words(n):
@@ -42,4 +64,6 @@ def _num_to_words(n):
         t = tens[n // 10]
         o = ones[n % 10]
         return f"{t} {o}" if o else t
-    return str(n)
+    # A component of 100 or more (only reachable above the top of the ladder)
+    # groups again rather than falling through to str(n).
+    return " ".join(_group_words(n))

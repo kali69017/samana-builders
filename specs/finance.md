@@ -257,6 +257,83 @@ Expected-denied set for every finance capability: `sales`, `hr`, `project_manage
 - **Expected result (correct):** negative → 400. **Observed bug:** no `validate_total_investment` → `IntegrityError` → **500**.
 - **Evidence on failure:** 500 traceback on the `total_investment__gte=0` CheckConstraint.
 
+### 2026-12 additions — Trial Balance
+
+> `FIN-HP-08..10`, `FIN-EC-13..16` and `FIN-SEC-07..09` cover the Trial Balance report shipped
+> in the 2026-12 batch. Routes: `/finance/trial-balance/`,
+> `/finance/trial-balance/export/excel/`, `/finance/trial-balance/export/pdf/` — all
+> `finance_or_above`. Sidebar: **Trial Balance** under Finance (double-entry).
+>
+> The report is built from **posted voucher lines only**, grouped by account head, and splits
+> each account's net **by the sign of that net** — not by `AccountHead.nature`. That is the one
+> design point worth understanding before executing: the nature-signed net used by
+> `build_ledger_report` does not tie across mixed-nature accounts, so a nature-based split
+> would produce a report that never balances.
+>
+> Extra fixture, needed by FIN-SEC-07/08: a **deliberately out-of-balance ledger**. Model
+> validation blocks an unbalanced voucher through every normal path, so this is created by a
+> scripted direct write against the scratch DB — see `specs/MANUAL_RUN.md`.
+
+#### FIN-HP-08 — The report renders, balances, and ties to the ledger
+- **Preconditions:** Logged in as `qa_accounts`; the seeded ledger is balanced; at least one posted voucher exists.
+- **Steps:** 1) Open `/finance/trial-balance/`. 2) Read the stat cards and the table. 3) Cross-check two or three account rows against `/finance/ledger/?head=<pk>`.
+- **Expected result:** Columns are `Account | Account # | Debit Amount | Credit Amount` with a **Totals** footer. **Total debit == total credit**, the status card reads **Balanced / Debits equal credits**, and no difference card is shown. Each row's figure matches that head's closing balance in the ledger for the same as-of date. Each account name links to `/finance/ledger/?head=<pk>&date_to=<as_of>` — the drill-down. Contra rows carry a **contra** badge.
+- **Evidence on failure:** A row appearing in both the debit and credit column; totals not tying; a drill-down link losing the as-of date so the ledger shows a different figure than the row that led to it.
+
+#### FIN-HP-09 — Excel export downloads and matches the screen
+- **Preconditions:** A balanced report with filters applied (a non-default `as_of`).
+- **Steps:** 1) Set a filter and **Generate Report**. 2) Click the Excel export. 3) Open the workbook.
+- **Expected result:** Downloads as `trial_balance.xlsx`; the sheet is titled `Trial Balance`; the header row is `['Account', 'Account #', 'Debit Amount', 'Credit Amount']`; the rows and totals equal what the page showed — the export link carries `?{{ request.GET.urlencode }}`, so **the filters are preserved**. (Row-by-row workbook parsing is a Django assertion; here, confirm the totals and the row count.)
+- **Evidence on failure:** The export ignoring the as-of date and exporting today's figures under a historical heading — the most dangerous failure here, because the file leaves the building.
+
+#### FIN-HP-10 — PDF export downloads
+- **Preconditions:** As above.
+- **Steps:** Click the PDF export.
+- **Expected result:** Downloads as `trial_balance.pdf`, renders through `trial_balance_pdf.html`, shows the same totals and the as-of date, and preserves the filters.
+- **Evidence on failure:** A blank or truncated PDF (xhtml2pdf fails silently on some CSS); the filters dropped.
+
+#### FIN-EC-13 — An as-of date before the first voucher yields an empty, balanced report
+- **Preconditions:** Note the earliest posted voucher date.
+- **Steps:** Set `as_of` to a date before it; **Generate Report**.
+- **Expected result:** An empty-state heading **No balances to show**; totals both `0.00`; still reported as **Balanced** (0 == 0); exports remain enabled and produce an empty but well-formed file.
+- **Evidence on failure:** A division error, an "out of balance" claim on an empty report, or exports blocked on a legitimately empty period.
+
+#### FIN-EC-14 — The accounts filter includes or excludes inactive heads
+- **Preconditions:** At least one **inactive** `AccountHead` that carries a posted balance.
+- **Steps:** Run with `accounts=all`, then `accounts=active`.
+- **Expected result:** `all` includes the inactive head's balance; `active` excludes it. **Record whether the report still balances under `active`** — excluding an account that holds a balance can legitimately unbalance the report, in which case the export block (FIN-SEC-07) must fire. That interaction is the point of the scenario.
+- **Evidence on failure:** The filter ignored; or an unbalanced `active` view still offering exports.
+
+#### FIN-EC-15 — The zero-balance filter
+- **Preconditions:** At least one head with a zero net balance.
+- **Steps:** Run with `include_zero=1`, then with it omitted.
+- **Expected result:** `1` lists zero-balance heads with `0.00` in both columns; omitting it hides them. Totals are identical either way — hiding a zero row cannot change a total.
+- **Evidence on failure:** Totals changing between the two views.
+
+#### FIN-EC-16 — A malformed as-of date degrades gracefully
+- **Preconditions:** Logged in as `qa_accounts`.
+- **Steps:** Request `?as_of=notadate`, then `?as_of=2026-13-45`, then `?as_of=` (empty).
+- **Expected result:** The page renders with an error message naming the expected `YYYY-MM-DD` format and falls back to **today** — not a 500. Hitting an **export** URL with a bad date redirects back to the report rather than emitting a file under a wrong heading.
+- **Evidence on failure:** A 500; or an export produced from a silently-substituted date.
+
+#### FIN-SEC-07 — Out of balance: the export controls disappear
+- **Preconditions:** The out-of-balance ledger fixture is in place.
+- **Steps:** Open `/finance/trial-balance/`.
+- **Expected result:** A red alert states the condition; both export links are **absent**, replaced by the badge **Export disabled — out of balance**; a **Difference (debit − credit)** card shows the exact amount. The report itself still renders, so the discrepancy can be investigated.
+- **Evidence on failure:** Exports offered while the books do not balance — a signed-looking statement that is internally inconsistent.
+
+#### FIN-SEC-08 — Out of balance: the export URLs refuse directly
+- **Preconditions:** As above.
+- **Steps:** Navigate straight to `/finance/trial-balance/export/excel/` and then `/export/pdf/`.
+- **Expected result:** Both redirect to the report carrying a message that names the exact out-of-balance amount and points at `manage.py finance_integrity_check`. **No file is produced.** The guard is server-side, not merely a hidden button.
+- **Evidence on failure:** A file downloading from the direct URL — the UI-only version of this control would be worthless, since the export link is a plain GET anyone can type.
+
+#### FIN-SEC-09 — Below the finance tier the report is unreachable
+- **Preconditions:** `qa_sales`, then `qa_hr`, then `qa_customer`.
+- **Steps:** For each, GET `/finance/trial-balance/` and both export URLs.
+- **Expected result:** Every request redirects to `/dashboard/` (the portal customer to `/portal/`) with a permission message; no account names, balances or files are returned. The **Trial Balance** sidebar entry is not rendered for these roles.
+- **Evidence on failure:** A complete statement of the company's financial position reaching a sales or HR user.
+
 ## 4. Data isolation rules
 
 - **Unique names:** `Office.name` and `ExpenseCategory.name` are DB-unique — every scenario uses a fresh `QA-…-<epoch>` name. Never reuse across scenarios.
@@ -301,3 +378,15 @@ Expected-denied set for every finance capability: `sales`, `hr`, `project_manage
 - FIN-API-07 — GET/POST /api/account-transactions/ (direction validation + filters)
 - FIN-API-08 — GET/POST /api/project-budgets/ (negative total_budget → 500)
 - FIN-API-09 — GET/POST /api/project-investments/ (negative → 500)
+- FIN-HP-08 — Trial balance renders, balances, and ties to the ledger
+- FIN-HP-09 — Excel export downloads and matches the screen
+- FIN-HP-10 — PDF export downloads
+- FIN-EC-13 — An as-of date before the first voucher yields an empty, balanced report
+- FIN-EC-14 — The accounts filter includes or excludes inactive heads
+- FIN-EC-15 — The zero-balance filter
+- FIN-EC-16 — A malformed as-of date degrades gracefully
+- FIN-SEC-07 — Out of balance: the export controls disappear
+- FIN-SEC-08 — Out of balance: the export URLs refuse directly
+- FIN-SEC-09 — Below the finance tier the report is unreachable
+
+44 scenarios: 10 HP, 16 EC, 9 SEC, 9 API. (34 original + 10 added 2026-12.)

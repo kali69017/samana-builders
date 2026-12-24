@@ -1,3 +1,5 @@
+from decimal import Decimal, InvalidOperation
+
 from rest_framework import viewsets, permissions, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
@@ -5,6 +7,8 @@ from rest_framework.parsers import MultiPartParser, FormParser
 from django.utils import timezone
 from django.db import IntegrityError, models as db_models
 from django.db import transaction
+from bookings.models import Booking, Installment
+from finance.models import AccountHead
 from .models import Payment, Receipt, Refund, PaymentAllocation
 from .serializers import (
     PaymentSerializer, PaymentCreateSerializer, PaymentDetailSerializer,
@@ -13,23 +17,86 @@ from .serializers import (
 )
 
 
+class IsSuperAdminOnly(permissions.BasePermission):
+    """Super-admin (or Django superuser) only.
+
+    Used for the amendment action: correcting money that has already posted to
+    the ledger is the narrowest privilege in the system.
+    """
+
+    def has_permission(self, request, view):
+        from core.permissions import SUPER_ADMIN
+        user = request.user
+        if not user or not user.is_authenticated:
+            return False
+        if user.is_superuser:
+            return True
+        return getattr(getattr(user, 'profile', None), 'role', None) == SUPER_ADMIN
+
+
+class IsAdminOrAbove(permissions.BasePermission):
+    """Admin or above — matches the `@admin_or_above` on the web twins.
+
+    `payment_bounce_view` and `refund_approve_view` are both `@admin_or_above`,
+    but their DRF actions inherited only `IsStaffReadAdminWrite`, which admits
+    `accounts`. So the surface the web deliberately closed was open over the
+    API: an `accounts` user could bounce a verified payment (reversing it and
+    dropping `advance_paid` to 0) or approve a refund — money out, no checker.
+    """
+
+    message = 'This action requires an admin role.'
+
+    def has_permission(self, request, view):
+        from core.permissions import ADMIN_ROLES, user_role_allows
+        return bool(user_role_allows(request, ADMIN_ROLES))
+
+
+#: Actions whose web twin is `@admin_or_above`.
+ADMIN_ONLY_ACTIONS = ('mark_bounced', 'approve')
+
+
+class AdminGatedActionsMixin:
+    """Apply `IsAdminOrAbove` to `ADMIN_ONLY_ACTIONS`, inherit otherwise."""
+
+    def get_permissions(self):
+        if getattr(self, 'action', None) in ADMIN_ONLY_ACTIONS:
+            return [IsAdminOrAbove()]
+        return super().get_permissions()
+
+
 class IsStaffReadAdminWrite(permissions.BasePermission):
-    """Finance roles can read and create, only management can verify/delete."""
+    """Finance roles can read and create, only management can verify/delete.
+
+    The create allowance is **per-viewset**. It exists because `sales` may
+    record a pending payment (`core.permissions.PAYMENT_CREATE_ROLES`), but this
+    one class guards `PaymentViewSet`, `ReceiptViewSet`, `RefundViewSet` and
+    `PaymentAllocationViewSet` — so that allowance leaked into refunds, letting
+    `sales` raise a refund through the API when the web `refund_create_view` is
+    `@finance_or_above` and excludes them (finding F27). A refund is money going
+    *out*, and letting the sales role be its maker breaks the maker-checker
+    boundary even though approve/process remain gated.
+
+    A viewset overrides it by declaring `create_roles`.
+    """
+
+    #: Default: who may POST a new row. Payments include sales by design.
+    default_create_roles = (
+        'super_admin', 'admin', 'management', 'accounts', 'sales')
+
     def has_permission(self, request, view):
         if not request.user or not request.user.is_authenticated:
             return False
         if request.method in permissions.SAFE_METHODS:
             from core.permissions import user_role_allows
             return user_role_allows(request, ('super_admin', 'admin', 'management', 'accounts'))
+        from core.permissions import api_write_allows
         if request.method == 'POST' and getattr(view, 'action', None) == 'create':
-            from core.permissions import user_role_allows
-            return user_role_allows(
-                request, ('super_admin', 'admin', 'management', 'accounts', 'sales'))
-        if request.user.is_superuser:
-            return True
-        if hasattr(request.user, 'profile'):
-            return request.user.profile.role in ['super_admin', 'admin', 'management', 'accounts']
-        return False
+            return api_write_allows(
+                request, view,
+                tuple(getattr(view, 'create_roles', self.default_create_roles)))
+        return api_write_allows(
+            request, view,
+            ('super_admin', 'admin', 'management', 'accounts'))
     
     def has_object_permission(self, request, view, obj):
         if request.method == 'DELETE':
@@ -41,7 +108,7 @@ class IsStaffReadAdminWrite(permissions.BasePermission):
         return True
 
 
-class PaymentViewSet(viewsets.ModelViewSet):
+class PaymentViewSet(AdminGatedActionsMixin, viewsets.ModelViewSet):
     queryset = Payment.objects.select_related(
         'booking', 'booking__customer', 'installment', 'created_by', 'verified_by'
     ).all()
@@ -117,8 +184,8 @@ class PaymentViewSet(viewsets.ModelViewSet):
         if hasattr(request.user, 'profile'):
             user_role = request.user.profile.role
 
-        from core.permissions import PAYMENT_VERIFIER_ROLES
-        if not request.user.is_superuser and user_role not in PAYMENT_VERIFIER_ROLES:
+        from core.capabilities import has_capability
+        if not has_capability(request, 'payments.verify'):
             return Response(
                 {'error': 'Only accounts, admin or super_admin can verify payments.'},
                 status=status.HTTP_403_FORBIDDEN
@@ -137,9 +204,24 @@ class PaymentViewSet(viewsets.ModelViewSet):
                     status=status.HTTP_400_BAD_REQUEST
                 )
             if payment.created_by_id == request.user.id and not request.user.is_superuser:
+                # The old wording named `super_admin` as a way out, but the
+                # check is on `is_superuser` — a Django flag, not the profile
+                # role. The default `admin` account has `role='super_admin'`
+                # with `is_superuser=False`, so the escape hatch the message
+                # advertised has never once fired, and a super_admin reading it
+                # would reasonably conclude the system was broken.
+                #
+                # The strict behaviour is deliberate and stays: self-verifying
+                # a payment is the one control that makes the rest of the audit
+                # trail mean anything, and `super_admin` is grantable from the
+                # user-management form while `is_superuser` is not. Only the
+                # message changes. Kept identical to the web twin in
+                # `payments/views_workflow.py` so the two surfaces say the same
+                # thing.
                 return Response(
                     {'error': 'You cannot verify a payment you created. '
-                              'Another accounts, admin or super_admin user must verify it.'},
+                              'Another accounts or admin user must verify it. '
+                              'Self-verification is reserved for a Django superuser account.'},
                     status=status.HTTP_403_FORBIDDEN
                 )
             self_verified = (
@@ -205,6 +287,69 @@ class PaymentViewSet(viewsets.ModelViewSet):
             status=status.HTTP_201_CREATED
         )
     
+    @action(detail=True, methods=['post'], permission_classes=[IsSuperAdminOnly])
+    def amend(self, request, pk=None):
+        """Super-admin correction of a posted payment: reverse and repost.
+
+        A plain PATCH still refuses to change a posted payment's financial
+        fields (``PaymentSerializer.validate``) — deliberately. This action is
+        the only route, and it requires a reason and writes an audit trail.
+        """
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        from core.models import AuditLog
+        from .amendments import amend_payment
+        from .models import PaymentAmendment
+        from .serializers import PaymentAmendmentSerializer
+
+        payment = self.get_object()
+        reason = request.data.get('reason') or request.data.get('amendment_reason') or ''
+
+        changes = {}
+        errors = {}
+        for field in PaymentAmendment.AMENDABLE_FIELDS:
+            if field not in request.data:
+                continue
+            value = request.data[field]
+            if field in ('booking', 'installment', 'received_into'):
+                model = {'booking': Booking, 'installment': Installment,
+                         'received_into': AccountHead}[field]
+                if value in (None, '', 'null'):
+                    changes[field] = None
+                    continue
+                obj = model.objects.filter(pk=value).first()
+                if obj is None:
+                    errors[field] = f'No {model.__name__} with id {value}.'
+                else:
+                    changes[field] = obj
+            else:
+                changes[field] = value
+        if errors:
+            return Response(errors, status=status.HTTP_400_BAD_REQUEST)
+        if not changes:
+            return Response(
+                {'error': 'Supply at least one amendable field. Allowed: '
+                          + ', '.join(PaymentAmendment.AMENDABLE_FIELDS)},
+                status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            amendment = amend_payment(
+                payment_pk=payment.pk, changes=changes, reason=reason,
+                user=request.user,
+                notify_customer=bool(request.data.get('notify_customer')),
+            )
+        except DjangoValidationError as exc:
+            detail = getattr(exc, 'message_dict', None) or getattr(exc, 'messages', [str(exc)])
+            return Response({'error': detail}, status=status.HTTP_400_BAD_REQUEST)
+
+        AuditLog.objects.create(
+            user=request.user, action='update', model_name='Payment',
+            object_id=payment.payment_id,
+            description=(f'Amended payment {payment.payment_id} via API '
+                         f'(amendment #{amendment.sequence}, fields: '
+                         f'{", ".join(amendment.changed_fields)}): {amendment.reason}'))
+        return Response(PaymentAmendmentSerializer(amendment).data,
+                        status=status.HTTP_201_CREATED)
+
     @action(detail=True, methods=['post'])
     def mark_bounced(self, request, pk=None):
         """Mark a cheque payment as bounced.
@@ -214,8 +359,32 @@ class PaymentViewSet(viewsets.ModelViewSet):
         double-counted.
         """
         payment = self.get_object()
+
+        # NO status guard here, deliberately. Bouncing an already-**verified**
+        # payment is the point of this action, not a hole in it: a cheque can
+        # clear verification and be returned by the bank days later, so the
+        # reversal below (advance, installment, receipt) is the feature.
+        # `api/tests_flaw_fixes.py::BouncedPaymentReversalTests` and seven
+        # sibling tests pin exactly that.
+        #
+        # The web `payment_bounce_view` *does* refuse a verified payment, so
+        # the two surfaces disagree — but the web one is the narrower of the
+        # two and the API behaviour is the tested, intended one. Closing the
+        # gap means giving the web a bounce-after-verify path, not taking it
+        # away from the API.
         bounce_reason = request.data.get('bounce_reason', '')
-        bounce_fee = request.data.get('bounce_fee', 0)
+        # Coerce rather than assigning the raw value to a DecimalField. A
+        # non-numeric `bounce_fee` raised Django's ValidationError out of
+        # `save()`, which DRF does not translate outside serializer context, so
+        # the caller got a 500 instead of a 400.
+        raw_fee = request.data.get('bounce_fee', 0)
+        try:
+            bounce_fee = Decimal(str(raw_fee).strip() or '0')
+        except (InvalidOperation, ValueError, TypeError):
+            return Response(
+                {'bounce_fee': f'"{raw_fee}" is not a valid amount.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         was_verified = payment.status == 'verified'
         payment.status = 'bounced'
@@ -225,7 +394,7 @@ class PaymentViewSet(viewsets.ModelViewSet):
 
         if was_verified:
             # Reverse the linked receipt (mark cancelled)
-            for receipt in payment.receipts.all():
+            for receipt in payment.receipts.filter(is_superseded=False):
                 receipt.cancellation_reason = f'Bounced: {bounce_reason or "cheque bounced"}'
                 receipt.is_duplicate = True
                 receipt.save()
@@ -254,12 +423,15 @@ class ReceiptViewSet(viewsets.ReadOnlyModelViewSet):
         return qs
 
 
-class RefundViewSet(viewsets.ModelViewSet):
+class RefundViewSet(AdminGatedActionsMixin, viewsets.ModelViewSet):
     queryset = Refund.objects.select_related(
         'booking', 'original_payment', 'approved_by', 'processed_by'
     ).all()
     serializer_class = RefundSerializer
     permission_classes = [IsStaffReadAdminWrite]
+    #: Matches the web `refund_create_view`, which is `@finance_or_above`.
+    #: Sales may record an incoming payment but must not raise a refund.
+    create_roles = ('super_admin', 'admin', 'management', 'accounts')
 
     def create(self, request, *args, **kwargs):
         idem_key = request.data.get('idempotency_key')

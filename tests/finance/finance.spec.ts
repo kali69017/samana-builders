@@ -1,6 +1,7 @@
 import { test, expect, APIRequestContext, Page } from '@playwright/test';
 import { loginViaApi, ROLES } from '../helpers/auth';
 import { accountHeadByCode, ledgerRowsFor } from '../helpers/ledger';
+import { financeAccounts } from '../helpers/accounts';
 
 /**
  * Finance module E2E (specs/finance.md, 34 scenarios: FIN-HP-*, FIN-EC-*,
@@ -17,6 +18,15 @@ import { accountHeadByCode, ledgerRowsFor } from '../helpers/ledger';
  */
 
 type Role = keyof typeof ROLES;
+
+// Contexts created by hand must reach THIS instance's server. `baseURL` is a
+// test-scoped option, so capture it in a beforeEach. (It was hard-coded to
+// :8000, which is a DIFFERENT database — and in a multi-instance run, somebody
+// else's.)
+let BASE = process.env.PW_BASE_URL ?? 'http://127.0.0.1:8000';
+test.beforeEach(async ({ baseURL: configuredBaseURL }) => {
+  if (configuredBaseURL) BASE = configuredBaseURL;
+});
 
 interface Ctx {
   request: APIRequestContext;
@@ -39,6 +49,11 @@ function today(): string {
 
 const csrf = (token: string) => ({ 'X-CSRFToken': token });
 
+// Tracked so `apiLogin` can keep the browser page's session alive (see below).
+let currentPage: Page | null = null;
+test.beforeEach(async ({ page }) => { currentPage = page; });
+test.afterEach(() => { currentPage = null; });
+
 /**
  * Log in via API and return a FRESH CSRF token. `loginViaApi` returns the token
  * read BEFORE login, but Django rotates the CSRF token during `auth_login`, so
@@ -47,8 +62,30 @@ const csrf = (token: string) => ({ 'X-CSRFToken': token });
 async function apiLogin(request: APIRequestContext, role: Role): Promise<string> {
   await loginViaApi(request, role);
   const state = await request.storageState();
+  // The `page` fixture's saved storageState shares the SAME Django user as the
+  // API context, and `login()` calls `session.cycle_key()` — which DELETES the
+  // previous session row. So logging the API context in silently logs the page
+  // out (HEALING.md pattern 6). Push the live session onto the page instead of
+  // trusting the file on disk.
+  if (currentPage) await currentPage.context().addCookies(state.cookies);
   const cookie = state.cookies.find((c) => c.name === 'csrftoken');
   return cookie ? cookie.value : '';
+}
+
+/**
+ * Re-authenticate the browser page as a specific role (used by the accounts flows).
+ *
+ * The cookies are cleared FIRST. Django's `auth.login()` calls
+ * `request.session.flush()` when the existing session belongs to a different
+ * user — and flush DELETES that session row. The page is carrying the admin
+ * session the `request` fixture is also using, so logging the page in as
+ * `accounts` without clearing first silently logs the API context out, and every
+ * later `request.get()` comes back `{"detail": "Authentication credentials were
+ * not provided."}` instead of a list.
+ */
+async function loginPageAs(page: Page, role: Role): Promise<void> {
+  await page.context().clearCookies();
+  await loginViaApi(page.request, role);
 }
 
 // — fixtures (create via API, admin or finance role) —
@@ -73,47 +110,89 @@ async function createCategory(ctx: Ctx, name: string, categoryType = 'rent'): Pr
 
 async function createProject(ctx: Ctx, name: string): Promise<number> {
   const res = await ctx.request.post('/api/projects/', {
-    data: { name, location: 'QA Location', status: 'booking_open' },
+    data: {
+      // A project needs at least one phase unless its status is `coming_soon`
+      // (properties/serializers.py: "A project must have at least one phase
+      // unless its status is Coming Soon"). These fixtures predate that rule,
+      // which is why every one of them got a 400. The phase mirrors the
+      // project's status so a Completed/Inactive project never carries a
+      // Booking Open phase, which is separately refused. `total_plots` is
+      // derived from the phase sum, so the project-level value is ignored.
+      name, location: 'QA Location', status: 'booking_open',
+      phases: [{ name: 'P1', phase_number: 1, total_plots: 200, status: 'booking_open', price_per_marla: '100' }],
+    },
     headers: csrf(ctx.token),
   });
   expect(res.status(), await res.text()).toBe(201);
   return (await res.json()).id as number;
 }
 
+/**
+ * Create an office expense.
+ *
+ * Two things changed under this helper and both are deliberate app behaviour:
+ *  - `expense_account` (a leaf under Expenses) and `paid_from` (a cash/bank leaf
+ *    matching `payment_method`) are now REQUIRED on create — see
+ *    `finance/accounting.py::validate_expense_account` / `validate_cash_bank_account`.
+ *  - `status` is READ-ONLY on the serializer, so a create always lands `pending`.
+ *    `o.status` is therefore a TARGET state, reached through the real
+ *    approve → pay workflow rather than written straight into the row.
+ */
 async function createExpense(
   ctx: Ctx,
-  o: { office: number; category: number; amount: string; date: string; status: string },
+  o: { office: number; category: number; amount: string; date: string; status?: string },
 ): Promise<number> {
+  const accounts = await financeAccounts(ctx.request);
   const res = await ctx.request.post('/api/office-expenses/', {
     data: {
       office: o.office,
       category: o.category,
       amount: o.amount,
       expense_date: o.date,
-      status: o.status,
+      payment_method: 'bank_transfer',
+      expense_account: accounts.officeExpenses,
+      paid_from: accounts.bank,
     },
     headers: csrf(ctx.token),
   });
   expect(res.status(), await res.text()).toBe(201);
-  return (await res.json()).id as number;
+  const id = (await res.json()).id as number;
+  if (o.status === 'approved' || o.status === 'paid') {
+    await ctx.request.post(`/api/office-expenses/${id}/approve/`, { headers: csrf(ctx.token) });
+  }
+  if (o.status === 'paid') {
+    await ctx.request.post(`/api/office-expenses/${id}/pay/`, { headers: csrf(ctx.token) });
+  }
+  return id;
 }
 
+/** As `createExpense`, for project costs (payment_method defaults to cash). */
 async function createCost(
   ctx: Ctx,
-  o: { project: number; amount: string; date: string; status: string; costCategory?: string },
+  o: { project: number; amount: string; date: string; status?: string; costCategory?: string },
 ): Promise<number> {
+  const accounts = await financeAccounts(ctx.request);
   const res = await ctx.request.post('/api/project-costs/', {
     data: {
       project: o.project,
       cost_category: o.costCategory ?? 'material',
       amount: o.amount,
       cost_date: o.date,
-      status: o.status,
+      payment_method: 'cash',
+      expense_account: accounts.projectCosts,
+      paid_from: accounts.cash,
     },
     headers: csrf(ctx.token),
   });
   expect(res.status(), await res.text()).toBe(201);
-  return (await res.json()).id as number;
+  const id = (await res.json()).id as number;
+  if (o.status === 'approved' || o.status === 'paid') {
+    await ctx.request.post(`/api/project-costs/${id}/approve/`, { headers: csrf(ctx.token) });
+  }
+  if (o.status === 'paid') {
+    await ctx.request.post(`/api/project-costs/${id}/pay/`, { headers: csrf(ctx.token) });
+  }
+  return id;
 }
 
 /**
@@ -176,6 +255,22 @@ test.afterEach(async ({ request }) => {
   }
 });
 
+/**
+ * Expand every auto-collapsed table on the page.
+ *
+ * `static/js/erp.js` collapses any `table.sortable tbody` with more than 5 rows
+ * to its first 5 and adds a "View More" toggle. A freshly created fixture sorts
+ * past that cut-off as soon as the database has a few rows, so a row that IS
+ * rendered reads as `hidden`. Expand before asserting on list content.
+ */
+async function expandTables(page: Page): Promise<void> {
+  const toggles = page.getByRole('button', { name: 'View More' });
+  for (let i = 0; i < (await toggles.count()); i++) {
+    const btn = toggles.nth(i);
+    if (await btn.isVisible().catch(() => false)) await btn.click();
+  }
+}
+
 // — UI flows (role/label locators; selects have unassociated labels, so use name=) —
 
 async function uiCreateOffice(
@@ -189,49 +284,63 @@ async function uiCreateOffice(
   await page.locator('select[name="office_type"]').selectOption(officeType);
   await page.getByLabel('Address').fill(address);
   await page.getByRole('button', { name: 'Create' }).click();
-  await expect(page).toHaveURL(/\/finance\/offices\//);
+  await expect(page).toHaveURL(/\/finance\/offices\/$/);
 }
+
+// `status` is no longer a field on OfficeExpenseForm / ProjectCostForm — a UI
+// create always lands `pending` and the approve → pay buttons move it on. The
+// account links below are required by both forms (`finance/forms.py`).
+const EXPENSE_ACCOUNT_LABEL = '5.1.1 - Office Expenses';
+const PROJECT_COST_ACCOUNT_LABEL = '5.1.2 - Project Costs';
+const BANK_LABEL = '1.1.1.2 - Bank';
+const CASH_LABEL = '1.1.1.1 - Cash';
 
 async function uiCreateExpense(
   page: Page,
-  o: { office: string; category: string; amount: string; date: string; status: string; paidTo?: string },
+  o: { office: string; category: string; amount: string; date: string; paidTo?: string },
 ): Promise<void> {
   await page.goto('/finance/office-expenses/create/');
-  await page.locator('select[name="office"]').selectOption({ label: o.office });
+  // Office options render as "Name (Head Office)" (Office.__str__).
+  await page.locator('select[name="office"]').selectOption({ label: `${o.office} (Head Office)` });
   await page.locator('select[name="category"]').selectOption({ label: o.category });
+  await page.locator('select[name="payment_method"]').selectOption('bank_transfer');
+  await page.locator('select[name="expense_account"]').selectOption({ label: EXPENSE_ACCOUNT_LABEL });
+  await page.locator('select[name="paid_from"]').selectOption({ label: BANK_LABEL });
   await page.getByLabel('Amount').fill(o.amount);
   await page.getByLabel('Expense date').fill(o.date);
   if (o.paidTo) await page.getByLabel('Paid to').fill(o.paidTo);
-  await page.locator('select[name="status"]').selectOption(o.status);
   await page.getByRole('button', { name: 'Create' }).click();
-  await expect(page).toHaveURL(/\/finance\/office-expenses\//);
+  // Anchored: a validation failure re-renders `/finance/office-expenses/create/`,
+  // which an unanchored regex would happily match.
+  await expect(page).toHaveURL(/\/finance\/office-expenses\/$/);
 }
 
 async function uiCreateCost(
   page: Page,
-  o: { project: string; amount: string; date: string; costCategory?: string; status?: string },
+  o: { project: string; amount: string; date: string; costCategory?: string },
 ): Promise<void> {
   await page.goto('/finance/project-costs/create/');
   await page.locator('select[name="project"]').selectOption({ label: o.project });
   if (o.costCategory) await page.locator('select[name="cost_category"]').selectOption(o.costCategory);
+  await page.locator('select[name="payment_method"]').selectOption('cash');
+  await page.locator('select[name="expense_account"]').selectOption({ label: PROJECT_COST_ACCOUNT_LABEL });
+  await page.locator('select[name="paid_from"]').selectOption({ label: CASH_LABEL });
   await page.getByLabel('Amount').fill(o.amount);
   await page.getByLabel('Cost date').fill(o.date);
-  if (o.status) await page.locator('select[name="status"]').selectOption(o.status);
   await page.getByRole('button', { name: 'Create' }).click();
-  await expect(page).toHaveURL(/\/finance\/project-costs\//);
+  await expect(page).toHaveURL(/\/finance\/project-costs\/$/);
 }
 
 async function uiEditExpense(
   page: Page,
   expenseId: number,
-  updates: { amount?: string; date?: string; status?: string },
+  updates: { amount?: string; date?: string },
 ): Promise<void> {
   await page.goto(`/finance/office-expenses/${expenseId}/edit/`);
   if (updates.amount !== undefined) await page.getByLabel('Amount').fill(updates.amount);
   if (updates.date !== undefined) await page.getByLabel('Expense date').fill(updates.date);
-  if (updates.status !== undefined) await page.locator('select[name="status"]').selectOption(updates.status);
   await page.getByRole('button', { name: 'Update' }).click();
-  await expect(page).toHaveURL(/\/finance\/office-expenses\//);
+  await expect(page).toHaveURL(/\/finance\/office-expenses\/$/);
 }
 
 async function uiEditCost(
@@ -243,7 +352,7 @@ async function uiEditCost(
   if (updates.amount !== undefined) await page.getByLabel('Amount').fill(updates.amount);
   if (updates.date !== undefined) await page.getByLabel('Cost date').fill(updates.date);
   await page.getByRole('button', { name: 'Update' }).click();
-  await expect(page).toHaveURL(/\/finance\/project-costs\//);
+  await expect(page).toHaveURL(/\/finance\/project-costs\/$/);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -257,6 +366,7 @@ test.describe('FIN-HP — happy paths', () => {
 
     // Office row persisted, listed on the offices page.
     await page.goto('/finance/offices/');
+    await expandTables(page);
     await expect(page.getByText(name)).toBeVisible();
 
     // Verify via API and register cleanup.
@@ -268,7 +378,7 @@ test.describe('FIN-HP — happy paths', () => {
     regObject(`/api/offices/${office.id}/`);
   });
 
-  test('FIN-HP-02 — Create office expense with status "paid" posts exactly one ledger row', async ({
+  test('FIN-HP-02 — Office expense created in the UI lands pending, then posts exactly one ledger row', async ({
     page,
     request,
   }) => {
@@ -286,15 +396,20 @@ test.describe('FIN-HP — happy paths', () => {
       category: categoryName,
       amount: '25000.00',
       date: today(),
-      status: 'paid',
     });
 
     const exps = await request.get(`/api/office-expenses/?office=${officeId}`);
     const expBody = await exps.json();
     const exp = expBody[0];
-    expect(exp.status).toBe('paid');
+    // `status` is not a form field and is read-only on the serializer: a UI create
+    // can no longer post money straight out of the ledger (see FIN-EC-05).
+    expect(exp.status).toBe('pending');
     regObject(`/api/office-expenses/${exp.id}/`);
     regLedger('office_expense', 'OfficeExpense', exp.id);
+    expect(await ledgerRowsFor(request, 'OfficeExpense', exp.id)).toHaveLength(0);
+
+    await postOfficeExpense(ctx, exp.id);
+    expect((await (await request.get(`/api/office-expenses/${exp.id}/`)).json()).status).toBe('paid');
 
     const rows = await ledgerRowsFor(request, 'OfficeExpense', exp.id);
     expect(rows.length).toBe(1);
@@ -329,6 +444,7 @@ test.describe('FIN-HP — happy paths', () => {
 
     // Approve: status approved, no ledger row yet.
     await page.goto('/finance/office-expenses/');
+    await expandTables(page);
     await page.getByRole('row', { name: officeName }).getByRole('button', { name: 'Approve' }).click();
     // The approve redirects back to the same list URL, so poll the API state
     // instead of asserting on the (unchanged) URL.
@@ -339,6 +455,7 @@ test.describe('FIN-HP — happy paths', () => {
 
     // Pay (accept the JS confirm on the form).
     await page.goto('/finance/office-expenses/');
+    await expandTables(page);
     page.once('dialog', (d) => d.accept());
     await page.getByRole('row', { name: officeName }).getByRole('button', { name: 'Pay' }).click();
     await expect
@@ -352,7 +469,7 @@ test.describe('FIN-HP — happy paths', () => {
     expect(await ledgerRowsFor(request, 'OfficeExpense', expenseId)).toHaveLength(1);
   });
 
-  test('FIN-HP-04 — Create project cost (default "paid") posts ledger immediately', async ({
+  test('FIN-HP-04 — Project cost created in the UI lands pending, then posts on approve → pay', async ({
     page,
     request,
   }) => {
@@ -367,9 +484,15 @@ test.describe('FIN-HP — happy paths', () => {
     const costs = await request.get(`/api/project-costs/?project=${projectId}`);
     const costBody = await costs.json();
     const cost = costBody[0];
-    expect(cost.status).toBe('paid');
+    // `ProjectCost.status` defaults to `pending` (migration finance/0005) and is
+    // read-only on both the form and the serializer, so nothing posts on create.
+    expect(cost.status).toBe('pending');
     regObject(`/api/project-costs/${cost.id}/`);
     regLedger('project_cost', 'ProjectCost', cost.id);
+    expect(await ledgerRowsFor(request, 'ProjectCost', cost.id)).toHaveLength(0);
+
+    await postProjectCost(ctx, cost.id);
+    expect((await (await request.get(`/api/project-costs/${cost.id}/`)).json()).status).toBe('paid');
 
     const rows = await ledgerRowsFor(request, 'ProjectCost', cost.id);
     expect(rows.length).toBe(1);
@@ -398,7 +521,7 @@ test.describe('FIN-HP — happy paths', () => {
     await page.goto(`/finance/projects/${projectId}/budget/`);
     await page.getByLabel('Total budget').fill('100000.00');
     await page.getByRole('button', { name: 'Create' }).click();
-    await expect(page).toHaveURL(/\/finance\/projects\//);
+    await expect(page).toHaveURL(/\/finance\/projects\/$/);
 
     // Verify remaining via API (exact Decimal string).
     const budgets = await request.get('/api/project-budgets/');
@@ -406,8 +529,10 @@ test.describe('FIN-HP — happy paths', () => {
     const budget = budgetBody.find((b: any) => b.project === projectId);
     expect(budget).toBeTruthy();
     expect(budget.total_budget).toBe('100000.00');
-    expect(budget.total_actual).toBe('40000.00');
-    expect(budget.remaining_budget).toBe('60000.00');
+    // total_actual / remaining_budget are computed ReadOnlyFields, so DRF emits
+    // them as bare JSON numbers rather than Decimal strings.
+    expect(Number(budget.total_actual)).toBe(40000);
+    expect(Number(budget.remaining_budget)).toBe(60000);
     regObject(`/api/project-budgets/${budget.id}/`);
   });
 
@@ -422,7 +547,7 @@ test.describe('FIN-HP — happy paths', () => {
     await page.getByLabel('Total investment').fill('1500000.00');
     await page.getByLabel('Notes').fill('QA investment note');
     await page.getByRole('button', { name: 'Create' }).click();
-    await expect(page).toHaveURL(/\/finance\/projects\//);
+    await expect(page).toHaveURL(/\/finance\/projects\/$/);
 
     const investments = await request.get('/api/project-investments/');
     const invBody = await investments.json();
@@ -433,6 +558,7 @@ test.describe('FIN-HP — happy paths', () => {
 
     // Project finance view renders the row without crashing.
     await page.goto('/finance/projects/');
+    await expandTables(page);
     await expect(page.getByText(projectName)).toBeVisible();
   });
 
@@ -471,12 +597,16 @@ test.describe('FIN-HP — happy paths', () => {
 
     await page.goto('/finance/ledger/');
     await expect(page.getByRole('heading', { name: 'Ledger' })).toBeVisible();
-    await expect(page.getByText(officeName)).toBeVisible();
-    await expect(page.getByText(projectName)).toBeVisible();
+    await expandTables(page);
+    // A voucher posts two lines (debit + credit), so the narration appears on
+    // more than one row — assert on the first match.
+    await expect(page.getByText(officeName).first()).toBeVisible();
+    await expect(page.getByText(projectName).first()).toBeVisible();
 
     // The ledger filters by account head (the old transaction-type filter is gone).
     await page.goto(`/finance/ledger/?head=${officeHead.id}`);
-    await expect(page.getByText(officeName)).toBeVisible();
+    await expandTables(page);
+    await expect(page.getByText(officeName).first()).toBeVisible();
     await expect(page.getByText(projectName)).toHaveCount(0);
   });
 });
@@ -485,7 +615,7 @@ test.describe('FIN-HP — happy paths', () => {
 // FIN-EC — edge cases (admin UI / API)
 // ─────────────────────────────────────────────────────────────────────────────
 test.describe('FIN-EC — edge cases (admin)', () => {
-  test('FIN-EC-01 — Status demotion orphans the ledger (paid → draft leaves the row)', async ({
+  test('FIN-EC-01 — A paid expense cannot be demoted back to an unposted state', async ({
     page,
     request,
   }) => {
@@ -510,12 +640,30 @@ test.describe('FIN-EC — edge cases (admin)', () => {
 
     expect(await ledgerRowsFor(request, 'OfficeExpense', expenseId)).toHaveLength(1);
 
-    await uiEditExpense(page, expenseId, { status: 'draft' });
+    // The ledger is append-only, so demoting a paid source would leave money
+    // booked out against a row that claims it was never paid. Every route that
+    // could do it now refuses:
+    //  - `status` is not a field on OfficeExpenseForm, so the edit form cannot
+    //    touch it (the edit itself still succeeds);
+    //  - the web approve view refuses outright once the expense is paid;
+    //  - the API approve action answers 400.
+    await uiEditExpense(page, expenseId, { amount: '25000.00' });
+    expect((await (await request.get(`/api/office-expenses/${expenseId}/`)).json()).status)
+      .toBe('paid');
+
+    await request.post(`/finance/office-expenses/${expenseId}/approve/`, {
+      form: { action: 'reject' }, headers: csrf(token),
+    });
+    expect((await (await request.get(`/api/office-expenses/${expenseId}/`)).json()).status)
+      .toBe('paid');
+
+    const api = await request.post(`/api/office-expenses/${expenseId}/approve/`, {
+      headers: csrf(token),
+    });
+    expect(api.status(), await api.text()).toBe(400);
 
     const exp = await (await request.get(`/api/office-expenses/${expenseId}/`)).json();
-    expect(exp.status).toBe('draft');
-    // KNOWN BUG (finance_analysis §5): demoting a paid expense does NOT void its
-    // ledger row — money stays booked out while the object is no longer paid.
+    expect(exp.status).toBe('paid');
     expect(await ledgerRowsFor(request, 'OfficeExpense', expenseId)).toHaveLength(1);
   });
 
@@ -538,9 +686,11 @@ test.describe('FIN-EC — edge cases (admin)', () => {
 
     // Delete via the HTML view (management_or_above) — admin is superuser.
     const del = await request.post(`/finance/project-costs/${costId}/delete/`, {
-      headers: csrf(token),
+      headers: csrf(token), maxRedirects: 0,
     });
     // A source with a posted voucher cannot be deleted; the view redirects back.
+    // (`maxRedirects: 0` — Playwright follows redirects by default, which would
+    // report the 200 of the page it lands on.)
     expect(del.status()).toBe(302);
 
     const costs = await request.get(`/api/project-costs/?project=${projectId}`);
@@ -617,7 +767,7 @@ test.describe('FIN-EC — edge cases (admin)', () => {
     expect(rows[0].date).toBe(costDate);
   });
 
-  test('FIN-EC-07 — Negative total_budget → IntegrityError / HTTP 500 (no form/serializer validation)', async ({
+  test('FIN-EC-07 — Negative total_budget: the form refuses it, the API still 500s', async ({
     request,
   }) => {
     const token = await apiLogin(request, 'admin');
@@ -637,12 +787,20 @@ test.describe('FIN-EC — edge cases (admin)', () => {
       },
       headers: csrf(token),
     });
-    // KNOWN BUG (finance_analysis §5): no form clean() → model constraint raises → 500.
-    expect(html.status()).toBe(500);
+    // The ModelForm now rejects it: Django's `full_clean` validates the
+    // `project_budget_total_non_negative` CheckConstraint, so the form re-renders
+    // (200) instead of letting an IntegrityError escape.
+    expect(html.status()).toBe(200);
+    const persisted = await (await request.get('/api/project-budgets/')).json();
+    const mine = persisted.find((b: any) => b.project === projectId);
+    expect(mine === undefined || Number(mine.total_budget) >= 0).toBe(true);
 
     // API path (fresh project, no budget yet).
     const project2Id = await createProject(ctx, qa('QA-Proj'));
     regObject(`/api/projects/${project2Id}/`);
+    // KNOWN BUG: DRF serializers do not run `Model.full_clean`, so the same value
+    // reaches the database and the CheckConstraint surfaces as an unhandled
+    // IntegrityError. Correct behaviour is 400.
     const api = await request.post('/api/project-budgets/', {
       data: { project: project2Id, total_budget: '-1' },
       headers: csrf(token),
@@ -656,7 +814,7 @@ test.describe('FIN-EC — edge cases (admin)', () => {
     }
   });
 
-  test('FIN-EC-08 — Negative total_investment → IntegrityError / HTTP 500 (no form/serializer validation)', async ({
+  test('FIN-EC-08 — Negative total_investment: the form refuses it, the API still 500s', async ({
     request,
   }) => {
     const token = await apiLogin(request, 'admin');
@@ -668,11 +826,14 @@ test.describe('FIN-EC — edge cases (admin)', () => {
       data: { total_investment: '-1', notes: '' },
       headers: csrf(token),
     });
-    // KNOWN BUG (finance_analysis §5): model-only gte=0 constraint → 500.
-    expect(html.status()).toBe(500);
+    // The ModelForm now rejects it (Django validates CheckConstraints in
+    // `full_clean`), so the form re-renders instead of 500ing.
+    expect(html.status()).toBe(200);
 
     const project2Id = await createProject(ctx, qa('QA-Proj'));
     regObject(`/api/projects/${project2Id}/`);
+    // KNOWN BUG: the DRF path skips `full_clean`, so this is an unhandled
+    // IntegrityError (500) where 400 is correct.
     const api = await request.post('/api/project-investments/', {
       data: { project: project2Id, total_investment: '-1' },
       headers: csrf(token),
@@ -711,7 +872,7 @@ test.describe('FIN-EC — edge cases (admin)', () => {
 
     const budgets = await request.get('/api/project-budgets/');
     const budget = (await budgets.json()).find((b: any) => b.project === projectId);
-    expect(budget.remaining_budget).toBe('-50000.00');
+    expect(Number(budget.remaining_budget)).toBe(-50000);
   });
 
   test('FIN-EC-10 — Office delete guard exists only in the HTML view', async ({ request }) => {
@@ -754,22 +915,29 @@ test.describe('FIN-EC — edge cases (admin)', () => {
     regObject(`/api/offices/${officeId}/`);
     regObject(`/api/expense-categories/${categoryId}/`);
 
+    const accounts = await financeAccounts(request);
+
     // API expense amount=0 → 400.
     const exp = await request.post('/api/office-expenses/', {
-      data: { office: officeId, category: categoryId, amount: '0', expense_date: today(), status: 'pending' },
+      data: {
+        office: officeId, category: categoryId, amount: '0', expense_date: today(),
+        payment_method: 'bank_transfer',
+        expense_account: accounts.officeExpenses, paid_from: accounts.bank,
+      },
       headers: csrf(token),
     });
     expect(exp.status()).toBe(400);
 
     // HTML expense amount=0 → re-render (200) and no row persisted.
     const html = await request.post('/finance/office-expenses/create/', {
-      data: {
+      form: {
         office: String(officeId),
         category: String(categoryId),
         amount: '0',
         expense_date: today(),
         payment_method: 'bank_transfer',
-        status: 'pending',
+        expense_account: String(accounts.officeExpenses),
+        paid_from: String(accounts.bank),
       },
       headers: csrf(token),
     });
@@ -778,7 +946,7 @@ test.describe('FIN-EC — edge cases (admin)', () => {
     expect(await exps.json()).toHaveLength(0);
   });
 
-  test('FIN-EC-12 - Deleted category leaves expense.category=None and the voucher narration intact', async ({
+  test('FIN-EC-12 - Deleting a category still referenced by an expense is refused', async ({
     request,
   }) => {
     const token = await apiLogin(request, 'admin');
@@ -798,13 +966,15 @@ test.describe('FIN-EC — edge cases (admin)', () => {
     regObject(`/api/office-expenses/${expenseId}/`);
     regLedger('office_expense', 'OfficeExpense', expenseId);
 
-    // Delete the category (management_or_above).
+    // The delete is now refused while anything references the category
+    // (`finance/views.py::expense_category_usage` counts every related FK), so
+    // the expense keeps its category rather than silently losing it to SET_NULL.
     await request.post(`/finance/expense-categories/${categoryId}/delete/`, { headers: csrf(token) });
+    expect((await request.get(`/api/expense-categories/${categoryId}/`)).status()).toBe(200);
 
-    // Expense.category is SET_NULL.
     const exp = await (await request.get(`/api/office-expenses/${expenseId}/`)).json();
-    expect(exp.category).toBeNull();
-    expect(exp.category_name).toBeNull();
+    expect(exp.category).toBe(categoryId);
+    expect(exp.category_name).toBe(categoryName);
 
     // The voucher narration keeps the category name captured when it was posted.
     const rows = await ledgerRowsFor(request, 'OfficeExpense', expenseId);
@@ -817,9 +987,10 @@ test.describe('FIN-EC — edge cases (admin)', () => {
 // FIN-EC — approval bypass (accounts UI)
 // ─────────────────────────────────────────────────────────────────────────────
 test.describe('FIN-EC — approval bypass (accounts)', () => {
-  test.use({ storageState: 'tests/.auth/accounts.json' });
+  // The page logs in as `accounts` inside each test, after the admin-side
+  // fixtures are built — a saved storageState would already be dead by then.
 
-  test('FIN-EC-05 — Approval bypass: accounts user creates an already-paid office expense', async ({
+  test('FIN-EC-05 — Approval gate holds: an accounts user cannot create an already-paid office expense', async ({
     page,
     request,
   }) => {
@@ -832,28 +1003,39 @@ test.describe('FIN-EC — approval bypass (accounts)', () => {
     regObject(`/api/offices/${officeId}/`);
     regObject(`/api/expense-categories/${categoryId}/`);
 
+    await loginPageAs(page, 'accounts');
     await uiCreateExpense(page, {
       office: officeName,
       category: categoryName,
       amount: '100000.00',
       date: today(),
-      status: 'paid',
     });
 
     const exps = await request.get(`/api/office-expenses/?office=${officeId}`);
-    const exp = (await exps.json())[0];
-    expect(exp.status).toBe('paid');
+    const expBody = await exps.json();
+    expect(Array.isArray(expBody), `GET office-expenses -> ${exps.status()} ${JSON.stringify(expBody)}`).toBe(true);
+    const exp = expBody[0];
+    expect(exp, 'the UI create must have persisted an office expense').toBeTruthy();
+    // The old bypass is closed: `status` is neither a form field nor writable on
+    // the serializer, so a below-management finance user cannot post money out of
+    // the ledger on create. Nothing is posted until approve → pay.
+    expect(exp.status).toBe('pending');
     regObject(`/api/office-expenses/${exp.id}/`);
     regLedger('office_expense', 'OfficeExpense', exp.id);
 
-    // KNOWN BUG (finance_analysis §5): a below-management finance user can post
-    // money out of the ledger by setting status=paid on create — no approve gate.
-    const rows = await ledgerRowsFor(request, 'OfficeExpense', exp.id);
-    expect(rows.length).toBe(1);
-    expect(rows[0].amount).toBe('100000.00');
+    expect(await ledgerRowsFor(request, 'OfficeExpense', exp.id)).toHaveLength(0);
+
+    // And `status` cannot be forced in through the API either.
+    const forced = await request.patch(`/api/office-expenses/${exp.id}/`, {
+      data: { status: 'paid' }, headers: csrf(token),
+    });
+    expect([200, 400]).toContain(forced.status());
+    expect((await (await request.get(`/api/office-expenses/${exp.id}/`)).json()).status)
+      .toBe('pending');
+    expect(await ledgerRowsFor(request, 'OfficeExpense', exp.id)).toHaveLength(0);
   });
 
-  test('FIN-EC-06 — Approval bypass: project cost defaults to paid and posts to ledger', async ({
+  test('FIN-EC-06 — Approval gate holds: a UI-created project cost lands pending, unposted', async ({
     page,
     request,
   }) => {
@@ -863,16 +1045,29 @@ test.describe('FIN-EC — approval bypass (accounts)', () => {
     const projectId = await createProject(ctx, projectName);
     regObject(`/api/projects/${projectId}/`);
 
+    await loginPageAs(page, 'accounts');
     await uiCreateCost(page, { project: projectName, amount: '200000.00', date: today() });
 
     const costs = await request.get(`/api/project-costs/?project=${projectId}`);
-    const cost = (await costs.json())[0];
-    expect(cost.status).toBe('paid');
+    const costBody = await costs.json();
+    expect(Array.isArray(costBody), `GET project-costs -> ${costs.status()} ${JSON.stringify(costBody)}`).toBe(true);
+    const cost = costBody[0];
+    expect(cost, 'the UI create must have persisted a project cost').toBeTruthy();
+    // `ProjectCost.status` now defaults to `pending` and is read-only, and an
+    // approve → pay path exists, so a UI create posts nothing.
+    expect(cost.status).toBe('pending');
     regObject(`/api/project-costs/${cost.id}/`);
     regLedger('project_cost', 'ProjectCost', cost.id);
 
-    // KNOWN BUG (finance_analysis §5): ProjectCost defaults to paid and posts to
-    // the ledger immediately — no approval path exists at all.
+    expect(await ledgerRowsFor(request, 'ProjectCost', cost.id)).toHaveLength(0);
+
+    // Paying without approving first is refused.
+    const payFirst = await request.post(`/api/project-costs/${cost.id}/pay/`, { headers: csrf(token) });
+    expect(payFirst.status(), await payFirst.text()).toBe(400);
+    expect(await ledgerRowsFor(request, 'ProjectCost', cost.id)).toHaveLength(0);
+
+    // The full approve → pay flow posts exactly one row for the exact amount.
+    await postProjectCost({ request, token }, cost.id);
     const rows = await ledgerRowsFor(request, 'ProjectCost', cost.id);
     expect(rows.length).toBe(1);
     expect(rows[0].amount).toBe('200000.00');
@@ -889,7 +1084,7 @@ test.describe('FIN-SEC — negative & security (API)', () => {
     // The correct behaviour is 403 for non-finance roles; today IsFinanceOrAbove
     // returns True for all SAFE_METHODS, so these return 200.
     for (const role of ['customer', 'sales', 'hr'] as Role[]) {
-      const ctx = await playwright.request.newContext({ baseURL: 'http://127.0.0.1:8000' });
+      const ctx = await playwright.request.newContext({ baseURL: BASE });
       await apiLogin(ctx, role);
       for (const path of ['/api/office-expenses/', '/api/vouchers/']) {
         const res = await ctx.get(path);
@@ -1024,10 +1219,62 @@ test.describe('FIN-SEC — negative & security (API)', () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
+// FIN-SEC — API approval gate
+// ─────────────────────────────────────────────────────────────────────────────
+test.describe('FIN-SEC — API approval gate', () => {
+  test('FIN-SEC-07 — accounts cannot approve/pay an office expense through the API (RED)', async ({
+    request,
+  }) => {
+    // CONFIRMED BUG (money/ledger). The web approve + pay views are
+    // `management_or_above`, and an accounts user is bounced to /dashboard/. The
+    // matching DRF actions carry only `IsFinanceOrAbove`, which INCLUDES
+    // 'accounts' — so the approval gate that FIN-EC-05 verifies on the web/form
+    // side is wide open on the API, and an accounts user can post money out of
+    // the bank account unilaterally.
+    //   finance/api_views.py:23 IsFinanceOrAbove -> role in [... 'accounts']
+    //   finance/api_views.py OfficeExpenseViewSet.approve / .pay (no extra gate)
+    //   finance/views.py office_expense_approve_view / _pay_view (@management_or_above)
+    const adminToken = await apiLogin(request, 'admin');
+    const adminCtx: Ctx = { request, token: adminToken };
+    const officeId = await createOffice(adminCtx, qa('QA-HO'));
+    const categoryId = await createCategory(adminCtx, qa('QA-Rent'));
+    const expenseId = await createExpense(adminCtx, {
+      office: officeId, category: categoryId, amount: '99999.00', date: today(),
+    });
+    regObject(`/api/offices/${officeId}/`);
+    regObject(`/api/expense-categories/${categoryId}/`);
+    regObject(`/api/office-expenses/${expenseId}/`);
+
+    const accountsToken = await apiLogin(request, 'accounts');
+
+    // Control: the web route correctly refuses (redirect to /dashboard/).
+    const web = await request.post(`/finance/office-expenses/${expenseId}/approve/`, {
+      form: { action: 'approve' }, headers: csrf(accountsToken), maxRedirects: 0,
+    });
+    expect(web.status()).toBe(302);
+    expect(web.headers()['location'] ?? '').toContain('/dashboard/');
+
+    // The API must refuse the same user the same action.
+    const approve = await request.post(`/api/office-expenses/${expenseId}/approve/`, {
+      headers: csrf(accountsToken),
+    });
+    expect(approve.status(), 'accounts must not approve through the API').toBe(403);
+
+    const pay = await request.post(`/api/office-expenses/${expenseId}/pay/`, {
+      headers: csrf(accountsToken),
+    });
+    expect(pay.status(), 'accounts must not pay through the API').toBe(403);
+
+    // And nothing may have reached the ledger.
+    expect(await ledgerRowsFor(request, 'OfficeExpense', expenseId)).toHaveLength(0);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
 // FIN-SEC — HTML denial (sales UI)
 // ─────────────────────────────────────────────────────────────────────────────
 test.describe('FIN-SEC — HTML denial (sales)', () => {
-  test.use({ storageState: 'tests/.auth/sales.json' });
+  test.beforeEach(async ({ page }) => { await loginViaApi(page.request, 'sales'); });
 
   test('FIN-SEC-06 — Non-finance staff denied finance HTML pages (redirect to /dashboard/)', async ({
     page,
@@ -1085,31 +1332,39 @@ test.describe('FIN-API — API contract', () => {
     expect(byStatus.every((e: any) => e.status === 'paid')).toBe(true);
   });
 
-  test('FIN-API-02 — POST /api/office-expenses/ (finance) + status=paid posts ledger', async ({
+  test('FIN-API-02 — POST /api/office-expenses/ lands pending; approve → pay posts the ledger', async ({
     request,
   }) => {
     const token = await apiLogin(request, 'admin');
     const ctx: Ctx = { request, token };
     const officeId = await createOffice(ctx, qa('QA-HO'));
     const categoryId = await createCategory(ctx, qa('QA-Rent'));
+    const accounts = await financeAccounts(request);
     regObject(`/api/offices/${officeId}/`);
     regObject(`/api/expense-categories/${categoryId}/`);
 
+    // `status` is read-only, and the two account links are required.
     const res = await request.post('/api/office-expenses/', {
       data: {
         office: officeId,
         category: categoryId,
         amount: '25000.00',
         expense_date: today(),
+        payment_method: 'bank_transfer',
+        expense_account: accounts.officeExpenses,
+        paid_from: accounts.bank,
         status: 'paid',
       },
       headers: csrf(token),
     });
     expect(res.status(), await res.text()).toBe(201);
     const exp = await res.json();
+    expect(exp.status, 'status is read-only: a create always lands pending').toBe('pending');
     regObject(`/api/office-expenses/${exp.id}/`);
     regLedger('office_expense', 'OfficeExpense', exp.id);
+    expect(await ledgerRowsFor(request, 'OfficeExpense', exp.id)).toHaveLength(0);
 
+    await postOfficeExpense(ctx, exp.id);
     const rows = await ledgerRowsFor(request, 'OfficeExpense', exp.id);
     expect(rows.length).toBe(1);
     expect(rows[0].amount).toBe('25000.00');
@@ -1180,15 +1435,23 @@ test.describe('FIN-API — API contract', () => {
     const projectId = await createProject(ctx, qa('QA-Proj'));
     regObject(`/api/projects/${projectId}/`);
 
+    const accounts = await financeAccounts(request);
     const res = await request.post('/api/project-costs/', {
-      data: { project: projectId, cost_category: 'material', amount: '40000.00', cost_date: today(), status: 'paid' },
+      data: {
+        project: projectId, cost_category: 'material', amount: '40000.00',
+        cost_date: today(), payment_method: 'cash',
+        expense_account: accounts.projectCosts, paid_from: accounts.cash,
+        status: 'paid',
+      },
       headers: csrf(token),
     });
     expect(res.status(), await res.text()).toBe(201);
     const cost = await res.json();
+    expect(cost.status, 'status is read-only: a create always lands pending').toBe('pending');
     regObject(`/api/project-costs/${cost.id}/`);
     regLedger('project_cost', 'ProjectCost', cost.id);
 
+    await postProjectCost(ctx, cost.id);
     expect(await ledgerRowsFor(request, 'ProjectCost', cost.id)).toHaveLength(1);
 
     const byProject = await (await request.get(`/api/project-costs/?project=${projectId}`)).json();
@@ -1237,9 +1500,12 @@ test.describe('FIN-API — API contract', () => {
     regObject(`/api/office-expenses/${expenseId}/`);
     regLedger('office_expense', 'OfficeExpense', expenseId);
 
+    // `OfficeViewSet.destroy` now refuses an office that still has expenses or
+    // ledger transactions, so the cascade that used to silently delete them is gone.
     const del = await request.delete(`/api/offices/${office.id}/`, { headers: csrf(token) });
-    // KNOWN BUG (finance_analysis §5 / F3): no dependency guard on the ViewSet.
-    expect(del.status()).toBe(204);
+    expect(del.status(), await del.text()).toBe(400);
+    expect((await request.get(`/api/offices/${office.id}/`)).status()).toBe(200);
+    expect((await request.get(`/api/office-expenses/${expenseId}/`)).status()).toBe(200);
   });
 
   test('FIN-API-07 - GET/POST/DELETE /api/vouchers/ (validation, post, immutable)', async ({

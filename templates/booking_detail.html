@@ -161,7 +161,14 @@
             <div class="tab-content active" id="installments" data-tab="installments">
                 <div class="card-header" style="padding:0 0 16px 0; margin-bottom:16px;">
                     <h3>Installment Schedule</h3>
-                    <a href="{% url 'payment_create' %}" class="btn btn-primary btn-sm">Record Payment</a>
+                    <div class="table-actions">
+                        {% if booking.installment_plan %}
+                        <a href="{% url 'installment_plan_detail' booking.installment_plan.pk %}" class="btn btn-secondary btn-sm">Manage Plan</a>
+                        {% elif can_view_payments %}
+                        <a href="{% url 'installment_plan_create' booking.pk %}" class="btn btn-success btn-sm">+ Create Plan</a>
+                        {% endif %}
+                        <a href="{% url 'payment_create' %}" class="btn btn-primary btn-sm">Record Payment</a>
+                    </div>
                 </div>
                 {% if installments %}
                 <div class="table-container">
@@ -202,7 +209,11 @@
                 <div class="empty-state">
                     <div class="empty-icon">📅</div>
                     <h3>No Installments</h3>
-                    <p>Installment schedule will appear once the booking is confirmed.</p>
+                    <p>A schedule appears once the booking is created with a plan template.
+                    {% if can_view_payments %}You can also build one by hand.{% endif %}</p>
+                    {% if can_view_payments and not booking.installment_plan %}
+                    <a href="{% url 'installment_plan_create' booking.pk %}" class="btn btn-primary btn-sm">+ Create Installment Plan</a>
+                    {% endif %}
                 </div>
                 {% endif %}
             </div>
@@ -291,14 +302,14 @@
                     {% endfor %}
                     {% if booking.status == 'completed' %}
                     <div class="timeline-item completed">
-                        <div class="timeline-date">{{ booking.completed_date|date:"d M Y" }}</div>
+                        <div class="timeline-date">{{ booking.delivery_date|date:"d M Y"|default:"—" }}</div>
                         <div class="timeline-title">Booking Completed</div>
                         <div class="timeline-desc">All payments received. Booking fulfilled.</div>
                     </div>
                     {% endif %}
                     {% if booking.status == 'cancelled' %}
                     <div class="timeline-item" style="--timeline-dot:var(--accent-red);">
-                        <div class="timeline-date">{{ booking.cancelled_date|date:"d M Y" }}</div>
+                        <div class="timeline-date">{{ booking.cancelled_at|date:"d M Y"|default:"—" }}</div>
                         <div class="timeline-title" style="color:var(--accent-red);">Booking Cancelled</div>
                         <div class="timeline-desc">This booking has been cancelled.</div>
                     </div>

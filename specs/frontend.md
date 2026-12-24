@@ -258,6 +258,40 @@ Role-denied paths (assert the nav item is absent *and* the view redirects to `/d
 - **Expected result:** The hamburger (has `aria-label`) and notification/social icon buttons expose names; flag any `<button>`/icon with a click handler but no accessible name (e.g. the user-menu trigger relies on initials+name text, which is borderline). Test captures the violations list.
 - **Evidence on failure:** axe/lighthouse JSON listing `button-name` / `aria-label` issues.
 
+### 2026-12 additions — the numeric-input mouse-wheel guard
+
+> `FE-HP-09` and `FE-EC-10/11` cover the global wheel guard shipped in the 2026-12 batch. It
+> lives at the end of `static/js/erp.js` and is loaded on every ERP page from `base.html`
+> (cache-busted as `?v=3`, so a stale cached `erp.js` is the first thing to rule out if these
+> fail).
+>
+> The complaint it fixes: a `<input type="number">` that has focus consumes a mouse wheel as an
+> increment/decrement, so scrolling the page over a form silently changed amounts. Roughly 55
+> `NumberInput` fields across the ERP were affected; one delegated listener covers them all.
+>
+> Two properties of the implementation shape the scenarios. It is registered `{ passive: true }`
+> and therefore **cannot** call `preventDefault` — so it must not break page scrolling. And it
+> works by **blurring** the field rather than swallowing the event, which is observable:
+> `document.activeElement` changes.
+
+**FE-HP-09 — A wheel over a focused number input leaves its value unchanged**
+- **Preconditions:** Logged in as any staff role. Use a page with a known numeric field, e.g. `/payments/create/` (`#id_amount`) or `/bookings/create/` (`#id_total_amount`).
+- **Steps:** Click into the number field to focus it and note its value. Dispatch a real mouse wheel over it (both directions). Re-read the value.
+- **Expected result:** The value is **byte-identical** to before, and `document.activeElement` is no longer that input — the guard blurs the field. Repeat on `/installment-plans/<pk>/restructure/` (`#id_count`), `/installment-plan-templates/create/` (`#id_down_payment_percentage`) and `/hr/employees/<pk>/salary/add/` (`#id_amount`) to confirm the delegation really is global rather than per-page.
+- **Evidence on failure:** Any drift in the value. Screenshot the before/after and note the page — a field that still increments means either a stale cached `erp.js` or a field rendered outside the delegated listener's reach.
+
+**FE-EC-10 — A wheel over a focused number input still scrolls the page**
+- **Preconditions:** A long form, scrolled so there is room to move, with a focused number input.
+- **Steps:** Note `window.scrollY`. Wheel over the focused field. Re-read `window.scrollY`.
+- **Expected result:** The page scrolls normally — the listener is passive and must not suppress the default. The user's scroll gesture does what they intended; only the field's reaction to it is removed.
+- **Evidence on failure:** The page frozen under the cursor whenever a number field has focus. That would be a worse bug than the one being fixed, and a `preventDefault` inside a passive listener also logs a console warning — check the console.
+
+**FE-EC-11 — Text inputs, selects and unfocused number inputs are unaffected**
+- **Preconditions:** A form carrying a text input, a `<select>` and a number input, e.g. `/bookings/create/`.
+- **Steps:** (a) Focus the text input and wheel over it. (b) Focus the `<select>` and wheel over it. (c) Focus a number input, then wheel over a **different**, unfocused number input. (d) Focus nothing and wheel over a number input.
+- **Expected result:** (a) and (b) behave exactly as the browser normally does — focus is retained, the select's value is unchanged, the page scrolls. (c) and (d) leave every value untouched and **retain focus**: the guard fires only when the wheel target *is* the focused element, so it must not blur a field the user is typing in while they scroll elsewhere.
+- **Evidence on failure:** Focus stolen from a field being typed into — the guard reaching too far is a usability regression in its own right. Note that a `<select>` with focus also responds to a wheel in some browsers; that is out of scope here, but record it if observed.
+
 ## 4. Data isolation rules
 
 - **Unique/timestamped values** for anything that persists: customer names/emails, lead emails, booking references. Auto-generated IDs (`CUS-00001`, `BKG-00001`, `PAY-00001`, `RCP-00001`) are parsed from the last numeric suffix — never assume a fixed ID in assertions.
@@ -304,4 +338,9 @@ FE-A11Y-04 Sortable <th> not keyboard-focusable, no aria-sort
 FE-A11Y-05 User-menu trigger and theme buttons lack state ARIA
 FE-A11Y-06 Corporate mobile menu: no Escape-to-close/focus management
 FE-A11Y-07 Inline onclick icon buttons expose accessible names (spot-check)
+FE-HP-09   Wheel over a focused number input leaves its value unchanged
+FE-EC-10   Wheel over a focused number input still scrolls the page
+FE-EC-11   Text inputs, selects and unfocused number inputs are unaffected
 ```
+
+38 scenarios: 9 HP, 11 EC, 11 SEC, 7 A11Y. (35 original + 3 added 2026-12.)

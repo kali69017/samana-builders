@@ -12,6 +12,19 @@ from properties.models import Plot, Project, ProjectPhase
 
 XSS_NAME = "x');alert(document.domain);//<script>alert(1)</script>"
 
+#: Same attack shape, short enough for the 50-character fields.
+#:
+#: `Plot.plot_number` and `Plot.block` are `max_length=50` and XSS_NAME is 54
+#: characters. SQLite ignores VARCHAR limits so it stored the overflow
+#: silently; PostgreSQL — production's backend — raises `DataError: value too
+#: long for type character varying(50)` and the whole class errors in setUp.
+#:
+#: Truncating the payload is safe for what these tests assert: both halves that
+#: matter are still here — the `');` JavaScript-context breakout and a literal
+#: `<script>` tag — so an unescaped render still fails the assertions.
+XSS_SHORT = "');alert(1)//<script>alert(1)</script>"
+assert len(XSS_SHORT) <= 50
+
 
 class PropertiesXSSRegressionTests(TestCase):
     """Project/phase/plot names must never render as raw HTML or raw JS."""
@@ -28,7 +41,7 @@ class PropertiesXSSRegressionTests(TestCase):
             status='booking_open', price_per_marla=Decimal('100'),
         )
         self.plot = Plot.objects.create(
-            plot_number=XSS_NAME, project=self.project, phase=self.phase, block=XSS_NAME,
+            plot_number=XSS_SHORT, project=self.project, phase=self.phase, block=XSS_SHORT,
             plot_type='residential', size_marla=Decimal('5'), size_sqft=Decimal('1361.25'),
             price=Decimal('500'), holding_deposit=Decimal('50'), status='available',
         )
@@ -36,7 +49,13 @@ class PropertiesXSSRegressionTests(TestCase):
     def assert_escaped(self, response, label):
         self.assertEqual(response.status_code, 200, label)
         html = response.content.decode()
+        # BOTH payloads. The plot fields carry XSS_SHORT because they are
+        # 50-character columns, and XSS_SHORT is not a substring of XSS_NAME —
+        # so checking only the latter would let an unescaped plot number or
+        # block through while the test still passed.
         self.assertNotIn(XSS_NAME, html, f'{label} rendered the raw XSS payload')
+        self.assertNotIn(XSS_SHORT, html,
+                         f'{label} rendered the raw XSS payload (plot fields)')
         self.assertIn('&lt;script&gt;', html, f'{label} did not render an escaped payload')
 
     def test_properties_list_escapes_project_and_plot_names(self):

@@ -1,8 +1,4 @@
-from .permissions import (
-    get_user_role, MANAGEMENT_ROLES, ADMIN_ROLES, PAYMENTS_ACCESS_ROLES,
-    FINANCE_ROLES, ACCOUNTS, SALES, HR_MANAGEMENT_ROLES, PAYROLL_ROLES,
-    PAYMENT_VERIFIER_ROLES,
-)
+from .permissions import get_user_role, SUPER_ADMIN
 
 
 def user_theme_processor(request):
@@ -15,8 +11,21 @@ def user_theme_processor(request):
 
 
 def erp_context(request):
-    """Pass role + permission flags to all templates for role-aware UI."""
+    """Per-user capability flags for role-aware UI.
+
+    **These control visibility only.** They hide menu entries and buttons; the
+    gate that actually refuses a request is the view decorator or the DRF
+    permission class. A hidden link is not a protected URL.
+
+    Every flag name is unchanged from the role-based version, so the ~70
+    template usages and the sidebar-scraping tests keep working — only the
+    expression behind each name moved from "role in TUPLE" to a capability
+    lookup, which is what makes per-user grants and revokes show up in the UI.
+    ``user_capabilities`` is exposed so new templates need no new flag.
+    """
     from django.conf import settings
+    from .capabilities import effective_capabilities
+
     role = get_user_role(request)
     user = request.user
     if user.is_authenticated:
@@ -25,24 +34,49 @@ def erp_context(request):
     else:
         display_name = ''
         initials = ''
+
+    caps = effective_capabilities(user if user.is_authenticated else None)
+    has = caps.__contains__
     return {
         'user_role': role,
-                'user_display_name': display_name,
-                'user_initials': initials,
-                'is_employee': bool(getattr(user, 'employee', None)),
-                'can_view_payments': role in PAYMENTS_ACCESS_ROLES,
-        'can_view_expenses': role in FINANCE_ROLES,
-        'can_manage_users': role in ADMIN_ROLES,
-        'can_verify_payments': role in PAYMENT_VERIFIER_ROLES,
-        'can_view_users': role in MANAGEMENT_ROLES,
-        'can_backup': role in ADMIN_ROLES,
-        'can_audit': role in MANAGEMENT_ROLES,
-        'can_delete': role in MANAGEMENT_ROLES,
-        'can_view_leads': role in MANAGEMENT_ROLES + (ACCOUNTS, SALES),
-        'can_view_reports': role in FINANCE_ROLES,
-        'can_manage_settings': role in ADMIN_ROLES,
-        'can_manage_hr': role in HR_MANAGEMENT_ROLES,
-        'can_view_payroll': role in PAYROLL_ROLES,
+        'user_display_name': display_name,
+        'user_initials': initials,
+        'is_employee': bool(getattr(user, 'employee', None)),
+        'user_capabilities': caps,
+        'can_view_payments': has('payments.view'),
+        # Each sidebar item must be gated on the capability that governs its own
+        # route, not on a neighbour's. The Finance section used to hang entirely
+        # off `can_view_payments`, so granting `installments.view` opened the
+        # page but showed no link, and granting `payments.view` advertised pages
+        # that then refused the user (finding F17).
+        'can_view_installments': has('installments.view'),
+        'can_view_customers': has('customers.view'),
+        'can_view_bookings': has('bookings.view'),
+        'can_view_properties': has('properties.view'),
+        # Section *headers* gate on the union of what they contain, so a user
+        # granted any one capability inside still sees the heading that holds
+        # its link. Each link then gates on its own capability.
+        'can_view_finance_nav': (has('payments.view') or has('installments.view')
+                                 or has('refunds.view') or has('reports.view')),
+        'can_view_ledger_nav': (has('expenses.view') or has('ledger.view')),
+        'can_view_refunds': has('refunds.view'),
+        'can_view_ledger': has('ledger.view'),
+        'can_view_expenses': has('expenses.view'),
+        'can_manage_users': has('users.manage'),
+        'can_verify_payments': has('payments.verify'),
+        'can_view_users': has('users.view'),
+        'can_backup': has('backup.run'),
+        'can_audit': has('audit.view'),
+        'can_delete': has('records.delete'),
+        'can_view_leads': has('leads.view'),
+        'can_view_reports': has('reports.view'),
+        'can_manage_settings': has('settings.manage'),
+        'can_manage_hr': has('hr.manage'),
+        'can_view_payroll': has('hr.view'),
+        # Deliberately a role test, not a capability: the permission screen
+        # must never be grantable, or a granted admin could escalate itself.
+        'can_manage_permissions': (
+            user.is_authenticated and (user.is_superuser or role == SUPER_ADMIN)),
         'whatsapp_number': getattr(settings, 'WHATSAPP_PHONE_NUMBER', ''),
     }
 

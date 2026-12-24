@@ -478,3 +478,7 @@ email    = f'qa+{int(time.time())}@example.com'
 - CUS-API-06 — Customer delete semantics
 - CUS-API-07 — PUT/PATCH validation (dashed CNIC required, loose phone)
 - CUS-API-08 — POST /api/customer-profiles/ (portal login)
+
+> **Closed legacy sub-namespace:** `tests/browser/customers.browser.spec.ts` uses
+> `CUS-DEL-01/02` for its delete-flow tests. Those titles predate this plan and do not follow
+> the `<APP>-<CAT>-<NN>` contract. They are not renumbered and those numbers are not reused.

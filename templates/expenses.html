@@ -17,6 +17,7 @@
                     <h1>Expenses</h1>
                     <div class="page-actions">
                         <a href="{% url 'expense_create' %}" class="btn btn-primary btn-sm">+ Add Expense</a>
+                        <button onclick="window.print()" class="btn btn-secondary btn-sm no-print">🖨️ Print</button>
                     </div>
                 </div>
 
@@ -125,11 +126,39 @@
             </div>
         </div>
 
+        <!-- Search -->
+        <div class="card animate-fade-up stagger-4 no-print" style="margin-bottom:20px;">
+            <form method="get">
+                <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+                    <div style="position:relative; flex:1; min-width:280px;">
+                        <span style="position:absolute; left:14px; top:50%; transform:translateY(-50%); color:var(--text-secondary); font-size:15px; pointer-events:none; z-index:1;">🔍</span>
+                        <input type="text" name="search" value="{{ search }}"
+                            placeholder="Search description, paid to, reference or project…"
+                            style="width:100%; padding:11px 14px 11px 42px; border:2px solid var(--border); border-radius:var(--radius-sm); font-size:14px; background:var(--bg-input); color:var(--text-primary); outline:none; box-sizing:border-box;">
+                    </div>
+                    <select name="expense_type" class="form-control" style="min-width:180px; width:auto;">
+                        <option value="">All types</option>
+                        {% for key, label in expense_types %}
+                        <option value="{{ key }}" {% if expense_type == key %}selected{% endif %}>{{ label }}</option>
+                        {% endfor %}
+                    </select>
+                    <button type="submit" class="btn btn-primary btn-sm">Filter</button>
+                    {% if search or expense_type %}
+                    <a href="{% url 'expenses' %}" class="btn btn-secondary btn-sm">Clear</a>
+                    {% endif %}
+                </div>
+            </form>
+        </div>
+
         <!-- Expense list -->
         <div class="card animate-fade-up stagger-4">
             <div class="card-header">
                 <h3>🧾 All Expenses</h3>
+                {% if result_count is not None %}
+                <span class="badge badge-info">{{ result_count }} of {{ expense_count }} records</span>
+                {% else %}
                 <span class="badge badge-info">{{ expense_count }} records</span>
+                {% endif %}
             </div>
             <div class="table-container">
                 {% if expenses %}
@@ -168,6 +197,13 @@
                                                                                         {% endfor %}
                                         </tbody>
                 </table>
+                {% elif search or expense_type %}
+                <div class="empty-state">
+                    <div class="empty-icon">🔍</div>
+                    <h3>No Matching Expenses</h3>
+                    <p>Nothing matches that search. {{ expense_count }} expense{{ expense_count|pluralize }} recorded in total.</p>
+                    <a href="{% url 'expenses' %}" class="btn btn-secondary btn-sm">Clear filters</a>
+                </div>
                 {% else %}
                 <div class="empty-state">
                     <div class="empty-icon">🧾</div>

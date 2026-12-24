@@ -4,7 +4,8 @@ from rest_framework import viewsets, permissions, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.exceptions import ValidationError
-from django.db import IntegrityError
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import IntegrityError, transaction as db_transaction
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.db.models import Sum
@@ -33,11 +34,13 @@ class IsStaffOrAbove(permissions.BasePermission):
         if request.method in permissions.SAFE_METHODS:
             from core.permissions import user_role_allows
             return user_role_allows(request, ('super_admin', 'admin', 'management', 'sales', 'accounts'))
-        if request.user.is_superuser:
-            return True
-        if hasattr(request.user, 'profile'):
-            return request.user.profile.role in ['super_admin', 'admin', 'management', 'sales']
-        return False
+        # Writes funnel through the shared gate so a revoked capability closes
+        # the API too. The role tuple is unchanged — note it excludes
+        # `accounts`, unlike `bookings.create`, which is why the capability may
+        # only restrict here and never widen.
+        from core.permissions import api_write_allows
+        return api_write_allows(
+            request, view, ('super_admin', 'admin', 'management', 'sales'))
     
     def has_object_permission(self, request, view, obj):
         # Lower roles can view, but not delete
@@ -48,6 +51,32 @@ class IsStaffOrAbove(permissions.BasePermission):
                 return request.user.profile.role in ['super_admin', 'admin', 'management']
             return False
         return True
+
+
+def _money(value):
+    """Serialize a money value the way every other endpoint does.
+
+    `payment_summary` was the one action that ran its 15 money fields through
+    `float()`, so it returned `108000` where the rest of the API returns
+    `"108000.00"` — a different type *and* a lossy one, since binary floats
+    cannot represent most two-decimal values exactly (finding F24 /
+    `BOOK-API-08`). Returning the quantized Decimal string matches DRF's
+    `DecimalField` output and keeps the figures exact.
+    """
+    return str(Decimal(value or 0).quantize(Decimal('0.01')))
+
+
+def _assert_deletable(instance):
+    """Run a model's ``assert_deletable`` guard, returning DRF's 400 not a 500.
+
+    The model raises Django's ``ValidationError``; DRF only translates that
+    inside serializer validation, so a view-level call would surface as an
+    unhandled 500.
+    """
+    try:
+        instance.assert_deletable()
+    except DjangoValidationError as exc:
+        raise ValidationError(getattr(exc, 'messages', [str(exc)]))
 
 
 class BookingViewSet(viewsets.ModelViewSet):
@@ -125,18 +154,33 @@ class BookingViewSet(viewsets.ModelViewSet):
         destroy the payment, receipt, and ledger history — so those bookings
         must go through the refund/cancel workflow instead. On a successful
         delete the plot is released back to available.
+
+        `Booking.delete()` carries three further refusals of its own (posted
+        booking, payment and refund vouchers), and they are *Django*
+        ValidationErrors. DRF only translates its own, so those escaped this
+        view as an unhandled 500 — reachable whenever a payment had been
+        verified and then reversed/bounced, since the verified total is back to
+        zero by then but the receipt voucher is still on the books.
+
+        Translating the model's refusal is preferred over restating it here: it
+        covers all three branches with their own specific wording, and any
+        future model-level guard is covered the day it is added rather than the
+        day someone remembers to mirror it.
         """
         from django.db.models import Sum
+        from rest_framework.exceptions import ValidationError
         booking = self.get_object()
         verified_amount = booking.payments.filter(status='verified').aggregate(
             total=Sum('amount'))['total'] or 0
         if verified_amount > 0:
-            from rest_framework.exceptions import ValidationError
             raise ValidationError(
                 {'detail': 'This booking has verified payments. Process a refund before deleting it.'}
             )
         plot = booking.plot
-        response = super().destroy(request, *args, **kwargs)
+        try:
+            response = super().destroy(request, *args, **kwargs)
+        except DjangoValidationError as exc:
+            raise ValidationError({'detail': list(exc.messages)})
         plot.status = 'available'
         plot.save(update_fields=['status'])
         return response
@@ -158,6 +202,14 @@ class BookingViewSet(viewsets.ModelViewSet):
     
     @action(detail=True, methods=['post'])
     def cancel(self, request, pk=None):
+        # Same `bookings.manage` gate as the web `booking_cancel_view` — see
+        # `confirm` below for why (finding F27).
+        from core.capabilities import has_capability
+        if not has_capability(request, 'bookings.manage'):
+            return Response(
+                {'error': 'Only super_admin, admin or management can cancel a booking.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
         booking = self.get_object()
         reason = request.data.get('reason', 'other')
         notes = request.data.get('notes', '')
@@ -193,6 +245,19 @@ class BookingViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['post'])
     def confirm(self, request, pk=None):
+        # Same gate as the web `booking_confirm_view`, which is
+        # `management_or_above` and maps to the `bookings.manage` capability.
+        # Without this the action fell through to `IsStaffOrAbove`, whose write
+        # tuple includes **sales** — so a role that cannot confirm a booking in
+        # the UI could confirm any booking through the API (finding F27). The
+        # `deliver` action already checked this capability; `confirm` and
+        # `cancel` did not.
+        from core.capabilities import has_capability
+        if not has_capability(request, 'bookings.manage'):
+            return Response(
+                {'error': 'Only super_admin, admin or management can confirm a booking.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
         booking = self.get_object()
 
         # Idempotent for already-confirmed/active/completed bookings (safe for
@@ -228,8 +293,8 @@ class BookingViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'])
     def deliver(self, request, pk=None):
         from django.core.exceptions import ValidationError
-        from core.permissions import get_user_role
-        if get_user_role(request) not in ('super_admin', 'admin', 'management'):
+        from core.capabilities import has_capability
+        if not has_capability(request, 'bookings.manage'):
             return Response(
                 {'error': 'Only super_admin, admin or management can mark a booking delivered.'},
                 status=status.HTTP_403_FORBIDDEN,
@@ -291,17 +356,17 @@ class BookingViewSet(viewsets.ModelViewSet):
                     'id': inst.id,
                     'installment_number': inst.installment_number,
                     'due_date': inst.due_date,
-                    'amount': float(inst.amount),
-                    'late_fee': float(inst.late_fee),
-                    'paid_amount': float(inst.paid_amount),
-                    'remaining_amount': float(inst.remaining_amount),
+                    'amount': _money(inst.amount),
+                    'late_fee': _money(inst.late_fee),
+                    'paid_amount': _money(inst.paid_amount),
+                    'remaining_amount': _money(inst.remaining_amount),
                     'status': inst.status,
                     'status_display': inst.get_status_display(),
                 })
         
         final_price = property_price - discount
-        total_paid = float(booking.advance_paid)
-        outstanding = float(booking.remaining_balance)
+        total_paid = _money(booking.advance_paid)
+        outstanding = _money(booking.remaining_balance)
         verified_paid = booking.payments.filter(status='verified').aggregate(
             total=Sum('amount'))['total'] or Decimal('0.00')
         refunded = booking.refunds.exclude(status='rejected').aggregate(
@@ -311,24 +376,24 @@ class BookingViewSet(viewsets.ModelViewSet):
         
         return Response({
             'booking_id': booking.booking_id,
-            'property_price': float(property_price),
-            'discount': float(discount),
-            'final_price': float(final_price),
-            'down_payment': float(down_payment),
-            'remaining_amount': float(remaining_amount),
+            'property_price': _money(property_price),
+            'discount': _money(discount),
+            'final_price': _money(final_price),
+            'down_payment': _money(down_payment),
+            'remaining_amount': _money(remaining_amount),
             'total_paid': total_paid,
             'paid_installments': paid_installments,
             'total_installments': total_installments,
-            'installment_amount': float(installment_amount),
+            'installment_amount': _money(installment_amount),
             'outstanding': outstanding,
-            'refundable': float(refundable),
+            'refundable': _money(refundable),
             'progress_percent': progress,
             'has_installment_plan': installment_plan is not None,
             'installment_plan': {
                 'id': installment_plan.id,
                 'total_installments': installment_plan.total_installments,
-                'installment_amount': float(installment_plan.installment_amount),
-                'down_payment_amount': float(installment_plan.down_payment_amount),
+                'installment_amount': _money(installment_plan.installment_amount),
+                'down_payment_amount': _money(installment_plan.down_payment_amount),
                 'start_date': installment_plan.start_date,
                 'frequency': installment_plan.frequency,
                 'frequency_display': installment_plan.get_frequency_display(),
@@ -347,12 +412,46 @@ class InstallmentPlanViewSet(viewsets.ModelViewSet):
         if self.request.data.get('generate_now', True):
             plan.auto_generate()
 
+    def perform_destroy(self, instance):
+        # The same guard the web delete view applies: Payment.installment is
+        # SET_NULL, so deleting a plan with verified payments would detach them
+        # from their schedule silently instead of failing.
+        _assert_deletable(instance)
+        instance.delete()
+
 
 class InstallmentViewSet(viewsets.ModelViewSet):
     queryset = Installment.objects.select_related('plan__booking').all()
     serializer_class = InstallmentSerializer
     permission_classes = [IsStaffOrAbove]
-    
+
+    def perform_create(self, serializer):
+        plan = serializer.validated_data.get('plan')
+        number = serializer.validated_data.get('installment_number')
+        with db_transaction.atomic():
+            if not number:
+                last = plan.installments.order_by('-installment_number').first()
+                number = last.installment_number + 1 if last else 1
+            serializer.save(installment_number=number)
+            plan.renumber()
+            plan.mark_manually_edited()
+
+    def perform_update(self, serializer):
+        installment = serializer.save()
+        with db_transaction.atomic():
+            # paid_amount is capped at amount + late_fee, so an amount change
+            # has to re-derive it and the status.
+            installment.recalculate_paid_amount()
+            installment.plan.mark_manually_edited()
+
+    def perform_destroy(self, instance):
+        _assert_deletable(instance)
+        plan = instance.plan
+        with db_transaction.atomic():
+            instance.delete()
+            plan.renumber()
+            plan.mark_manually_edited()
+
     def get_queryset(self):
         qs = super().get_queryset()
         plan_id = self.request.query_params.get('plan')
@@ -426,6 +525,12 @@ class InstallmentPlanTemplateViewSet(viewsets.ModelViewSet):
     serializer_class = InstallmentPlanTemplateSerializer
     permission_classes = [IsStaffOrAbove]
 
+    def perform_destroy(self, instance):
+        # SET_NULL on the plan's FK, so a delete would quietly strip the balloon
+        # rule from every plan still pointing here. Deactivate instead.
+        _assert_deletable(instance)
+        instance.delete()
+
 
 class ReservationViewSet(viewsets.ModelViewSet):
     queryset = Reservation.objects.select_related('customer', 'plot', 'created_by').all()
@@ -464,6 +569,19 @@ class ReservationViewSet(viewsets.ModelViewSet):
                 reservation.save()
                 return Response(
                     {'error': 'Plot is no longer available for conversion.'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            # A reservation taken while the project was open can outlive it.
+            # Converting creates a real Booking, so it has to answer the same
+            # question `BookingCreateSerializer` does — otherwise an old
+            # reservation is a back door into a since-completed project.
+            from properties.models import Project
+            if (plot.project_id
+                    and plot.project.status not in Project.BOOKABLE_STATUSES):
+                return Response(
+                    {'error': f'Project {plot.project.name} is '
+                              f'{plot.project.get_status_display()} and is closed for '
+                              f'new bookings.'},
                     status=status.HTTP_400_BAD_REQUEST
                 )
 

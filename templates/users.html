@@ -45,6 +45,27 @@
         </div>
 
         <!-- Users Table -->
+        <!-- Search -->
+        <div class="card animate-fade-up stagger-2 no-print" style="margin-bottom:20px;">
+            <form method="get">
+                <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+                    <input type="text" name="search" value="{{ search }}"
+                        class="form-control" placeholder="Search name, username or email…"
+                        style="min-width:260px; flex:1;">
+                    <select name="role" class="form-control" style="min-width:170px; width:auto;">
+                        <option value="">All roles</option>
+                        {% for key, label in role_choices %}
+                        <option value="{{ key }}" {% if role_filter == key %}selected{% endif %}>{{ label }}</option>
+                        {% endfor %}
+                    </select>
+                    <button type="submit" class="btn btn-primary btn-sm">Filter</button>
+                    {% if search or role_filter %}
+                    <a href="{% url 'users' %}" class="btn btn-secondary btn-sm">Clear</a>
+                    {% endif %}
+                </div>
+            </form>
+        </div>
+
         <div class="card animate-fade-up stagger-2">
             <div class="card-header">
                 <h3>System Users</h3>
@@ -113,6 +134,9 @@
                             <td>
                                 <div class="table-actions">
                                     <a href="{% url 'user_edit' user.pk %}" class="btn btn-secondary btn-sm" title="Edit (including change password)">✏️ Edit</a>
+                                    {% if can_manage_permissions and user != request.user and user.profile and user.profile.role != 'super_admin' and not user.is_superuser %}
+                                    <a href="{% url 'user_permissions' user.pk %}" class="btn btn-secondary btn-sm" title="Grant or revoke individual permissions on top of this user's role">🔐 Permissions</a>
+                                    {% endif %}
                                     {% if user != request.user and user.profile.role != 'super_admin' %}
                                     <a href="{% url 'user_deactivate' user.pk %}" class="btn btn-{% if user.is_active %}danger{% else %}success{% endif %} btn-sm">
                                         {% if user.is_active %}Deactivate{% else %}Activate{% endif %}
