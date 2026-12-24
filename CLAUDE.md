@@ -7,22 +7,34 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Real Estate Management ERP + corporate website for Samana Builders & Developers. Django 6.0 + Django REST Framework backend serving two frontends: a server-rendered ERP (Django templates) and a corporate marketing site (also Django templates, with a compiled React build artifact in `frontend/dist/`). SQLite for dev, PostgreSQL for production.
 
 > Current operating guide: `AGENTS.md`.
-> Current production release: `f6243b5`.
+> Current production release: `c569aa2`, on branch `release/2026-12-25-erp-batch` (deployed
+> 2026-12-25). `main` is still at `f6243b5` — the branch has **not** been merged.
 > Production was wiped on 2026-11-22 and has since received live business data.
 > `AGENTS.md` remains the authoritative current operating guide.
 
-> **Nothing in this working tree is committed.** Production runs `f6243b5`; the tree is
-> ~0 commits ahead with **12 pending migrations** and four batches of uncommitted work. Do not
-> commit or push without the owner's explicit say-so.
+> **Shipped 2026-12-25.** Everything that had accumulated uncommitted — the client-meeting
+> batch, the security sweep, the API permission parity fix — is now commit `c569aa2` on
+> `release/2026-12-25-erp-batch`, deployed to production. All **12 migrations applied** (104 →
+> 116) and business data is unchanged (5 users / 4 customers / 4 bookings / 13 payments /
+> 18 vouchers, identical before and after).
 >
-> **Two deploy steps are mandatory and easy to miss** — both are one-time, both silently break
-> files if skipped (see `DEPLOY.md`):
-> 1. `python manage.py move_protected_uploads` — employee documents **and** expense receipts
->    moved out of `MEDIA_ROOT`; the database stores relative paths, so the bytes do not move
->    themselves and every existing file 404s until this runs.
-> 2. The `protected_media` volume must be mounted on `web` and **never on `caddy`** — if Caddy
->    can see it, its `file_server` answers before Django and the permission check is bypassed,
->    which is the entire bug this change exists to fix.
+> **`main` is still `f6243b5`.** The branch was deployed directly and has not been merged or
+> PR'd. Production therefore runs a non-`main` branch — `git pull origin main` on the server
+> would **roll back the entire release**. Use `git pull origin release/2026-12-25-erp-batch`
+> until the branch is merged.
+>
+> **Both one-time deploy steps were handled** (see `DEPLOY.md`):
+> 1. `move_protected_uploads` ran: `moved 0; 0 already in place; 0 missing` — production had no
+>    employee documents or expense receipts yet, as both features are new in this release. It
+>    will matter on any environment that already holds such files.
+> 2. `protected_media` is mounted on `web` only; `caddy` mounts `media` alone. Verified live:
+>    `GET /protected_media/` returns **404** through Caddy, so its `file_server` cannot answer
+>    ahead of Django and bypass the permission check.
+>
+> **Pre-deploy backups** are on the server at `/root/pre-deploy-backup/`:
+> `samana-20261224-202129.sql` (389K, 82 tables) and `media-20261224-202129.tar.gz` (1.9M,
+> 11 files). The 12 migrations were rehearsed against a restored copy of that dump on the
+> production PostgreSQL before being applied to the live database.
 
 ## Security + full browser sweep — local only, NOT pushed (2026-12-22)
 
