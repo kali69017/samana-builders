@@ -47,3 +47,7 @@ research/.hermes-tmp.*
 
 # Isolated Playwright instances (deploy/pw_instances.py) - generated, never committed.
 pw/
+
+# Production acceptance run artifacts — screenshots, PDFs and traces are for
+# manual review, not for the repository.
+prod-test-artifacts/
