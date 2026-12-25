@@ -488,6 +488,23 @@ class AccountHead(models.Model):
                 node = node.parent
         if self.account_kind != 'normal' and self.root.code != '1':
             errors['account_kind'] = 'Cash and bank flags are only allowed under Assets.'
+        # A system-role account is an automated posting target, and
+        # `VoucherLine.clean` allows postings on leaves only. Giving one a child
+        # therefore breaks posting for that role — silently, and only at the
+        # moment somebody tries to post.
+        #
+        # Production hit this: a `5.1.3.1 Hamza Sharif` account was created under
+        # `5.1.3 Salaries Expenses` (`system_role='salaries'`). That one act both
+        # dropped 5.1.3's 1,300,000 of historical debits out of the trial balance
+        # and turned every salary payment into an uncaught 500.
+        if self.parent_id:
+            parent = self.parent
+            if parent and parent.system_role:
+                errors['parent'] = (
+                    f'"{parent.name}" is a system account used for automatic '
+                    f'posting ({parent.system_role}), so it must stay a leaf. '
+                    f'Add this account under its parent instead.'
+                )
         if errors:
             raise ValidationError(errors)
 

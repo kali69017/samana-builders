@@ -303,19 +303,29 @@ class PostedParentAccountTest(TrialBalanceBase):
     """
 
     def _post_then_add_a_child(self):
-        """Post to an account while it is a leaf, then give it a child."""
+        """Post to an ordinary leaf, then give it a child.
+
+        Deliberately NOT a system-role account: `AccountHead.clean` now refuses
+        to put a child under one of those, which is the separate fix in
+        `SystemAccountMustStayPostableTest`. The trial-balance defect is wider
+        than system accounts — any posted leaf that later gains a child used to
+        disappear from the report.
+        """
+        self.posted = AccountHead.objects.create(
+            code=f'{self.office_exp.parent.code}.90', name='Sundry expense',
+            parent=self.office_exp.parent, nature=self.office_exp.nature)
         self._voucher(date(2026, 3, 1), [
-            (self.office_exp, '1300000', '0'),
+            (self.posted, '1300000', '0'),
             (self.cash, '0', '1300000'),
         ])
-        self.office_exp.refresh_from_db()
-        self.assertTrue(self.office_exp.is_leaf, 'precondition: posted while a leaf')
+        self.posted.refresh_from_db()
+        self.assertTrue(self.posted.is_leaf, 'precondition: posted while a leaf')
 
         child = AccountHead.objects.create(
-            code=f'{self.office_exp.code}.9', name='Sub expense',
-            parent=self.office_exp, nature=self.office_exp.nature)
-        self.office_exp.refresh_from_db()
-        self.assertFalse(self.office_exp.is_leaf,
+            code=f'{self.posted.code}.9', name='Sub expense',
+            parent=self.posted, nature=self.posted.nature)
+        self.posted.refresh_from_db()
+        self.assertFalse(self.posted.is_leaf,
                          'adding a child should make the parent a non-leaf')
         return child
 
@@ -331,7 +341,7 @@ class PostedParentAccountTest(TrialBalanceBase):
     def test_the_parents_own_balance_is_still_reported(self):
         self._post_then_add_a_child()
         report = build_trial_balance(as_of=date(2026, 12, 31))
-        row = self._row(report, self.office_exp)
+        row = self._row(report, self.posted)
         self.assertIsNotNone(row, 'the posted parent should appear as a row')
         self.assertEqual(row['debit'], Decimal('1300000'))
 
@@ -344,7 +354,7 @@ class PostedParentAccountTest(TrialBalanceBase):
         ])
         report = build_trial_balance(as_of=date(2026, 12, 31))
         self.assertTrue(report['is_balanced'])
-        parent_row = self._row(report, self.office_exp)
+        parent_row = self._row(report, self.posted)
         child_row = self._row(report, child)
         self.assertEqual(parent_row['debit'], Decimal('1300000'))
         self.assertEqual(child_row['debit'], Decimal('250000'))
@@ -360,3 +370,68 @@ class PostedParentAccountTest(TrialBalanceBase):
             reverse('finance_trial_balance_export_pdf'), {'as_of': '2026-12-31'})
         self.assertEqual(response.status_code, 200,
                          'a balanced trial balance must export')
+
+
+class SystemAccountMustStayPostableTest(TrialBalanceBase):
+    """A system-role account that gains a child breaks automatic posting.
+
+    Found on production 2026-12-25, as the second symptom of the same data
+    problem behind `PostedParentAccountTest`: somebody created
+    `5.1.3.1 Hamza Sharif` under `5.1.3 Salaries Expenses`, whose
+    `system_role` is `salaries`. `VoucherLine.clean` allows postings on leaves
+    only, so every salary payment then failed deep inside `Voucher.post` with
+    an uncaught ValidationError and reached the user as a bare **500** on
+    "pay payroll run".
+    """
+
+    def test_a_system_account_refuses_a_child(self):
+        from django.core.exceptions import ValidationError as DjangoValidationError
+
+        salaries = AccountHead.objects.filter(system_role='salaries').first()
+        if salaries is None:
+            self.skipTest('no salaries system account in the seeded chart')
+        child = AccountHead(
+            code=f'{salaries.code}.1', name='Some Employee',
+            parent=salaries, nature=salaries.nature)
+        with self.assertRaises(DjangoValidationError) as caught:
+            child.full_clean()
+        self.assertIn('parent', caught.exception.message_dict)
+        self.assertIn('system account', ' '.join(
+            caught.exception.message_dict['parent']).lower())
+
+    def test_posting_names_the_account_instead_of_crashing(self):
+        """Legacy data can still be in this state — the error must be readable."""
+        from django.core.exceptions import ValidationError as DjangoValidationError
+
+        from finance.accounting import get_system_account
+
+        salaries = AccountHead.objects.filter(system_role='salaries').first()
+        if salaries is None:
+            self.skipTest('no salaries system account in the seeded chart')
+        # Recreate the production shape as LEGACY data: write the parent link
+        # with a direct UPDATE so `clean()` — which now forbids exactly this —
+        # is bypassed, the way rows created before the guard shipped were.
+        orphan = AccountHead.objects.create(
+            code=f'{salaries.parent.code}.91', name='Legacy Child',
+            parent=salaries.parent, nature=salaries.nature)
+        AccountHead.objects.filter(pk=orphan.pk).update(parent=salaries)
+        AccountHead.objects.filter(pk=salaries.pk).update(is_leaf=False)
+        salaries.refresh_from_db()
+        self.assertFalse(salaries.is_leaf)
+
+        with self.assertRaises(DjangoValidationError) as caught:
+            get_system_account('salaries')
+        message = ' '.join(caught.exception.messages)
+        self.assertIn(salaries.name, message)
+        self.assertIn('leaf', message.lower())
+
+    def test_a_normal_parent_still_accepts_children(self):
+        """The guard must only bite on system-role accounts."""
+        parent = AccountHead.objects.filter(
+            is_leaf=False, system_role='').exclude(parent=None).first()
+        if parent is None:
+            self.skipTest('no ordinary parent account to test against')
+        child = AccountHead(
+            code=f'{parent.code}.99', name='Ordinary Child',
+            parent=parent, nature=parent.nature)
+        child.full_clean()  # must not raise

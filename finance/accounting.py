@@ -6,6 +6,7 @@ post an idempotent ``Voucher`` keyed on ``(reference_type, reference_id)``. See
 """
 from decimal import Decimal
 
+from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import Sum
 from django.utils import timezone
@@ -19,11 +20,29 @@ BANK_METHODS = {'bank_transfer', 'cheque', 'online', 'jazzcash', 'easypaisa', 'r
 def get_system_account(role):
     """Resolve a system account by stable role, never by a hard-coded code."""
     try:
-        return AccountHead.objects.get(system_role=role)
+        head = AccountHead.objects.get(system_role=role)
     except AccountHead.DoesNotExist as exc:
         raise RuntimeError(
             f'System account role "{role}" is not configured. Run the finance seed migration.'
         ) from exc
+    # `VoucherLine.clean` posts to leaves only, so a system account that has
+    # acquired a child can no longer receive the postings it exists for. Say so
+    # here, naming the account, rather than letting the failure surface deep in
+    # `Voucher.post` as an uncaught ValidationError — which reached the user as
+    # a bare 500 on "pay payroll run" in production.
+    #
+    # `AccountHead.clean` now refuses to create such a child, so this is a guard
+    # for data that predates it.
+    if not head.is_leaf:
+        children = ', '.join(
+            head.children.values_list('name', flat=True)[:5]) or 'a sub-account'
+        raise ValidationError(
+            f'The "{head.name}" account ({head.code}) is used for automatic '
+            f'{role} postings, but it now has sub-accounts ({children}), and '
+            f'postings are only allowed on leaf accounts. Move or remove the '
+            f'sub-account, or point the {role} role at a leaf account.'
+        )
+    return head
 
 
 def cash_bank_head(method, explicit=None):
