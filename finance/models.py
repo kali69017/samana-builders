@@ -488,6 +488,23 @@ class AccountHead(models.Model):
                 node = node.parent
         if self.account_kind != 'normal' and self.root.code != '1':
             errors['account_kind'] = 'Cash and bank flags are only allowed under Assets.'
+        # A system-role account is an automated posting target, and
+        # `VoucherLine.clean` allows postings on leaves only. Giving one a child
+        # therefore breaks posting for that role — silently, and only at the
+        # moment somebody tries to post.
+        #
+        # Production hit this: a `5.1.3.1 Hamza Sharif` account was created under
+        # `5.1.3 Salaries Expenses` (`system_role='salaries'`). That one act both
+        # dropped 5.1.3's 1,300,000 of historical debits out of the trial balance
+        # and turned every salary payment into an uncaught 500.
+        if self.parent_id:
+            parent = self.parent
+            if parent and parent.system_role:
+                errors['parent'] = (
+                    f'"{parent.name}" is a system account used for automatic '
+                    f'posting ({parent.system_role}), so it must stay a leaf. '
+                    f'Add this account under its parent instead.'
+                )
         if errors:
             raise ValidationError(errors)
 
@@ -695,16 +712,19 @@ class Voucher(models.Model):
                 'must unlock it before it can be edited.'
             )
         if not self.voucher_number:
+            # Allocated through `IdSequence` like every other prefixed id
+            # (finding F26). Note the delete-then-reuse path other models had is
+            # *unreachable* here — `delete()` and `VoucherQuerySet.delete()`
+            # both refuse, which is the ledger's real protection. What this
+            # fixes is narrower: the old code keyed on the highest **id** rather
+            # than the highest **suffix**, so vouchers created out of id order
+            # (a data import, a restored backup with explicit pks) could still
+            # collide. `IdSequence` keys on an arbitrary prefix string, so the
+            # voucher type is the prefix and each type counts independently.
+            from core.models import IdSequence
             with transaction.atomic():
-                last = (
-                    Voucher.objects.filter(voucher_type=self.voucher_type)
-                    .select_for_update().order_by('-id').first()
-                )
-                if last:
-                    last_num = int(last.voucher_number.split('-')[1])
-                    self.voucher_number = f'{self.voucher_type}-{str(last_num + 1).zfill(5)}'
-                else:
-                    self.voucher_number = f'{self.voucher_type}-00001'
+                self.voucher_number = IdSequence.allocate(
+                    self.voucher_type, Voucher, 'voucher_number')
         super().save(*args, **kwargs)
         if is_new:
             self._log_event('created', self.created_by)

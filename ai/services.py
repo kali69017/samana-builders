@@ -135,14 +135,14 @@ def _erp_context_blurb():
 
     metrics = get_financial_metrics(date(2000, 1, 1), timezone.localdate())
     pending_payments = Payment.objects.filter(status='pending').count()
-    overdue_installments = Installment.objects.filter(status='overdue').count()
-    overdue_amount = Installment.objects.filter(status='overdue').aggregate(
+    overdue_installments = Installment.objects.overdue().count()
+    overdue_amount = Installment.objects.overdue().aggregate(
         t=Sum('amount'))['t'] or 0
     available_plots = Plot.objects.filter(status='available').count()
     booked_plots = Plot.objects.filter(status='booked').count()
 
     top_defaulters = []
-    for inst in Installment.objects.filter(status='overdue').select_related(
+    for inst in Installment.objects.overdue().select_related(
         'plan__booking__customer'
     )[:8]:
         name = inst.plan.booking.customer.full_name

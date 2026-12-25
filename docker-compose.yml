@@ -38,9 +38,23 @@ x-app-env: &app-env
   SENDPK_TEMPLATE_INSTALLMENT_REMINDER: "${SENDPK_TEMPLATE_INSTALLMENT_REMINDER:-10902}"
   SENDPK_TEMPLATE_OVERDUE_PAYMENT: "${SENDPK_TEMPLATE_OVERDUE_PAYMENT:-10903}"
 
+# Log rotation. Docker's default json-file driver has NO size limit, so every
+# request line, traceback and provider error accumulates in
+# /var/lib/docker/containers/<id>/<id>-json.log until the disk is full. On this
+# VPS that takes Postgres down with it — it cannot write WAL on a full disk —
+# and recovery is awkward because you cannot write anything to fix it either.
+# `restart: unless-stopped` makes it worse: a crash-looping container writes at
+# maximum rate. 50MB x 5 caps each service at 250MB.
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "50m"
+    max-file: "5"
+
 services:
   db:
     image: postgres:16-alpine
+    logging: *default-logging
     environment:
       POSTGRES_DB: "${DB_NAME:-samana}"
       POSTGRES_USER: "${DB_USER:-samana}"
@@ -57,7 +71,12 @@ services:
       - db
     volumes:
       - media:/app/media
+      # Employee documents (CNIC scans, contracts). Mounted on `web` ONLY —
+      # the caddy service must never see this path, or its file_server would
+      # serve the files directly and bypass the permission check.
+      - protected_media:/app/protected_media
     restart: unless-stopped
+    logging: *default-logging
 
   # Notification queue worker: drains queued outbox rows continuously.
   worker:
@@ -67,6 +86,7 @@ services:
     depends_on:
       - db
     restart: unless-stopped
+    logging: *default-logging
 
   # Notification scheduler: runs the payment reminders + overdue alerts once a day.
   # Installs deploy/crontab and runs cron in the foreground (container stays up).
@@ -77,10 +97,12 @@ services:
     depends_on:
       - db
     restart: unless-stopped
+    logging: *default-logging
 
   caddy:
     image: caddy:2-alpine
     restart: unless-stopped
+    logging: *default-logging
     ports:
       - "80:80"
       - "443:443"
@@ -95,5 +117,6 @@ services:
 volumes:
   pgdata:
   media:
+  protected_media:
   caddy_data:
   caddy_config:

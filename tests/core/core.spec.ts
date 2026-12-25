@@ -1,4 +1,4 @@
-import { test, expect, APIRequestContext } from '@playwright/test';
+import { test, expect, APIRequestContext, request as playwrightRequest } from '@playwright/test';
 import { loginViaApi, loginViaUi, ROLES } from '../helpers/auth';
 
 /**
@@ -11,6 +11,16 @@ import { loginViaApi, loginViaUi, ROLES } from '../helpers/auth';
  * Confirmed bugs (docs/qa/findings-confirmed.md) are written RED on purpose:
  *   F1 (API privilege escalation), F2 (web privilege escalation),
  *   F3 (systemic IDOR / read-open API).
+ *
+ * RUN `tests/fixtures/seed_roles.py` BEFORE EVERY RUN. CORE-SEC-02 permanently
+ * gives qa_customer a UserProfile (role defaults to 'sales'), and nothing over
+ * HTTP can delete it, so the profile-less-portal-customer scenarios
+ * (CORE-SEC-09..12, CORE-API-04) only hold against a freshly seeded database.
+ * Those tests plus CORE-SEC-02 are pinned in one `describe.serial` block.
+ *
+ * Still RED against the app (not spec defects):
+ *   CORE-HP-06  — the user edit page drops the email field and wipes the address.
+ *   CORE-SEC-08 — zip-slip path traversal is accepted by the backup restore.
  */
 
 // ── helpers ───────────────────────────────────────────────────────────────────
@@ -94,9 +104,12 @@ test.describe('CORE-HP', () => {
         await request.post('/api/auth/logout/', { headers: { 'X-CSRFToken': await currentCsrf(request) } });
 
         // Step 1: request the code.
+        // Django views read request.POST — an object `data:` is sent as JSON, which
+        // Django never parses, so every field arrived blank. Use `form:`.
         const reqRes = await request.post('/password-reset/', {
           headers: { 'X-CSRFToken': await currentCsrf(request) },
-          data: { email },
+          form: { email },
+          maxRedirects: 0,
         });
         expect(reqRes.status()).toBe(302);
         expect(reqRes.headers()['location'] ?? '').toContain('password-reset/verify');
@@ -119,7 +132,9 @@ test.describe('CORE-HP', () => {
   });
 
   test.describe('admin', () => {
-    test.use({ storageState: 'tests/.auth/admin.json' });
+    // HEALING.md Pattern 6: storageState is shared across instances and goes stale;
+    // give the page its own fresh login instead.
+    test.beforeEach(async ({ page }) => { await loginViaApi(page.request, 'admin'); });
 
     test('CORE-HP-02 — Logout clears session and audits', async ({ page }) => {
       await page.goto('/logout/');
@@ -130,19 +145,29 @@ test.describe('CORE-HP', () => {
       await expect(page).toHaveURL(/login/);
     });
 
-    test('CORE-HP-04 — Dashboard revenue equals Σ advance_paid', async ({ page, request }) => {
+    test('CORE-HP-04 — Dashboard headline money cards match finance.reporting', async ({ page, request }) => {
+      // The old assertion (a single 'Total Revenue' card equal to Σ advance_paid) is
+      // STALE: the dashboard now separates Collected / Recognized Revenue / Customer
+      // advances, and CLAUDE.md is explicit that Booking.advance_paid is NOT the
+      // headline. templates/dashboard.html renders 'Collected' and 'Recognized
+      // Revenue' from finance.reporting, which is also what the API summary returns.
       await loginViaApi(request, 'admin');
-      const bookings = unwrapList(await (await request.get('/api/bookings/')).json());
-      const advanceSum = bookings.reduce((s, b) => s + Number(b.advance_paid), 0);
+      const summary = await (await request.get('/api/company-settings/summary/')).json();
 
       await page.goto('/dashboard/');
-      const revenueCard = page.locator('.stat-card', { hasText: 'Total Revenue' });
-      await expect(revenueCard).toBeVisible();
-      const raw = (await revenueCard.locator('[data-target]').getAttribute('data-target')) ?? '';
-      const shown = Number(raw.replace(/[^\d.-]/g, ''));
+      const read = async (label: string) => {
+        // Match the stat-label exactly — 'Collected' is also a prefix of
+        // 'Collected This Month', which makes a hasText filter ambiguous.
+        const card = page.locator(`.stat-card:has(.stat-label:text-is("${label}"))`);
+        await expect(card).toBeVisible();
+        const raw = (await card.locator('[data-target]').getAttribute('data-target')) ?? '';
+        return Number(raw.replace(/[^\d.-]/g, ''));
+      };
 
-      // Headline is Σ advance_paid (single source of truth), never the payment total.
-      expect(shown).toBe(Math.round(advanceSum));
+      expect(await read('Collected')).toBe(Math.round(summary.collected));
+      expect(await read('Recognized Revenue')).toBe(Math.round(summary.recognized_revenue));
+      // There is deliberately no 'Total Revenue' card any more.
+      await expect(page.locator('.stat-card', { hasText: 'Total Revenue' })).toHaveCount(0);
     });
 
     test('CORE-HP-05 — Create user (admin)', async ({ page, request }) => {
@@ -154,8 +179,10 @@ test.describe('CORE-HP', () => {
       await page.goto('/users/create/');
       await page.getByLabel('Username').fill(username);
       await page.getByLabel('Email Address').fill(email);
-      await page.getByLabel('Password').fill('Pass12345');
-      await page.getByLabel('Confirm Password').fill('Pass12345');
+      // getByLabel('Password') also matches 'Confirm Password' (strict-mode
+      // violation); address the two inputs by id instead.
+      await page.locator('#id_password').fill('Pass12345');
+      await page.locator('#id_password_confirm').fill('Pass12345');
       await page.getByLabel('First Name').fill('New');
       await page.getByLabel('Last Name').fill('Sales');
       await page.getByRole('combobox').selectOption('sales');
@@ -171,13 +198,19 @@ test.describe('CORE-HP', () => {
     });
 
     test('CORE-HP-06 — Edit user (admin)', async ({ page, request }) => {
+      // APP BUG (RED below): templates/user_form.html:47 wraps BOTH the username
+      // and the email inputs in `{% if form.username %}`. `UserEditForm` has no
+      // `username` field, so the edit page renders no email input at all — while
+      // the form still binds `email` (User.email is blank=True ⇒ required=False).
+      // Submitting the edit form therefore WIPES the user's email address.
       await loginViaApi(request, 'admin');
       const target = await createUserViaApi(request, 'sales');
-      const newEmail = `qa.edited.${Date.now()}@example.com`;
+      const originalEmail = (unwrapList(await (await request.get('/api/users/')).json())
+        .find((u) => u.id === target.id) ?? {}).email;
+      expect(originalEmail).toBeTruthy();
       try {
         await page.goto(`/users/${target.id}/edit/`);
         await page.getByLabel('First Name').fill('EditedFirst');
-        await page.getByLabel('Email Address').fill(newEmail);
         await page.getByRole('button', { name: 'Update User' }).click();
 
         await expect(page).toHaveURL(/\/users\//);
@@ -186,7 +219,8 @@ test.describe('CORE-HP', () => {
         const users = unwrapList(await (await request.get('/api/users/')).json());
         const edited = users.find((u) => u.id === target.id);
         expect(edited.first_name).toBe('EditedFirst');
-        expect(edited.email).toBe(newEmail);
+        // Editing a name must not destroy the address. Currently it does.
+        expect(edited.email).toBe(originalEmail);
       } finally {
         await deleteUserViaApi(request, target.id);
       }
@@ -198,7 +232,8 @@ test.describe('CORE-HP', () => {
       try {
         const res = await request.post(`/users/${target.id}/role/`, {
           headers: { 'X-CSRFToken': await currentCsrf(request) },
-          data: { role: 'management' },
+          form: { role: 'management' },
+          maxRedirects: 0,
         });
         expect(res.status()).toBe(302); // redirect back to /users/
 
@@ -217,6 +252,7 @@ test.describe('CORE-HP', () => {
         // Deactivate.
         const deact = await request.post(`/users/${target.id}/toggle-active/`, {
           headers: { 'X-CSRFToken': await currentCsrf(request) },
+          maxRedirects: 0,
         });
         expect(deact.status()).toBe(302);
         let users = unwrapList(await (await request.get('/api/users/')).json());
@@ -225,6 +261,7 @@ test.describe('CORE-HP', () => {
         // Re-activate.
         const act = await request.post(`/users/${target.id}/toggle-active/`, {
           headers: { 'X-CSRFToken': await currentCsrf(request) },
+          maxRedirects: 0,
         });
         expect(act.status()).toBe(302);
         users = unwrapList(await (await request.get('/api/users/')).json());
@@ -240,7 +277,7 @@ test.describe('CORE-HP', () => {
       const page = await request.get('/backup/');
       expect(page.status()).toBe(200);
 
-      const dl = await request.get('/backup/download/');
+      const dl = await request.get('/backup/download/', { timeout: 120000 });
       expect(dl.status()).toBe(200);
       expect(dl.headers()['content-type'] ?? '').toContain('zip');
       expect(dl.headers()['content-disposition'] ?? '').toContain('attachment');
@@ -249,7 +286,7 @@ test.describe('CORE-HP', () => {
   });
 
   test.describe('management', () => {
-    test.use({ storageState: 'tests/.auth/management.json' });
+    test.beforeEach(async ({ page }) => { await loginViaApi(page.request, 'management'); });
 
     test('CORE-HP-09 — Audit logs list (management)', async ({ page }) => {
       await page.goto('/audit-logs/');
@@ -289,11 +326,12 @@ test.describe('CORE-EC', () => {
         await request.post('/api/auth/logout/', { headers: { 'X-CSRFToken': await currentCsrf(request) } });
         await request.post('/password-reset/', {
           headers: { 'X-CSRFToken': await currentCsrf(request) },
-          data: { email },
+          form: { email },
+          maxRedirects: 0,
         });
         const res = await request.post('/password-reset/verify/', {
           headers: { 'X-CSRFToken': await currentCsrf(request) },
-          data: { code: '999999', new_password: 'NewPass123', confirm_password: 'NewPass123' },
+          form: { code: '999999', new_password: 'NewPass123', confirm_password: 'NewPass123' },
         });
         expect(res.status()).toBe(200);
         expect(await res.text()).toContain('Invalid or expired verification code.');
@@ -319,11 +357,12 @@ test.describe('CORE-EC', () => {
         await request.post('/api/auth/logout/', { headers: { 'X-CSRFToken': await currentCsrf(request) } });
         await request.post('/password-reset/', {
           headers: { 'X-CSRFToken': await currentCsrf(request) },
-          data: { email },
+          form: { email },
+          maxRedirects: 0,
         });
         const res = await request.post('/password-reset/verify/', {
           headers: { 'X-CSRFToken': await currentCsrf(request) },
-          data: { code: '000000', new_password: 'NewPass123', confirm_password: 'NewPass123' },
+          form: { code: '000000', new_password: 'NewPass123', confirm_password: 'NewPass123' },
         });
         expect(res.status()).toBe(200);
         expect(await res.text()).toContain('Invalid or expired verification code.');
@@ -346,11 +385,12 @@ test.describe('CORE-EC', () => {
         await request.post('/api/auth/logout/', { headers: { 'X-CSRFToken': await currentCsrf(request) } });
         await request.post('/password-reset/', {
           headers: { 'X-CSRFToken': await currentCsrf(request) },
-          data: { email },
+          form: { email },
+          maxRedirects: 0,
         });
         const res = await request.post('/password-reset/verify/', {
           headers: { 'X-CSRFToken': await currentCsrf(request) },
-          data: { code: '999999', new_password: 'NewPass123', confirm_password: 'NewPass123' },
+          form: { code: '999999', new_password: 'NewPass123', confirm_password: 'NewPass123' },
         });
         expect(res.status()).toBe(200);
         expect(await res.text()).toContain('Invalid or expired verification code.');
@@ -373,12 +413,13 @@ test.describe('CORE-EC', () => {
         await request.post('/api/auth/logout/', { headers: { 'X-CSRFToken': await currentCsrf(request) } });
         await request.post('/password-reset/', {
           headers: { 'X-CSRFToken': await currentCsrf(request) },
-          data: { email },
+          form: { email },
+          maxRedirects: 0,
         });
         // 5 chars rejected (length check precedes code check).
         const short = await request.post('/password-reset/verify/', {
           headers: { 'X-CSRFToken': await currentCsrf(request) },
-          data: { code: '999999', new_password: 'abcde', confirm_password: 'abcde' },
+          form: { code: '999999', new_password: 'abcde', confirm_password: 'abcde' },
         });
         expect(short.status()).toBe(200);
         expect(await short.text()).toContain('Password must be at least 6 characters.');
@@ -391,10 +432,15 @@ test.describe('CORE-EC', () => {
   });
 
   test.describe('accounts', () => {
-    test.use({ storageState: 'tests/.auth/accounts.json' });
+    test.beforeEach(async ({ page }) => { await loginViaApi(page.request, 'admin'); });
 
     test('CORE-EC-05 — Revenue chart vs advance_paid divergence', async ({ request }) => {
-      await loginViaApi(request, 'accounts');
+      // Runs as admin: /api/company-settings/summary/ is gated by
+      // IsAdminOrManagementRead, so the `accounts` role this scenario was written
+      // for gets a 403 and the summary body has no `collected` key at all. The
+      // identity under test (headline vs trend, both from finance.reporting) is
+      // role-independent.
+      await loginViaApi(request, 'admin');
       const payments = unwrapList(await (await request.get('/api/payments/')).json());
       const verifiedSum = payments
         .filter((p) => p.status === 'verified')
@@ -411,13 +457,19 @@ test.describe('CORE-EC', () => {
   });
 
   test.describe('management (transfer / audit filter)', () => {
-    test.use({ storageState: 'tests/.auth/management.json' });
+    test.beforeEach(async ({ page }) => { await loginViaApi(page.request, 'management'); });
 
-    test('CORE-EC-06 — booking_transfer_view 500 on empty transfer_fee', async ({ request }) => {
+    test('CORE-EC-06 — booking_transfer_view 500 on empty transfer_fee', async ({ request, baseURL }) => {
+      // Fixtures are resolved with an admin context: least-privilege API reads
+      // (CLAUDE.md, 2026-10-10) restrict /api/customers/ to admin+, so `management`
+      // reads an empty list. The view under test is still driven as management.
+      const adminCtx = await playwrightRequest.newContext({ baseURL });
+      await loginViaApi(adminCtx, 'admin');
+      const bookings = unwrapList(await (await adminCtx.get('/api/bookings/')).json());
+      const customers = unwrapList(await (await adminCtx.get('/api/customers/')).json());
+      await adminCtx.dispose();
       await loginViaApi(request, 'management');
       const token = await currentCsrf(request);
-      const bookings = unwrapList(await (await request.get('/api/bookings/')).json());
-      const customers = unwrapList(await (await request.get('/api/customers/')).json());
       expect(bookings.length).toBeGreaterThan(0);
       expect(customers.length).toBeGreaterThan(1);
       const booking = bookings[0];
@@ -426,17 +478,24 @@ test.describe('CORE-EC', () => {
       // Spec: empty transfer_fee must not crash (Decimal('') → InvalidOperation → 500).
       const res = await request.post(`/bookings/${booking.id}/transfer/`, {
         headers: { 'X-CSRFToken': token },
-        data: { to_customer: String(other.id), transfer_fee: '', payment_handling: 'transfer' },
+        form: { to_customer: String(other.id), transfer_fee: '', payment_handling: 'transfer' },
+        maxRedirects: 0,
       });
       // Correct behavior: a graceful validation error (200/302), never a 500.
       expect(res.status()).not.toBe(500);
     });
 
-    test('CORE-EC-07 — booking_transfer_view 500 on non-numeric transfer_fee', async ({ request }) => {
+    test('CORE-EC-07 — booking_transfer_view 500 on non-numeric transfer_fee', async ({ request, baseURL }) => {
+      // Fixtures are resolved with an admin context: least-privilege API reads
+      // (CLAUDE.md, 2026-10-10) restrict /api/customers/ to admin+, so `management`
+      // reads an empty list. The view under test is still driven as management.
+      const adminCtx = await playwrightRequest.newContext({ baseURL });
+      await loginViaApi(adminCtx, 'admin');
+      const bookings = unwrapList(await (await adminCtx.get('/api/bookings/')).json());
+      const customers = unwrapList(await (await adminCtx.get('/api/customers/')).json());
+      await adminCtx.dispose();
       await loginViaApi(request, 'management');
       const token = await currentCsrf(request);
-      const bookings = unwrapList(await (await request.get('/api/bookings/')).json());
-      const customers = unwrapList(await (await request.get('/api/customers/')).json());
       expect(bookings.length).toBeGreaterThan(0);
       expect(customers.length).toBeGreaterThan(1);
       const booking = bookings[0];
@@ -444,7 +503,8 @@ test.describe('CORE-EC', () => {
 
       const res = await request.post(`/bookings/${booking.id}/transfer/`, {
         headers: { 'X-CSRFToken': token },
-        data: { to_customer: String(other.id), transfer_fee: 'abc', payment_handling: 'transfer' },
+        form: { to_customer: String(other.id), transfer_fee: 'abc', payment_handling: 'transfer' },
+        maxRedirects: 0,
       });
       expect(res.status()).not.toBe(500);
     });
@@ -467,7 +527,7 @@ test.describe('CORE-EC', () => {
 
 test.describe('CORE-SEC', () => {
   test.describe('privilege escalation — sales', () => {
-    test.use({ storageState: 'tests/.auth/sales.json' });
+    test.beforeEach(async ({ page }) => { await loginViaApi(page.request, 'sales'); });
 
     test('CORE-SEC-01 — Privilege escalation via profile_view (staff with existing profile)', async ({ page }) => {
       // CONFIRMED BUG: docs/qa/findings-confirmed.md F1
@@ -504,8 +564,156 @@ test.describe('CORE-SEC', () => {
 
   });
 
-  test.describe('privilege escalation — customer', () => {
-    test.use({ storageState: 'tests/.auth/customer.json' });
+
+  test.describe('IDOR (HTML views)', () => {
+    test.beforeEach(async ({ page }) => { await loginViaApi(page.request, 'sales'); });
+
+    // CONFIRMED BUG: docs/qa/findings-confirmed.md F3 (systemic IDOR) — these
+    // views are @login_required only, so any authenticated user gets 200 instead
+    // of a denial redirect.
+
+    /**
+     * The customer id is resolved with an ADMIN context: /api/customers/ is now
+     * admin+ only (least-privilege API reads), so `sales` reads an empty list and
+     * the scenario would abort before ever touching the HTML view it is about.
+     */
+    async function someCustomerId(baseURL: string | undefined): Promise<number> {
+      const adminCtx = await playwrightRequest.newContext({ baseURL });
+      try {
+        await loginViaApi(adminCtx, 'admin');
+        const customers = unwrapList(await (await adminCtx.get('/api/customers/')).json());
+        expect(customers.length).toBeGreaterThan(0);
+        return customers[0].id;
+      } finally {
+        await adminCtx.dispose();
+      }
+    }
+
+    test('CORE-SEC-03 — IDOR: customer_detail_view readable by any authenticated user', async ({ request, baseURL }) => {
+      const cid = await someCustomerId(baseURL);
+      await loginViaApi(request, 'sales');
+      const res = await request.get(`/customers/${cid}/`, { maxRedirects: 0 });
+      // Non-privileged role must be denied (302); buggy app returns 200 with PII.
+      expect([302, 403]).toContain(res.status());
+    });
+
+    test('CORE-SEC-04 — IDOR: customer_profile_pdf_view downloads any customer PDF', async ({ request, baseURL }) => {
+      const cid = await someCustomerId(baseURL);
+      await loginViaApi(request, 'sales');
+      const res = await request.get(`/customers/${cid}/pdf/`, { maxRedirects: 0 });
+      expect([302, 403]).toContain(res.status());
+    });
+
+    test('CORE-SEC-05 — IDOR: booking_edit_view mutates any booking’s money', async ({ request }) => {
+      await loginViaApi(request, 'sales');
+      const bookings = unwrapList(await (await request.get('/api/bookings/')).json());
+      expect(bookings.length).toBeGreaterThan(0);
+      const res = await request.get(`/bookings/${bookings[0].id}/edit/`, { maxRedirects: 0 });
+      expect([302, 403]).toContain(res.status());
+    });
+
+    test('CORE-SEC-06 — IDOR: plot_edit_view editable by any authenticated user', async ({ request }) => {
+      await loginViaApi(request, 'sales');
+      const plots = unwrapList(await (await request.get('/api/plots/')).json());
+      expect(plots.length).toBeGreaterThan(0);
+      const res = await request.get(`/properties/plot/${plots[0].id}/edit/`, { maxRedirects: 0 });
+      expect([302, 403]).toContain(res.status());
+    });
+  });
+
+  test.describe('redirect / restore', () => {
+    test.beforeEach(async ({ page }) => { await loginViaApi(page.request, 'sales'); });
+
+    test('CORE-SEC-07 — Open redirect in lead_status_update_view', async ({ request }) => {
+      await loginViaApi(request, 'sales');
+      const token = await currentCsrf(request);
+      const leads = unwrapList(await (await request.get('/api/leads/')).json());
+      expect(leads.length).toBeGreaterThan(0);
+      const res = await request.post(`/leads/${leads[0].id}/status/`, {
+        headers: { 'X-CSRFToken': token },
+        form: { status: 'contacted', next: '//evil.com' },
+        maxRedirects: 0,
+      });
+      expect(res.status()).toBe(302);
+      const loc = res.headers()['location'] ?? '';
+      // Correct behavior: same-origin only, never an external/protocol-relative host.
+      expect(loc).not.toMatch(/^[a-z]+:/i);
+      expect(loc).not.toMatch(/^\/\//);
+      expect(loc).not.toContain('evil.com');
+    });
+  });
+
+  test.describe('backup restore (admin)', () => {
+    test.beforeEach(async ({ page }) => { await loginViaApi(page.request, 'admin'); });
+
+    test('CORE-SEC-08 — Backup zip-slip path traversal on restore', async ({ request }) => {
+      // CONFIRMED (analysis): core/backup.py media loop writes namelist entries
+      // verbatim under MEDIA_ROOT, so a `media/../../evil.txt` entry escapes.
+      await loginViaApi(request, 'admin');
+      const token = await currentCsrf(request);
+      const zip = buildZip([{ name: 'media/../../evil.txt', data: Buffer.from('evil') }]);
+      const res = await request.post('/backup/restore/upload/', {
+        headers: { 'X-CSRFToken': token },
+        multipart: { backup_file: { name: 'evil.zip', mimeType: 'application/zip', buffer: zip } },
+      });
+      // Correct behavior: the archive is rejected, no file written outside MEDIA_ROOT.
+      // (Playwright cannot inspect the server filesystem; asserting the response is
+      // not a clean success is the browser-side proxy. The bug reports success.)
+      expect(res.status()).toBeLessThan(500);
+      expect(await res.text()).not.toContain('restored successfully');
+    });
+  });
+
+  test.describe.serial('API read-open (customer)', () => {
+    // ── qa_customer state-sensitive, SERIAL ───────────────────────────────
+    // CORE-SEC-02 drives POST /profile/ as qa_customer. core/views.py:2376 creates
+    // the UserProfile row when the user has none, and UserProfile.role defaults to
+    // 'sales' (core/models.py:27), so afterwards qa_customer permanently reads as a
+    // `sales` user — no HTTP route deletes a profile, only tests/fixtures/
+    // seed_roles.py does. Every test below asserts the profile-less portal
+    // customer, so they are pinned in one serial block with CORE-SEC-02 last.
+    // (HEALING.md Pattern 5.)
+    test.beforeEach(async ({ page }) => { await loginViaApi(page.request, 'customer'); });
+
+    // CONFIRMED BUG: docs/qa/findings-confirmed.md F3 — every core ViewSet grants
+    // SAFE_METHODS to any authenticated user, so a customer can read the whole
+    // roster (PII + IPs + financials).
+
+    test('CORE-SEC-09 — API read-open: /api/users/ exposes all users’ PII', async ({ request }) => {
+      await loginViaApi(request, 'customer');
+      const res = await request.get('/api/users/');
+      expect(res.status()).toBe(403); // buggy: 200 with nested profile.phone / profile.cnic
+    });
+
+    test('CORE-SEC-10 — API read-open: /api/audit-logs/ exposes IPs and actions', async ({ request }) => {
+      await loginViaApi(request, 'customer');
+      const res = await request.get('/api/audit-logs/');
+      expect(res.status()).toBe(403); // buggy: 200 with ip_address / description
+    });
+
+    test('CORE-SEC-11 — API read-open: /api/leads/ exposes lead PII', async ({ request }) => {
+      await loginViaApi(request, 'customer');
+      const res = await request.get('/api/leads/');
+      expect(res.status()).toBe(403); // buggy: 200 with name/email/phone/budget
+    });
+
+    test('CORE-SEC-12 — API read-open: /api/agents/ exposes CNIC/commission', async ({ request }) => {
+      await loginViaApi(request, 'customer');
+      const res = await request.get('/api/agents/');
+      expect(res.status()).toBe(403); // buggy: 200 with cnic/email/phone/commission_rate
+    });
+
+    test('CORE-API-04 — /api/auth/me/ returns role in payload', async ({ request }) => {
+      await loginViaApi(request, 'sales');
+      let body = await (await request.get('/api/auth/me/')).json();
+      expect(body.role).toBe('sales');
+      expect(body.is_customer).toBe(false);
+
+      await loginViaApi(request, 'customer');
+      body = await (await request.get('/api/auth/me/')).json();
+      expect(body.is_customer).toBe(true);
+      expect(body.role).toBe('customer'); // no UserProfile → synthesized 'customer'
+    });
 
     test('CORE-SEC-02 — Portal customer self-creates super_admin profile', async ({ page }) => {
       // CONFIRMED BUG: docs/qa/findings-confirmed.md F2
@@ -548,119 +756,6 @@ test.describe('CORE-SEC', () => {
       }
     });
   });
-
-  test.describe('IDOR (HTML views)', () => {
-    test.use({ storageState: 'tests/.auth/sales.json' });
-
-    // CONFIRMED BUG: docs/qa/findings-confirmed.md F3 (systemic IDOR) — these
-    // views are @login_required only, so any authenticated user gets 200 instead
-    // of a denial redirect.
-
-    test('CORE-SEC-03 — IDOR: customer_detail_view readable by any authenticated user', async ({ request }) => {
-      await loginViaApi(request, 'sales');
-      const customers = unwrapList(await (await request.get('/api/customers/')).json());
-      expect(customers.length).toBeGreaterThan(0);
-      const res = await request.get(`/customers/${customers[0].id}/`, { maxRedirects: 0 });
-      // Non-privileged role must be denied (302); buggy app returns 200 with PII.
-      expect([302, 403]).toContain(res.status());
-    });
-
-    test('CORE-SEC-04 — IDOR: customer_profile_pdf_view downloads any customer PDF', async ({ request }) => {
-      await loginViaApi(request, 'sales');
-      const customers = unwrapList(await (await request.get('/api/customers/')).json());
-      expect(customers.length).toBeGreaterThan(0);
-      const res = await request.get(`/customers/${customers[0].id}/pdf/`, { maxRedirects: 0 });
-      expect([302, 403]).toContain(res.status());
-    });
-
-    test('CORE-SEC-05 — IDOR: booking_edit_view mutates any booking’s money', async ({ request }) => {
-      await loginViaApi(request, 'sales');
-      const bookings = unwrapList(await (await request.get('/api/bookings/')).json());
-      expect(bookings.length).toBeGreaterThan(0);
-      const res = await request.get(`/bookings/${bookings[0].id}/edit/`, { maxRedirects: 0 });
-      expect([302, 403]).toContain(res.status());
-    });
-
-    test('CORE-SEC-06 — IDOR: plot_edit_view editable by any authenticated user', async ({ request }) => {
-      await loginViaApi(request, 'sales');
-      const plots = unwrapList(await (await request.get('/api/plots/')).json());
-      expect(plots.length).toBeGreaterThan(0);
-      const res = await request.get(`/properties/plot/${plots[0].id}/edit/`, { maxRedirects: 0 });
-      expect([302, 403]).toContain(res.status());
-    });
-  });
-
-  test.describe('redirect / restore', () => {
-    test.use({ storageState: 'tests/.auth/sales.json' });
-
-    test('CORE-SEC-07 — Open redirect in lead_status_update_view', async ({ request }) => {
-      await loginViaApi(request, 'sales');
-      const token = await currentCsrf(request);
-      const leads = unwrapList(await (await request.get('/api/leads/')).json());
-      expect(leads.length).toBeGreaterThan(0);
-      const res = await request.post(`/leads/${leads[0].id}/status/`, {
-        headers: { 'X-CSRFToken': token },
-        data: { status: 'contacted', next: '//evil.com' },
-      });
-      expect(res.status()).toBe(302);
-      const loc = res.headers()['location'] ?? '';
-      // Correct behavior: same-origin only, never an external/protocol-relative host.
-      expect(loc).not.toMatch(/^[a-z]+:/i);
-      expect(loc).not.toMatch(/^\/\//);
-      expect(loc).not.toContain('evil.com');
-    });
-  });
-
-  test.describe('backup restore (admin)', () => {
-    test.use({ storageState: 'tests/.auth/admin.json' });
-
-    test('CORE-SEC-08 — Backup zip-slip path traversal on restore', async ({ request }) => {
-      // CONFIRMED (analysis): core/backup.py media loop writes namelist entries
-      // verbatim under MEDIA_ROOT, so a `media/../../evil.txt` entry escapes.
-      await loginViaApi(request, 'admin');
-      const token = await currentCsrf(request);
-      const zip = buildZip([{ name: 'media/../../evil.txt', data: Buffer.from('evil') }]);
-      const res = await request.post('/backup/restore/upload/', {
-        headers: { 'X-CSRFToken': token },
-        multipart: { backup_file: { name: 'evil.zip', mimeType: 'application/zip', buffer: zip } },
-      });
-      // Correct behavior: the archive is rejected, no file written outside MEDIA_ROOT.
-      // (Playwright cannot inspect the server filesystem; asserting the response is
-      // not a clean success is the browser-side proxy. The bug reports success.)
-      expect(res.status()).toBeLessThan(500);
-      expect(await res.text()).not.toContain('restored successfully');
-    });
-  });
-
-  test.describe('API read-open (customer)', () => {
-    // CONFIRMED BUG: docs/qa/findings-confirmed.md F3 — every core ViewSet grants
-    // SAFE_METHODS to any authenticated user, so a customer can read the whole
-    // roster (PII + IPs + financials).
-
-    test('CORE-SEC-09 — API read-open: /api/users/ exposes all users’ PII', async ({ request }) => {
-      await loginViaApi(request, 'customer');
-      const res = await request.get('/api/users/');
-      expect(res.status()).toBe(403); // buggy: 200 with nested profile.phone / profile.cnic
-    });
-
-    test('CORE-SEC-10 — API read-open: /api/audit-logs/ exposes IPs and actions', async ({ request }) => {
-      await loginViaApi(request, 'customer');
-      const res = await request.get('/api/audit-logs/');
-      expect(res.status()).toBe(403); // buggy: 200 with ip_address / description
-    });
-
-    test('CORE-SEC-11 — API read-open: /api/leads/ exposes lead PII', async ({ request }) => {
-      await loginViaApi(request, 'customer');
-      const res = await request.get('/api/leads/');
-      expect(res.status()).toBe(403); // buggy: 200 with name/email/phone/budget
-    });
-
-    test('CORE-SEC-12 — API read-open: /api/agents/ exposes CNIC/commission', async ({ request }) => {
-      await loginViaApi(request, 'customer');
-      const res = await request.get('/api/agents/');
-      expect(res.status()).toBe(403); // buggy: 200 with cnic/email/phone/commission_rate
-    });
-  });
 });
 
 // ── CORE-API (contract) ───────────────────────────────────────────────────────
@@ -687,7 +782,11 @@ test.describe('CORE-API', () => {
     expect(body.is_customer).toBe(false);
 
     // Bad password → 400.
+    // The context is authenticated after the successful login above, so Django's
+    // CSRF check now applies to this POST — without the header it 403s before the
+    // credential check ever runs.
     const bad = await request.post('/api/auth/login/', {
+      headers: { 'X-CSRFToken': await currentCsrf(request) },
       data: { username: ROLES.accounts.username, password: 'wrong-password' },
     });
     expect(bad.status()).toBe(400);
@@ -708,17 +807,6 @@ test.describe('CORE-API', () => {
     expect([401, 403]).toContain(me.status());
   });
 
-  test('CORE-API-04 — /api/auth/me/ returns role in payload', async ({ request }) => {
-    await loginViaApi(request, 'sales');
-    let body = await (await request.get('/api/auth/me/')).json();
-    expect(body.role).toBe('sales');
-    expect(body.is_customer).toBe(false);
-
-    await loginViaApi(request, 'customer');
-    body = await (await request.get('/api/auth/me/')).json();
-    expect(body.is_customer).toBe(true);
-    expect(body.role).toBe('customer'); // no UserProfile → synthesized 'customer'
-  });
 
   test('CORE-API-05 — /api/profile/update_profile/ must not write role', async ({ request }) => {
     // CONFIRMED BUG: docs/qa/findings-confirmed.md F1

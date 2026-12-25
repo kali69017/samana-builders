@@ -1,4 +1,6 @@
-# Samana Builders ERP — User Usage Guide
+# Samana Builders ERP User Usage Guide
+
+> This is the older single-page guide. The current detailed guide is in [user-guide/README.md](user-guide/README.md).
 
 Complete step-by-step instructions for every module of the Samana Builders ERP.
 This guide is written for the people who actually use the system every day:

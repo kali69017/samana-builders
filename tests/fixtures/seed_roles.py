@@ -8,6 +8,21 @@ Creates (password 'admin123' for all):
   qa_hr (hr)  — all is_staff=True, with UserProfile.
   qa_customer  — is_staff=False, linked to a Customer, NO UserProfile (matches the
                  privilege-escalation "customer with no profile" scenario).
+
+Plus the identities added for the 2026-12 manual run (`specs/MANUAL_RUN.md` §2):
+  qa_super, qa_super2 (super_admin), qa_admin (admin), qa_target (sales),
+  qa_staff (staff), qa_pm (project_manager), qa_contractor (contractor),
+  qa_noprofile (staff user whose UserProfile is removed).
+
+**Why a super_admin *role* user is needed rather than the `admin` superuser.**
+`core.permissions.request_allows` returns True for any `is_superuser` *before* any
+role or capability lookup, so a denial asserted against `admin` passes vacuously —
+it is allowed for the wrong reason. `user_permissions_view` also refuses a Django
+superuser as an edit *target*. Scenarios PAY-SEC-09..11 and every PERM-* therefore
+need `qa_super` / `qa_super2`, which are staff with a role and nothing more.
+
+None of these users is a superuser. Re-running is safe: users are matched on
+username and their role is re-asserted, but existing passwords are left alone.
 """
 import os
 import sys
@@ -31,6 +46,14 @@ for uname, role in [
     ('qa_accounts', 'accounts'),
     ('qa_sales', 'sales'),
     ('qa_hr', 'hr'),
+    # ── added for the 2026-12 manual run ──────────────────────────────────────
+    ('qa_super', 'super_admin'),      # actor for PERM-* and the payment amendment
+    ('qa_super2', 'super_admin'),     # PERM-SEC-02 target: another super_admin
+    ('qa_admin', 'admin'),            # the role-admin denial contrast (not a superuser)
+    ('qa_target', 'sales'),           # the standard PERM edit target
+    ('qa_staff', 'staff'),            # sparsest default capability set
+    ('qa_pm', 'project_manager'),     # VIEW_ONLY_ROLES: properties + milestones
+    ('qa_contractor', 'contractor'),  # VIEW_ONLY_ROLES: milestones only
 ]:
     u, created = User.objects.get_or_create(username=uname, defaults={'is_staff': True})
     if created:
@@ -40,6 +63,19 @@ for uname, role in [
         u.save()
     UserProfile.objects.update_or_create(user=u, defaults={'role': role})
     print(f'role user {uname}: {role} ({ "created" if created else "exists" })')
+
+# A staff user with NO UserProfile. qa_customer also lacks one, but it is a portal
+# customer, which confounds PERM-SEC-04's "assign a role first" message with the
+# portal-isolation rules. This one is staff and roleless, nothing more.
+np, created = User.objects.get_or_create(username='qa_noprofile', defaults={'is_staff': True})
+if created:
+    np.set_password(PWD)
+    np.is_staff = True
+    np.is_superuser = False
+    np.save()
+UserProfile.objects.filter(user=np).delete()
+print(f'roleless staff qa_noprofile ({ "created" if created else "exists" }), '
+      f'profile rows={UserProfile.objects.filter(user=np).count()}')
 
 cu, created = User.objects.get_or_create(username='qa_customer', defaults={'is_staff': False})
 if created:

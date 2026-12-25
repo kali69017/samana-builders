@@ -13,6 +13,7 @@
             <div class="page-actions">
                 <a href="{% url 'finance_office_expense_create' %}" class="btn btn-primary">+ Add Expense</a>
                 <a href="{% url 'finance_office_expense_report' %}" class="btn btn-secondary">Report</a>
+                <button onclick="window.print()" class="btn btn-secondary no-print">🖨️ Print</button>
             </div>
         </div>
 
@@ -27,6 +28,10 @@
         <div class="card animate-fade-up">
             <form method="get">
                 <div class="filters">
+                    <input type="text" name="search" value="{{ search }}"
+                        class="form-control"
+                        placeholder="Search description, paid to, category or office…"
+                        style="min-width:260px; flex:1;">
                     <select name="office" class="form-control">
                         <option value="">All Offices</option>
                         {% for office in offices %}

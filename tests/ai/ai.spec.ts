@@ -156,12 +156,27 @@ test.describe('AI-HP — happy path', () => {
     const res = await request.get('/api/ai/health/');
     expect(res.status()).toBe(200);
     const body = await res.json();
-    // Shape + truthful local config (AI_ENABLED=False → ai_enabled=false).
+    // Shape + truthful local config.
     expect(typeof body.ai_enabled).toBe('boolean');
     expect(typeof body.api_key_configured).toBe('boolean');
     expect(body.model).toBe('deepseek/deepseek-v4-flash-0731');
+
+    // `ai_enabled` is false on every test server: settings._provider_enabled() refuses to
+    // arm any outbound provider while DEBUG is on.
     expect(body.ai_enabled).toBe(false);
-    expect(body.api_key_configured).toBe(false);
+
+    // `api_key_configured` mirrors settings.OPENROUTER_API_KEY (ai/api_views.py:164) and is
+    // therefore an ENVIRONMENT fact, not an app behaviour — the dev .env does carry a live
+    // OpenRouter key, so asserting `false` here only asserted how one .env happened to be
+    // filled in. What "reports config truthfully" actually means is that the reported
+    // `ai_enabled` agrees with what the AI endpoints do, so check that instead: with
+    // ai_enabled=false every LLM-backed endpoint must return the disabled contract,
+    // regardless of whether a key is present.
+    const probe = await request.post('/api/ai/assistant/', {
+      data: { question: 'health cross-check' },
+      headers: csrf(await auth(request, 'sales')),
+    });
+    await expectDisabled503(probe);
   });
 
   test('AI-HP-09 — Language GET returns current; POST (admin) updates it', async ({ request }) => {
@@ -575,7 +590,10 @@ test.describe('AI-SEC — security', () => {
 // SEC (UI) — stored DOM-XSS in the insights history
 // ─────────────────────────────────────────────────────────────────────────────
 test.describe('AI-SEC (UI)', () => {
-  test.use({ storageState: 'tests/.auth/accounts.json' });
+  // HEALING.md pattern 6: `tests/.auth/*.json` is written relative to the CWD, so every
+  // parallel test instance shares (and overwrites) one copy — a saved sessionid is never
+  // reliably valid for the server under test. Give the page its own login instead.
+  test.beforeEach(async ({ page }) => { await loginViaApi(page.request, 'accounts'); });
 
   test('AI-SEC-01 — Stored DOM-XSS in /ai/insights/ history (PRIORITY)', async ({ page }) => {
     await page.goto('/ai/insights/');
@@ -617,9 +635,13 @@ test.describe('AI-API — API contract', () => {
     await expectDisabled503(cust);
 
     // Empty question → 400.
+    // The `request` fixture has ONE cookie jar, so the customer login above replaced the
+    // sales session and rotated the CSRF token; `salesToken` is stale and would 403.
+    // Re-authenticate as sales immediately before the call that must run as sales.
+    const salesToken2 = await auth(request, 'sales');
     const empty = await request.post('/api/ai/assistant/', {
       data: { question: '   ' },
-      headers: csrf(salesToken),
+      headers: csrf(salesToken2),
     });
     expect(empty.status()).toBe(400);
     expect((await empty.json()).error).toBe('question is required.');
@@ -718,9 +740,13 @@ test.describe('AI-API — API contract', () => {
     expect(salesPost.status()).toBe(403);
 
     // POST invalid value (admin) → 400.
+    // The sales login above replaced the admin session in the shared cookie jar and rotated
+    // the CSRF token, so `adminToken` is stale AND this call would otherwise run as sales
+    // (403, never reaching the validation branch). Re-authenticate as admin first.
+    const adminToken2 = await auth(request, 'admin');
     const badPost = await request.post('/api/ai/language/', {
       data: { language: 'pig_latin' },
-      headers: csrf(adminToken),
+      headers: csrf(adminToken2),
     });
     expect(badPost.status()).toBe(400);
     expect((await badPost.json()).error).toBe('language must be one of: english, roman_urdu');

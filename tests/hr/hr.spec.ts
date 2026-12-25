@@ -1,5 +1,5 @@
-import { test, expect, APIRequestContext } from '@playwright/test';
-import { loginViaApi } from '../helpers/auth';
+import { test, expect, APIRequestContext, Page } from '@playwright/test';
+import { loginViaApi, syncSession } from '../helpers/auth';
 import { ledgerRowsFor } from '../helpers/ledger';
 
 /**
@@ -21,7 +21,78 @@ import { ledgerRowsFor } from '../helpers/ledger';
 
 const uniq = (p = '') => `${p}${Date.now()}${Math.floor(Math.random() * 1e6)}`;
 
+/**
+ * A globally-unique 13-digit CNIC plus its canonical dashed form.
+ *
+ * The suite used to hardcode `3740502357224` / `37405-0235722-4`. `Employee.cnic`
+ * is unique, and the confirmed-bug tests leave their fixtures behind, so the second
+ * run of the suite against the same database died in `createEmployee` with
+ * "An employee with this CNIC already exists." — a setup failure masquerading as a
+ * product defect. Uniqueness per run keeps HR-EC-07's raw-vs-dashed duplicate check
+ * measuring the thing it is named after.
+ */
+function uniqCnic(): { raw: string; dashed: string } {
+  const raw = String(Math.floor(Math.random() * 9e12) + 1e12); // 13 digits
+  return { raw, dashed: `${raw.slice(0, 5)}-${raw.slice(5, 12)}-${raw.slice(12)}` };
+}
+
+/**
+ * Every employee this spec creates, so none can leak when a confirmed-bug test
+ * fails before its own `cleanup()`.
+ *
+ * This is not tidiness. `PayrollRun.generate_slips()` (hr/models.py:319) makes a slip
+ * for EVERY `status='active'` employee, and `pay/` (hr/api_views.py:152) posts the
+ * whole run in one `transaction.atomic()`. A leaked employee with no salary
+ * components therefore produces a zero-net slip whose voucher violates
+ * `voucher_line_single_side_nonzero`, 500s, and rolls back every other payment in
+ * the run — so one genuine defect (HR-EC-01) was reported five more times by
+ * unrelated payroll tests that merely ran after it.
+ */
+const createdEmployeeIds: number[] = [];
+
+test.afterEach(async ({ request }) => {
+  if (createdEmployeeIds.length === 0) return;
+  const ids = createdEmployeeIds.splice(0, createdEmployeeIds.length);
+  let token: string;
+  try {
+    token = await loginViaApi(request, 'admin');
+  } catch {
+    return;
+  }
+  for (const id of ids) {
+    try {
+      const res = await request.delete(`/api/employees/${id}/`, { headers: { 'X-CSRFToken': token } });
+      if (res.status() >= 400) {
+        // Payroll history blocks deletion (hr/models.py:199). Resigning is enough:
+        // `generate_slips` only ever looks at active employees.
+        await request.patch(`/api/employees/${id}/`, {
+          headers: { 'X-CSRFToken': token },
+          data: { status: 'resigned' },
+        });
+      }
+    } catch {
+      /* best effort */
+    }
+  }
+});
+
 // ── helpers ─────────────────────────────────────────────────────────────────
+
+/**
+ * Expand every auto-collapsed table on the page.
+ *
+ * `static/js/erp.js` collapses any `table.sortable tbody` past its 5th row behind a
+ * "View More" toggle. Rows 6+ are present in the DOM but NOT visible, so Playwright
+ * waits out `selectOption`/`click` on them. With a few dozen employees in the
+ * database every per-employee control is below the fold by default.
+ */
+async function expandTables(page: Page): Promise<void> {
+  const toggles = page.getByRole('button', { name: 'View More' });
+  for (let i = (await toggles.count()) - 1; i >= 0; i--) {
+    const btn = toggles.nth(i);
+    if (await btn.isVisible().catch(() => false)) await btn.click().catch(() => {});
+  }
+}
 
 async function loginCustom(request: APIRequestContext, username: string, password: string): Promise<string> {
   await request.get('/api/auth/csrf/');
@@ -37,6 +108,15 @@ async function loginCustom(request: APIRequestContext, username: string, passwor
     headers: token ? { 'X-CSRFToken': token } : {},
   });
   if (res.status() !== 200) throw new Error(`login ${username} failed: ${res.status()} ${await res.text()}`);
+  // Django rotates the CSRF token on login, so the token captured above is stale for
+  // any subsequent unsafe request. Returning it made every later POST a silent 403 —
+  // which read as "the view ignored my data" rather than "the request was rejected".
+  try {
+    const st = await request.storageState();
+    token = st.cookies.find((c) => c.name === 'csrftoken')?.value ?? token;
+  } catch {
+    /* keep the pre-login token */
+  }
   return token;
 }
 
@@ -88,7 +168,9 @@ async function createEmployee(request: APIRequestContext, token: string, opts: E
     },
   });
   if (res.status() !== 201) throw new Error(`createEmployee failed: ${res.status()} ${await res.text()}`);
-  return await res.json();
+  const created = await res.json();
+  if (typeof created?.id === 'number') createdEmployeeIds.push(created.id);
+  return created;
 }
 
 async function addSalary(request: APIRequestContext, token: string, employeeId: number, componentId: number, amount: number): Promise<any> {
@@ -169,6 +251,13 @@ test.describe('HR — Happy Path (HP)', () => {
     const adminToken = await loginViaApi(request, 'admin');
     const s = uniq();
     const md = await createMasterData(request, adminToken, s);
+    const cnic = uniqCnic();
+
+    // `page` and `request` arrive sharing ONE server-side session (both get a copy of
+    // the same sessionid from storageState), so the `loginViaApi(request, 'admin')`
+    // above cycled the session key out from under the browser and every page.goto()
+    // landed on /login/. Give the page a login of its own. See helpers/auth.ts.
+    await syncSession(page, request, 'hr');
 
     await page.goto('/hr/employees/create/');
     await page.getByLabel('First name').fill('QA');
@@ -178,12 +267,12 @@ test.describe('HR — Happy Path (HP)', () => {
     await page.locator('select[name="department"]').selectOption(String(md.deptId));
     await page.locator('select[name="designation"]').selectOption(String(md.desigId));
     await page.getByLabel('Joining date').fill('2026-01-01');
-    await page.getByLabel('Cnic').fill('3740502357224');
+    await page.getByLabel('Cnic').fill(cnic.raw);
     await page.getByRole('button', { name: 'Create' }).click();
     await expect(page).toHaveURL(/\/hr\/employees\/\d+\/$/);
 
     // Canonical dashed CNIC is stored/displayed.
-    await expect(page.getByText('37405-0235722-4').first()).toBeVisible();
+    await expect(page.getByText(cnic.dashed).first()).toBeVisible();
 
     const empPk = Number(page.url().split('/').filter(Boolean).pop());
 
@@ -201,7 +290,7 @@ test.describe('HR — Happy Path (HP)', () => {
     const emps = (await (await request.get(`/api/employees/?search=Emp${s}`)).json()) as any[];
     const emp = emps.find((e) => e.id === empPk);
     expect(emp.employee_id).toMatch(/^EMP-\d{5}$/);
-    expect(emp.cnic).toBe('37405-0235722-4');
+    expect(emp.cnic).toBe(cnic.dashed);
     expect(emp.salaries[0].amount).toBe('50000.00');
 
     await cleanup(request, {
@@ -221,6 +310,7 @@ test.describe('HR — Happy Path (HP)', () => {
 
     const { month, year } = freshPeriod();
 
+    await syncSession(page, request, 'hr'); // see HR-HP-01
     await page.goto('/hr/payroll/create/');
     await page.locator('select[name="month"]').selectOption(String(month));
     await page.getByLabel('Year').fill(String(year));
@@ -313,9 +403,14 @@ test.describe('HR — Happy Path (HP)', () => {
 
     const attDate = '2020-01-15'; // far-past date to avoid touching today's real data
 
+    await syncSession(page, request, 'hr'); // see HR-HP-01
+
     // Step 1: A absent, D left at default (server coerces on_leave → leave).
     await page.goto('/hr/attendance/create/');
     await page.getByLabel('Attendance Date').fill(attDate);
+    // The roster collapses past its 5th row; a freshly-created employee is always
+    // below that line once the database holds more than five employees.
+    await expandTables(page);
     // Per-row selects carry only a name="status_<pk>" attribute — no label/testid.
     await page.locator(`select[name="status_${a.id}"]`).selectOption('absent');
     await page.getByRole('button', { name: 'Mark Attendance' }).click();
@@ -324,6 +419,7 @@ test.describe('HR — Happy Path (HP)', () => {
     // Step 2: re-mark the same date with A present.
     await page.goto('/hr/attendance/create/');
     await page.getByLabel('Attendance Date').fill(attDate);
+    await expandTables(page);
     await page.locator(`select[name="status_${a.id}"]`).selectOption('present');
     await page.getByRole('button', { name: 'Mark Attendance' }).click();
     await expect(page).toHaveURL(/\/hr\/attendance\/$/);
@@ -343,7 +439,7 @@ test.describe('HR — Happy Path (HP)', () => {
     });
   });
 
-  test('HR-HP-05 — Leave apply then approve (with approved_by stamp)', async ({ request, browser }) => {
+  test('HR-HP-05 — Leave apply then approve (with approved_by stamp)', async ({ request, browser, baseURL }) => {
     const adminToken = await loginViaApi(request, 'admin');
     const s = uniq();
     const md = await createMasterData(request, adminToken, s);
@@ -365,7 +461,9 @@ test.describe('HR — Happy Path (HP)', () => {
     });
 
     // F applies via the self-service UI.
-    const fctx = await browser.newContext({ baseURL: 'http://127.0.0.1:8000' });
+    // Hardcoding a port pinned every isolated Playwright instance to one shared
+    // server and database. Use the configured baseURL.
+    const fctx = await browser.newContext({ baseURL });
     const fpage = await fctx.newPage();
     await fpage.goto('/login/');
     await fpage.getByRole('textbox', { name: 'Username' }).fill(staffUsername);
@@ -400,7 +498,7 @@ test.describe('HR — Happy Path (HP)', () => {
     });
   });
 
-  test('HR-HP-06 — Employee self-service portal hides admin nav and scopes data to self', async ({ request, browser }) => {
+  test('HR-HP-06 — Employee self-service portal hides admin nav and scopes data to self', async ({ request, browser, baseURL }) => {
     const adminToken = await loginViaApi(request, 'admin');
     const s = uniq();
     const md = await createMasterData(request, adminToken, s);
@@ -426,7 +524,9 @@ test.describe('HR — Happy Path (HP)', () => {
       },
     });
 
-    const fctx = await browser.newContext({ baseURL: 'http://127.0.0.1:8000' });
+    // Hardcoding a port pinned every isolated Playwright instance to one shared
+    // server and database. Use the configured baseURL.
+    const fctx = await browser.newContext({ baseURL });
     const fpage = await fctx.newPage();
     await fpage.goto('/login/');
     await fpage.getByRole('textbox', { name: 'Username' }).fill(staffUsername);
@@ -470,23 +570,29 @@ test.describe('HR — Edge Cases (EC)', () => {
     await request.post(`/api/payroll-runs/${run.id}/generate/`, { headers: { 'X-CSRFToken': token } });
     await request.post(`/api/payroll-runs/${run.id}/process/`, { headers: { 'X-CSRFToken': token } });
 
+    // try/finally: this scenario asserts the CORRECT behaviour of a confirmed bug,
+    // so it fails mid-test. Without the finally its employees leaked, and an ACTIVE
+    // employee with no salary components makes every later payroll `pay/` 500 (see
+    // HR-EC-01) — one real defect then painted five unrelated tests red.
     const payRes = await request.post(`/api/payroll-runs/${run.id}/pay/`, { headers: { 'X-CSRFToken': token } });
-    // CORRECT: the zero/negative-net slip is skipped and does not block the others.
-    expect(payRes.status()).toBe(200);
+    try {
+      // CORRECT: the zero/negative-net slip is skipped and does not block the others.
+      expect(payRes.status()).toBe(200);
 
-    // CORRECT: A's valid payment exists and is not rolled back.
-    const payments = (await (await request.get('/api/salary-payments/')).json()) as any[];
-    const aPayment = payments.find((p) => p.employee_name === a.full_name);
-    expect(aPayment).toBeTruthy();
-    expect(aPayment.amount).toBe('50000.00');
-
-    await cleanup(request, {
-      runIds: [run.id],
-      employeeIds: [a.id, b.id],
-      componentIds: [md.basicId, md.taxId, md.allowanceId],
-      departmentIds: [md.deptId],
-      designationIds: [md.desigId],
-    });
+      // CORRECT: A's valid payment exists and is not rolled back.
+      const payments = (await (await request.get('/api/salary-payments/')).json()) as any[];
+      const aPayment = payments.find((p) => p.employee_name === a.full_name);
+      expect(aPayment).toBeTruthy();
+      expect(aPayment.amount).toBe('50000.00');
+    } finally {
+      await cleanup(request, {
+        runIds: [run.id],
+        employeeIds: [a.id, b.id],
+        componentIds: [md.basicId, md.taxId, md.allowanceId],
+        departmentIds: [md.deptId],
+        designationIds: [md.desigId],
+      });
+    }
   });
 
   test('HR-EC-02 — Duplicate payroll month via API returns 500', async ({ request }) => {
@@ -622,13 +728,20 @@ test.describe('HR — Edge Cases (EC)', () => {
     const token = await loginViaApi(request, 'hr');
     const s = uniq();
     const md = await createMasterData(request, token, s);
-    const g = await createEmployee(request, token, { first: 'QA', last: `Ec7${s}`, department: md.deptId, designation: md.desigId, cnic: '37405-0235722-4' });
+    const cnic = uniqCnic();
+    const g = await createEmployee(request, token, { first: 'QA', last: `Ec7${s}`, department: md.deptId, designation: md.desigId, cnic: cnic.dashed });
 
+    // Same CNIC, written RAW — the bypass this scenario is named after.
     const dup = await request.post('/api/employees/', {
       headers: { 'X-CSRFToken': token },
-      data: { first_name: 'QA', last_name: `Ec7dup${s}`, department: md.deptId, designation: md.desigId, joining_date: '2026-01-01', cnic: '3740502357224' },
+      data: { first_name: 'QA', last_name: `Ec7dup${s}`, department: md.deptId, designation: md.desigId, joining_date: '2026-01-01', cnic: cnic.raw },
     });
     const dupId = dup.status() === 201 ? (await dup.json()).id : null;
+    // Register the bypass employee for the afterEach sweep: it is created directly
+    // (not via createEmployee), it has no salary structure, and this assertion fails
+    // before `cleanup()` — which is exactly how it used to survive and 500 the next
+    // payroll `pay/` (HR-API-07).
+    if (dupId != null) createdEmployeeIds.push(dupId);
     // CORRECT: duplicate CNIC (raw form) must be rejected with 400.
     expect(dup.status()).toBe(400);
 
@@ -724,7 +837,7 @@ test.describe('HR — Security (SEC)', () => {
       last: `Sec1${s}`,
       department: md.deptId,
       designation: md.desigId,
-      cnic: '37405-0235722-4',
+      cnic: uniqCnic().dashed,
       phone: '+92-300-1234567',
       email: `sec1${s}@example.com`,
       address: 'QA Address',

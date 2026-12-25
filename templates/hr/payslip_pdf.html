@@ -1,0 +1,120 @@
+{% load static %}
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    {% comment %}
+       A payslip is two short tables, so portrait A4 like the trial balance —
+       not the ledger's landscape.
+    {% endcomment %}
+    <style>
+        @page { size: A4 portrait; margin: 1.6cm 1.4cm 2cm 1.4cm;
+                @frame footer { -pdf-frame-content: footer; bottom: 1cm; height: 1cm; } }
+        body { font-family: Helvetica, Arial, sans-serif; font-size: 10.5px; color: #111; }
+        .header { border-bottom: 2px solid #111; padding-bottom: 8px; margin-bottom: 14px; }
+        .logo { height: 44px; }
+        .company { font-size: 14px; font-weight: bold; }
+        .title { font-size: 16px; font-weight: bold; letter-spacing: 1px; margin-top: 6px; }
+        .meta { margin-bottom: 14px; }
+        .meta td { padding: 2px 0; }
+        .label { color: #555; width: 110px; }
+        table.grid { width: 100%; border-collapse: collapse; margin-bottom: 12px; }
+        table.grid th { background: #f0f0f0; border: 1px solid #bbb; padding: 5px 7px;
+                        text-align: left; font-size: 10px; text-transform: uppercase; }
+        table.grid td { border: 1px solid #ddd; padding: 5px 7px; }
+        .num { text-align: right; }
+        .total td { font-weight: bold; background: #fafafa; }
+        .net { margin-top: 10px; border: 2px solid #111; padding: 9px 11px; }
+        .net .amount { font-size: 15px; font-weight: bold; }
+        .words { font-style: italic; color: #333; margin-top: 3px; }
+        .provisional { border: 1.5px solid #b45309; background: #fffbeb; color: #92400e;
+                       padding: 8px 10px; margin-bottom: 12px; font-weight: bold; }
+        .footer { color: #777; font-size: 8.5px; text-align: center; }
+        h3 { font-size: 11px; margin: 0 0 5px 0; text-transform: uppercase; }
+    </style>
+</head>
+<body>
+    <div class="header">
+        {% if pdf_logo_uri %}<img src="{{ pdf_logo_uri }}" class="logo">{% endif %}
+        <div class="company">Samana Builders &amp; Developers (Private) Limited</div>
+        <div class="title">SALARY SLIP</div>
+    </div>
+
+    {% if slip.status != 'paid' %}
+    {% comment %}
+       An approved slip is a commitment, not a disbursement. Saying so on the
+       document stops it being handed over as proof of payment.
+    {% endcomment %}
+    <div class="provisional">
+        PROVISIONAL — approved but not yet disbursed. This is not proof of payment.
+    </div>
+    {% endif %}
+
+    <table class="meta">
+        <tr>
+            <td class="label">Employee</td><td><strong>{{ employee.full_name }}</strong></td>
+            <td class="label">Pay period</td><td><strong>{{ run.period_label }}</strong></td>
+        </tr>
+        <tr>
+            <td class="label">Employee ID</td><td>{{ employee.employee_id }}</td>
+            <td class="label">Department</td><td>{{ employee.department.name|default:"—" }}</td>
+        </tr>
+        <tr>
+            <td class="label">Designation</td><td>{{ employee.designation.title|default:"—" }}</td>
+            <td class="label">Joined</td><td>{{ employee.joining_date|date:"d M Y" }}</td>
+        </tr>
+    </table>
+
+    <h3>Earnings</h3>
+    <table class="grid">
+        <thead><tr><th>Component</th><th class="num" style="width:28%;">Amount (Rs.)</th></tr></thead>
+        <tbody>
+            {% for item in earnings %}
+            <tr><td>{{ item.component.name }}</td><td class="num">{{ item.amount|floatformat:2 }}</td></tr>
+            {% empty %}
+            <tr><td colspan="2" style="color:#777;">No earning components recorded.</td></tr>
+            {% endfor %}
+            <tr class="total"><td>Total Earnings</td><td class="num">{{ slip.total_earnings|floatformat:2 }}</td></tr>
+        </tbody>
+    </table>
+
+    <h3>Deductions</h3>
+    <table class="grid">
+        <thead><tr><th>Component</th><th class="num" style="width:28%;">Amount (Rs.)</th></tr></thead>
+        <tbody>
+            {% for item in deductions %}
+            <tr><td>{{ item.component.name }}</td><td class="num">{{ item.amount|floatformat:2 }}</td></tr>
+            {% empty %}
+            <tr><td colspan="2" style="color:#777;">No deductions.</td></tr>
+            {% endfor %}
+            <tr class="total"><td>Total Deductions</td><td class="num">{{ slip.total_deductions|floatformat:2 }}</td></tr>
+        </tbody>
+    </table>
+
+    <div class="net">
+        <table style="width:100%;">
+            <tr>
+                <td>NET PAY</td>
+                <td class="num amount">Rs. {{ slip.net|floatformat:2 }}</td>
+            </tr>
+        </table>
+        <div class="words">Rupees {{ net_words }} only.</div>
+    </div>
+
+    {% if payment %}
+    <h3 style="margin-top:14px;">Payment</h3>
+    <table class="grid">
+        <tr><th style="width:30%;">Paid on</th><td>{{ payment.payment_date|date:"d M Y" }}</td></tr>
+        <tr><th>Method</th><td>{{ payment.get_method_display|default:payment.method }}</td></tr>
+        {% if payment.reference_number %}
+        <tr><th>Reference</th><td>{{ payment.reference_number }}</td></tr>
+        {% endif %}
+    </table>
+    {% endif %}
+
+    <div id="footer" class="footer">
+        Computer-generated payslip — no signature required.
+        Generated {% now "d M Y" %}.
+    </div>
+</body>
+</html>

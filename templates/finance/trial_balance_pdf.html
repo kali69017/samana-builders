@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <style>
+        /* Portrait: a trial balance is four columns, unlike the nine-column ledger. */
+        @page {
+            size: A4 portrait;
+            margin: 15mm 15mm 22mm;
+            @frame footer {
+                -pdf-frame-content: footerContent;
+                left: 15mm;
+                width: 180mm;
+                top: 272mm;
+                height: 12mm;
+            }
+        }
+        body { font-family: Helvetica, Arial, sans-serif; font-size: 11px; color: #1e293b; }
+        #footerContent { font-family: Helvetica, Arial, sans-serif; font-size: 8px; color: #64748b; text-align: center; line-height: 1.5; }
+        .header { margin-bottom: 14px; border-bottom: 3px solid #1e40af; padding-bottom: 12px; }
+        .company-name { font-size: 16px; font-weight: 800; color: #1e40af; }
+        .company-tagline { font-size: 10px; color: #64748b; }
+        .doc-title { font-size: 16px; font-weight: 800; color: #1e40af; text-align: right; letter-spacing: 2px; }
+        .doc-sub { font-size: 10px; color: #64748b; text-align: right; }
+        .meta { margin-bottom: 10px; }
+        .meta div { margin-bottom: 2px; }
+        .muted { color: #64748b; }
+        table { width: 100%; border-collapse: collapse; }
+        th, td { border: 1px solid #cbd5e1; padding: 5px 6px; text-align: left; font-size: 10px; }
+        th { background: #f1f5f9; color: #475569; font-weight: 700; }
+        td.num, th.num { text-align: right; }
+        tr.totals-row th { background: #e2e8f0; font-size: 11px; }
+        .strong { font-weight: bold; }
+        .note { margin-top: 10px; font-size: 9px; color: #64748b; }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <table style="width:100%; border-collapse:collapse;">
+            <tr>
+                <td style="width:70px; vertical-align:middle;">
+                    <img src="{{ pdf_logo_uri }}" style="height:36px;" alt="Samana Builders logo">
+                </td>
+                <td style="vertical-align:middle;">
+                    <div class="company-name">Samana Builders &amp; Developers (Private) Limited</div>
+                    <div class="company-tagline">Excellence in Real Estate</div>
+                </td>
+                <td style="text-align:right; vertical-align:middle;">
+                    <div class="doc-title">TRIAL BALANCE</div>
+                    <div class="doc-sub">As of {{ report.as_of|date:"d M Y" }}</div>
+                </td>
+            </tr>
+        </table>
+    </div>
+
+    <div class="meta">
+        <div><span class="muted">Accounts:</span> {% if report.active_only %}Active accounts only{% else %}All accounts{% endif %}{% if not report.include_zero %} (zero balances hidden){% endif %}</div>
+        <div><span class="muted">Accounts listed:</span> {{ report.account_count }}</div>
+    </div>
+
+    <table>
+        <thead>
+            <tr>
+                <th>Account</th>
+                <th style="width:70px;">Account #</th>
+                <th class="num" style="width:80px;">Debit Amount</th>
+                <th class="num" style="width:80px;">Credit Amount</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for row in report.rows %}
+            <tr>
+                <td>{{ row.name }}</td>
+                <td>{{ row.code }}</td>
+                <td class="num">{% if row.debit %}{{ row.debit|floatformat:2 }}{% else %}&mdash;{% endif %}</td>
+                <td class="num">{% if row.credit %}{{ row.credit|floatformat:2 }}{% else %}&mdash;{% endif %}</td>
+            </tr>
+            {% empty %}
+            <tr><td colspan="4">No posted vouchers on or before {{ report.as_of|date:"d M Y" }}.</td></tr>
+            {% endfor %}
+        </tbody>
+        <tfoot>
+            <tr class="totals-row">
+                <th>Totals</th>
+                <th></th>
+                <th class="num">{{ report.total_debit|floatformat:2 }}</th>
+                <th class="num">{{ report.total_credit|floatformat:2 }}</th>
+            </tr>
+        </tfoot>
+    </table>
+
+    <div class="note">
+        Only postable (leaf) accounts are listed. Each balance is total debits less total
+        credits on posted vouchers dated on or before the as-of date; a positive result is
+        shown as a debit and a negative result as a credit. Draft vouchers are excluded.
+    </div>
+
+    <div id="footerContent">
+        Office No. 207, 2nd Floor, Shayan Iconic Tower, Plot No. 5-A, Delhi Mercantile Cooperative Society, Karachi, Pakistan<br>
+        0320 6229330 &nbsp;&nbsp;|&nbsp;&nbsp; info@samanabuilders.com &nbsp;&nbsp;|&nbsp;&nbsp; www.samanabuilders.com
+    </div>
+</body>
+</html>

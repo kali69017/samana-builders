@@ -1,8 +1,9 @@
 from django.contrib.auth.decorators import login_required
 from django.views.decorators.http import require_POST
 from django.contrib import messages
-from django.db.models import Sum, Count
+from django.db.models import Count, Q, Sum
 from django.shortcuts import render, redirect, get_object_or_404
+from django.utils import timezone
 from datetime import date
 
 from core.models import AuditLog
@@ -27,10 +28,16 @@ def _expense_log(request, action, expense, extra=''):
 @finance_or_above
 def expenses_view(request):
     expenses = Expense.objects.select_related('project', 'created_by').all()
+
+    # The stat cards, the per-type breakdown and the per-project table all
+    # describe the whole book and are deliberately computed off the *unfiltered*
+    # queryset — searching for one vendor must not make "Total Expenses" read as
+    # that vendor's total. Only the table below is filtered. Same split as
+    # `core.views.customers_view`, which this search is modelled on.
     total_expenses = expenses.aggregate(total=Sum('amount'))['total'] or 0
     expense_count = expenses.count()
 
-    month_start = date.today().replace(day=1)
+    month_start = timezone.localdate().replace(day=1)
     month_expenses = expenses.filter(expense_date__gte=month_start).aggregate(t=Sum('amount'))['t'] or 0
 
     by_type = []
@@ -62,8 +69,25 @@ def expenses_view(request):
         rev_data.append(float(revenue))
         exp_data.append(float(spend))
 
+    search = request.GET.get('search', '')
+    expense_type = request.GET.get('expense_type', '')
+    rows = expenses
+    if search:
+        rows = rows.filter(
+            Q(description__icontains=search)
+            | Q(paid_to__icontains=search)
+            | Q(payment_reference__icontains=search)
+            | Q(project__name__icontains=search)
+        )
+    if expense_type:
+        rows = rows.filter(expense_type=expense_type)
+
     return render(request, 'expenses.html', {
-        'expenses': expenses,
+        'expenses': rows,
+        'search': search,
+        'expense_type': expense_type,
+        'expense_types': Expense.EXPENSE_TYPES,
+        'result_count': rows.count() if (search or expense_type) else None,
         'total_expenses': total_expenses,
         'expense_count': expense_count,
         'month_expenses': month_expenses,

@@ -18,12 +18,24 @@ def _is_customer_user(user):
 
 MAX_LOGIN_ATTEMPTS = 5
 LOGIN_LOCKOUT_MINUTES = 15
+#: Per-IP ceiling. Deliberately far above the per-account limit: a single office
+#: NATs every employee behind one address, so this must tolerate a whole team
+#: fumbling passwords on a Monday morning without locking the building out. It
+#: exists only to blunt a distributed username sweep from one host.
+MAX_LOGIN_ATTEMPTS_PER_IP = 50
 
 
 def _login_locked_out(username, ip):
-    """True if the account/IP has exceeded the failed-attempt threshold."""
+    """True if the account/IP has exceeded the failed-attempt threshold.
+
+    Counts only failures against **existing** usernames for the IP tally. A
+    sweep over invented names used to count toward the shared-IP ceiling, so
+    15 requests naming nobody at all could lock out every real account behind
+    that address.
+    """
     from django.utils import timezone as tz
     from datetime import timedelta
+    from django.contrib.auth.models import User
     from core.models import LoginAttempt
     cutoff = tz.now() - timedelta(minutes=LOGIN_LOCKOUT_MINUTES)
     recent = LoginAttempt.objects.filter(
@@ -31,10 +43,22 @@ def _login_locked_out(username, ip):
     ).count()
     if recent >= MAX_LOGIN_ATTEMPTS:
         return True
+    if not ip:
+        return False
+    real_usernames = set(
+        User.objects.filter(
+            username__in=LoginAttempt.objects.filter(
+                ip_address=ip, is_success=False, timestamp__gte=cutoff,
+            ).values_list('username', flat=True)
+        ).values_list('username', flat=True)
+    )
+    if not real_usernames:
+        return False
     recent_ip = LoginAttempt.objects.filter(
-        ip_address=ip, is_success=False, timestamp__gte=cutoff
+        ip_address=ip, is_success=False, timestamp__gte=cutoff,
+        username__in=real_usernames,
     ).count()
-    return recent_ip >= MAX_LOGIN_ATTEMPTS * 3
+    return recent_ip >= MAX_LOGIN_ATTEMPTS_PER_IP
 
 
 def _record_login_attempt(username, ip, success):
@@ -77,7 +101,9 @@ def api_login(request):
     ip = request.META.get('REMOTE_ADDR')
 
     if _login_locked_out(username, ip):
-        _record_login_attempt(username, ip, False)
+        # Deliberately NOT recorded: a request rejected *by* the lockout used to
+        # be written back as another failure, so every retry pushed the 15-minute
+        # window forward and the lock never expired while traffic continued.
         return Response(
             {'detail': 'Too many failed attempts. Try again after 15 minutes.'},
             status=status.HTTP_429_TOO_MANY_REQUESTS
@@ -86,11 +112,29 @@ def api_login(request):
     user = authenticate(request, username=username, password=password)
 
     if user is None:
-        # Distinguish a deactivated account from bad credentials. ``authenticate``
-        # returns None for inactive users, so check explicitly.
+        # Tell a deactivated user why — but ONLY once they have proved the
+        # password. ``authenticate`` returns None for inactive users, so the
+        # explicit check below is what distinguishes the two cases.
+        #
+        # This used to answer "your account has been deactivated" (403) for any
+        # inactive username, whatever password was supplied, while an unknown
+        # username got "invalid username or password" (400). That difference is
+        # a free account-existence oracle: anyone could probe the login endpoint
+        # with a junk password and learn which usernames are real.
+        #
+        # The web login already takes the stricter line and says so in a
+        # comment (`core/views.py`, finding F12): "a distinct 'account
+        # deactivated' reply would confirm the account exists". The two
+        # surfaces disagreed; this makes the API match.
+        #
+        # Gating on the password keeps the helpful message for the person it is
+        # actually for — someone who knows their own password and is confused
+        # about why they cannot get in — while telling a prober nothing, since
+        # they would already need the password to see it.
         existing = User.objects.filter(username=username).first()
         _record_login_attempt(username, ip, False)
-        if existing is not None and not existing.is_active:
+        if (existing is not None and not existing.is_active
+                and existing.check_password(password)):
             return Response({'detail': 'Your account has been deactivated. Contact an administrator.'},
                             status=status.HTTP_403_FORBIDDEN)
         return Response({'detail': 'Invalid username or password.'},

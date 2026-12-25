@@ -1,5 +1,4 @@
 from django.contrib import admin
-from core.permissions import PAYMENT_VERIFIER_ROLES
 from .models import Payment, Receipt, Refund, PaymentAllocation
 
 
@@ -57,17 +56,15 @@ class PaymentAdmin(admin.ModelAdmin):
 
     def get_readonly_fields(self, request, obj=None):
         readonly = list(super().get_readonly_fields(request, obj))
-        if obj and obj.pk and obj._posted_receipt_exists():
+        if obj and obj.pk and obj._has_live_ledger_exposure():
             readonly.extend([
                 'amount', 'booking', 'received_into', 'payment_date', 'payment_method',
             ])
         return readonly
 
     def _is_payment_verifier(self, request):
-        if request.user.is_superuser:
-            return True
-        role = getattr(getattr(request.user, 'profile', None), 'role', None)
-        return role in PAYMENT_VERIFIER_ROLES
+        from core.capabilities import has_capability
+        return has_capability(request, 'payments.verify')
 
     def has_module_permission(self, request):
         return self._is_payment_verifier(request)

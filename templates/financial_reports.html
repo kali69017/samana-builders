@@ -24,6 +24,61 @@
         </div>
 
         <!-- Overall Stats -->
+        {% comment %}
+           Consolidated Assets / Projects / Expenses — the client's
+           "overall assets amount". Assets is a BALANCE as at today, not a
+           movement within a period, which is why it is shown apart from the
+           flow figures below rather than beside them.
+        {% endcomment %}
+        <div class="card animate-fade-up" style="margin-bottom:20px;">
+            <div class="card-header">
+                <h3>&#128202; Consolidated Position</h3>
+                <span class="badge badge-secondary">Assets as at {% now "d M Y" %}</span>
+            </div>
+            <div class="stats-grid" style="margin:0;">
+                <div class="stat-card" title="Posted debits minus credits across every account under the Assets root (chart code 1), from the start of the ledger to today.">
+                    <div class="stat-icon {% if total_assets >= 0 %}blue{% else %}red{% endif %}">&#127974;</div>
+                    <div class="stat-value">Rs. {{ total_assets|floatformat:0|intcomma }}</div>
+                    <div class="stat-label">Total Assets</div>
+                </div>
+                <div class="stat-card" title="Projects with recorded revenue.">
+                    <div class="stat-icon violet">&#127959;</div>
+                    <div class="stat-value">{{ project_count }}</div>
+                    <div class="stat-label">Projects</div>
+                </div>
+                <div class="stat-card" title="Posted debits minus credits under the Expenses root.">
+                    <div class="stat-icon red">&#128184;</div>
+                    <div class="stat-value">Rs. {{ total_expenses|floatformat:0|intcomma }}</div>
+                    <div class="stat-label">Total Expenses</div>
+                </div>
+            </div>
+            {% if asset_groups %}
+            <div class="table-container">
+                <table>
+                    <thead><tr><th>Asset head</th><th style="text-align:right;">Balance</th></tr></thead>
+                    <tbody>
+                        {% for row in asset_groups %}
+                        <tr>
+                            <td>{{ row.code }} &mdash; {{ row.name }}</td>
+                            <td style="text-align:right;{% if row.total < 0 %} color:var(--accent-red);{% endif %}">
+                                Rs. {{ row.total|floatformat:0|intcomma }}
+                            </td>
+                        </tr>
+                        {% endfor %}
+                        <tr style="font-weight:700; background:var(--bg-subtle);">
+                            <td>Total</td>
+                            <td style="text-align:right;">Rs. {{ total_assets|floatformat:0|intcomma }}</td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+            {% else %}
+            <div class="form-hint" style="padding:12px 16px;">
+                No posted entries against an asset account yet.
+            </div>
+            {% endif %}
+        </div>
+
         <div class="stats-grid">
             <div class="stat-card animate-fade-up stagger-1" title="Verified payments collected from customers.">
                 <div class="stat-icon blue">&#128176;</div>

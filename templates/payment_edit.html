@@ -1,0 +1,191 @@
+{% extends 'base.html' %}
+{% load static %}
+
+{% block title %}{% if is_amendment %}Amend{% else %}Edit{% endif %} {{ payment.payment_id }} - Samana Builders ERP{% endblock %}
+
+{% block content %}
+<div class="app-layout">
+    <div class="sidebar-overlay" onclick="closeSidebar()"></div>
+    {% include 'includes/sidebar.html' %}
+    <main class="main-content">
+        <div class="page-header">
+            <h1>{% if is_amendment %}Amend Payment{% else %}Edit Payment{% endif %} {{ payment.payment_id }}</h1>
+            <div class="page-actions">
+                <a href="{% url 'payment_detail' payment.pk %}" class="btn btn-secondary">Cancel</a>
+            </div>
+        </div>
+
+        <div class="stats-grid">
+            <div class="stat-card"><div class="stat-icon">💳</div><div class="stat-meta"><div class="stat-value">Rs. {{ payment.amount|floatformat:2 }}</div><div class="stat-label">Current amount</div></div></div>
+            <div class="stat-card"><div class="stat-icon">📋</div><div class="stat-meta"><div class="stat-value">{{ payment.booking.booking_id }}</div><div class="stat-label">Booking</div></div></div>
+            <div class="stat-card"><div class="stat-icon">🧾</div><div class="stat-meta"><div class="stat-value">{{ payment.current_receipt.receipt_number|default:"—" }}</div><div class="stat-label">Current receipt</div></div></div>
+            <div class="stat-card"><div class="stat-icon">✅</div><div class="stat-meta"><div class="stat-value">{{ payment.get_status_display }}</div><div class="stat-label">Status</div></div></div>
+        </div>
+
+        {% if is_amendment %}
+        <div class="alert alert-warning" style="margin-bottom:16px;">
+            <span>⚠️</span>
+            <span>
+                This payment is <strong>posted to the ledger</strong>. Changing any of
+                <strong>amount, booking, received into, payment date</strong> or
+                <strong>payment method</strong> will post a reversing voucher and a
+                corrected voucher, and reissue the receipt with a new number — the old
+                receipt is marked superseded and its number is never reused. The
+                original voucher is left untouched as the record of what was first
+                posted. Changing only notes or reference details does not touch the
+                ledger.
+            </span>
+        </div>
+        {% if booking_delivered %}
+        <div class="alert alert-info" style="margin-bottom:16px;">
+            <span>ℹ️</span>
+            <span>
+                This booking is <strong>delivered</strong>, so the customer money has
+                already been recognised as Revenue — the correction will adjust
+                Revenue, not Customer Advances.
+            </span>
+        </div>
+        {% endif %}
+        {% elif was_posted_and_reversed %}
+        <div class="alert alert-info" style="margin-bottom:16px;">
+            <span>ℹ️</span>
+            <span>
+                This payment was posted to the ledger and then reversed, so its
+                net accounting effect is already nil — editing it writes no
+                vouchers. It <strong>cannot be returned to pending</strong>: the
+                original voucher cannot be re-posted, so a re-verified payment
+                would add nothing to the booking. To collect again, record a new
+                payment.
+            </span>
+        </div>
+        {% else %}
+        <div class="alert alert-info" style="margin-bottom:16px;">
+            <span>ℹ️</span>
+            <span>
+                This payment is not posted to the ledger, so this is an ordinary
+                edit — no vouchers are written.
+            </span>
+        </div>
+        {% endif %}
+
+        {% include 'includes/form_errors_summary.html' with form=form %}
+
+        <form method="post" novalidate
+              {% if is_amendment %}onsubmit="return confirm('Amend {{ payment.payment_id }}? If a financial field changed this will post two vouchers and reissue the receipt. This cannot be undone — only amended again.');"{% endif %}>
+            {% csrf_token %}
+
+            <div class="card animate-fade-up">
+                <div class="card-header"><h3>{% if is_amendment %}Ledger fields — changing these reverses &amp; reposts{% else %}Payment details{% endif %}</h3></div>
+                <div class="form-grid" style="padding:20px;">
+                    {% for field in form %}
+                        {% if field.name in ledger_fields %}
+                        <div class="form-group{% if field.name == 'notes' %} form-grid-full{% endif %}">
+                            <label for="{{ field.id_for_label }}">{{ field.label }}</label>
+                            {{ field }}
+                            {% if field.help_text %}<small class="form-hint">{{ field.help_text }}</small>{% endif %}
+                            {% for error in field.errors %}<div class="form-error">{{ error }}</div>{% endfor %}
+                        </div>
+                        {% endif %}
+                    {% endfor %}
+                </div>
+            </div>
+
+            <div class="card animate-fade-up stagger-1">
+                <div class="card-header"><h3>Allocation &amp; details{% if is_amendment %} — no ledger effect{% endif %}</h3></div>
+                <div class="form-grid" style="padding:20px;">
+                    {% for field in form %}
+                        {% if field.name not in ledger_fields and field.name != 'amendment_reason' and field.name != 'notify_customer' and field.name != 'return_to_pending' and not field.is_hidden %}
+                        <div class="form-group{% if field.name == 'notes' %} form-grid-full{% endif %}">
+                            <label for="{{ field.id_for_label }}">{{ field.label }}</label>
+                            {{ field }}
+                            {% if field.help_text %}<small class="form-hint">{{ field.help_text }}</small>{% endif %}
+                            {% for error in field.errors %}<div class="form-error">{{ error }}</div>{% endfor %}
+                        </div>
+                        {% endif %}
+                    {% endfor %}
+                    {% for field in form.hidden_fields %}{{ field }}{% endfor %}
+                </div>
+            </div>
+
+            {% if is_amendment %}
+            <div class="card animate-fade-up stagger-2">
+                <div class="card-header"><h3>Audit</h3></div>
+                <div class="form-grid" style="padding:20px;">
+                    <div class="form-group form-grid-full">
+                        <label for="{{ form.amendment_reason.id_for_label }}">{{ form.amendment_reason.label }}</label>
+                        {{ form.amendment_reason }}
+                        <small class="form-hint">{{ form.amendment_reason.help_text }}</small>
+                        {% for error in form.amendment_reason.errors %}<div class="form-error">{{ error }}</div>{% endfor %}
+                    </div>
+                    <div class="form-group form-grid-full">
+                        <label style="display:flex; align-items:center; gap:8px;">
+                            {{ form.notify_customer }}
+                            <span>{{ form.notify_customer.label }}</span>
+                        </label>
+                        <small class="form-hint">{{ form.notify_customer.help_text }}</small>
+                    </div>
+                </div>
+            </div>
+            {% endif %}
+
+            {% if form.return_to_pending %}
+            <div class="card animate-fade-up stagger-2">
+                <div class="card-header"><h3>Status</h3></div>
+                <div class="form-grid" style="padding:20px;">
+                    <div class="form-group form-grid-full">
+                        <label style="display:flex; align-items:center; gap:8px;">
+                            {{ form.return_to_pending }}
+                            <span>{{ form.return_to_pending.label }}</span>
+                        </label>
+                        <small class="form-hint">{{ form.return_to_pending.help_text }}</small>
+                        {% for error in form.return_to_pending.errors %}<div class="form-error">{{ error }}</div>{% endfor %}
+                    </div>
+                </div>
+            </div>
+            {% endif %}
+
+            <div class="card animate-fade-up stagger-3">
+                <div style="padding:20px; display:flex; gap:12px;">
+                    <button type="submit" class="btn btn-primary">{% if is_amendment %}Amend Payment{% else %}Save Changes{% endif %}</button>
+                    <a href="{% url 'payment_detail' payment.pk %}" class="btn btn-secondary">Cancel</a>
+                </div>
+            </div>
+        </form>
+
+        {% if amendments %}
+        <div class="card animate-fade-up stagger-4">
+            <div class="card-header"><h3>Amendment History</h3></div>
+            <div class="table-container">
+                <table>
+                    <thead><tr><th>#</th><th>When</th><th>By</th><th>Changed</th><th>Reason</th><th>Vouchers</th><th>Receipt</th></tr></thead>
+                    <tbody>
+                        {% for item in amendments %}
+                        <tr>
+                            <td>{{ item.sequence }}</td>
+                            <td>{{ item.created_at|date:"d M Y H:i" }}</td>
+                            <td>{{ item.amended_by.get_full_name|default:item.amended_by.username }}</td>
+                            <td>
+                                {% for field, old, new in item.diff %}
+                                <div><code>{{ field }}</code>: {{ old|default:"—" }} → <strong>{{ new|default:"—" }}</strong></div>
+                                {% endfor %}
+                            </td>
+                            <td>{{ item.reason }}</td>
+                            <td>
+                                {% if item.reversal_voucher %}<div><a href="{% url 'finance_voucher_detail' item.reversal_voucher.pk %}">{{ item.reversal_voucher.voucher_number }}</a> (reversal)</div>{% endif %}
+                                {% if item.repost_voucher %}<div><a href="{% url 'finance_voucher_detail' item.repost_voucher.pk %}">{{ item.repost_voucher.voucher_number }}</a> (repost)</div>{% endif %}
+                                {% if not item.ledger_effect %}<span class="badge badge-info">no ledger effect</span>{% endif %}
+                            </td>
+                            <td>
+                                {% if item.new_receipt %}{{ item.new_receipt.receipt_number }}{% else %}—{% endif %}
+                                {% if item.superseded_receipt %}<br><small>replaced {{ item.superseded_receipt.receipt_number }}</small>{% endif %}
+                            </td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+        {% endif %}
+    </main>
+</div>
+{% endblock %}

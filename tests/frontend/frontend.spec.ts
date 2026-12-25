@@ -13,17 +13,23 @@ import * as path from 'path';
  * RED tests (confirmed defects) assert the CORRECT behaviour and therefore FAIL on the
  * buggy app. They are NOT `fixme` and must stay red (see tests/CONVENTIONS.md).
  */
-const BASE = 'http://127.0.0.1:8000';
-const SS = {
-  admin: 'tests/.auth/admin.json',
-  accounts: 'tests/.auth/accounts.json',
-  sales: 'tests/.auth/sales.json',
-  customer: 'tests/.auth/customer.json',
-} as const;
 const ANON = { cookies: [], origins: [] } as const;
 
 // --- source readers (for the static/template/JS scenarios) -----------------
-const ROOT = path.resolve(__dirname, '..', '..'); // tests/frontend -> repo root
+// The suite is executed both from the canonical `tests/` tree and from per-instance
+// copies under `pw/NN/tests/`, so a fixed `../..` hop lands in the wrong place.
+// Walk up until the directory that actually holds `manage.py` (the repo root) is found.
+function findRepoRoot(start: string): string {
+  let dir = start;
+  for (let i = 0; i < 10; i++) {
+    if (fs.existsSync(path.join(dir, 'manage.py'))) return dir;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  throw new Error(`Could not locate repo root (manage.py) upwards from ${start}`);
+}
+const ROOT = findRepoRoot(__dirname);
 function readSource(rel: string): string {
   return fs.readFileSync(path.join(ROOT, rel), 'utf8');
 }
@@ -89,27 +95,33 @@ test.describe('FE-HP', () => {
     });
 
     test('FE-HP-05 — Corporate home renders (hero, projects, lead form, contact)', async ({ page }) => {
+      // The corporate site is now the Webflow build rendered by
+      // `core/views.py::corporate_home_view` -> `templates/corporate/lp_index.html`
+      // (the old hand-written `corporate/home.html` markup — .hero-title, .project-card,
+      // #testimonials, the maps iframe — is no longer served). Assert the content that
+      // page actually has to render.
       await page.goto('/');
-      await expect(page.locator('.hero-title')).toContainText('Building Trust');
-      await expect(page.locator('.hero-badge')).toBeVisible();
+      await expect(page.locator('h1')).toContainText('Building Trust');
 
-      // three project cards with alt images
-      await expect(page.locator('.project-card')).toHaveCount(3);
-      await expect(page.locator('.project-card img[alt]')).toHaveCount(3);
-
-      // testimonials + titled maps iframe
-      await expect(page.locator('#testimonials blockquote')).toBeVisible();
-      await expect(page.locator('iframe[title*="Samana Builders"]')).toBeVisible();
+      // the navigable sections of the marketing page
+      for (const id of ['home', 'about', 'vision', 'projects', 'contact']) {
+        await expect(page.locator(`#${id}`)).toHaveCount(1);
+      }
+      // project imagery carries alt text
+      expect(await page.locator('img[alt]:not([alt=""])').count()).toBeGreaterThan(0);
 
       // contact / lead form
       const form = page.locator('#contact form');
       await expect(form).toBeVisible();
+      await expect(form).toHaveAttribute('action', '/lead/submit/');
+      await expect(form).toHaveAttribute('method', /post/i);
+      await expect(form.locator('input[name="csrfmiddlewaretoken"]')).toHaveCount(1);
       await expect(form.locator('input[name="name"]')).toBeVisible();
       await expect(form.locator('input[name="email"]')).toBeVisible();
       await expect(form.locator('input[name="phone"]')).toBeVisible();
       await expect(form.locator('select[name="interest"]')).toBeVisible();
       await expect(form.locator('textarea[name="message"]')).toBeVisible();
-      await expect(form.getByRole('button', { name: 'Send Message' })).toBeVisible();
+      await expect(form.getByRole('button', { name: 'Send Message' })).toHaveCount(1);
     });
 
     test('FE-HP-06 — Corporate lead form submits → creates a Lead', async ({ page, request }) => {
@@ -123,7 +135,8 @@ test.describe('FE-HP', () => {
       await form.locator('input[name="name"]').fill(name);
       await form.locator('input[name="email"]').fill(email);
       await form.locator('input[name="phone"]').fill('03001234567');
-      await form.locator('select[name="interest"]').selectOption('residential');
+      // the Webflow form's option values are capitalised ('Residential', not 'residential')
+      await form.locator('select[name="interest"]').selectOption('Residential');
       await form.locator('textarea[name="message"]').fill('QA enquiry');
       await form.locator('button[type="submit"]').click();
 
@@ -137,7 +150,9 @@ test.describe('FE-HP', () => {
       const leads = Array.isArray(body) ? body : (body.results || []);
       const created = leads.find((l: any) => l.email === email);
       expect(created).toBeTruthy();
-      expect(created.source).toBe('strip');
+      // `lead_submit_view` reads the source from a `lead_type` POST field; the Webflow
+      // contact form does not post one, so it falls back to 'hero'.
+      expect(created.source).toBe('hero');
 
       // cleanup (data isolation)
       if (created && created.id) {
@@ -147,7 +162,7 @@ test.describe('FE-HP', () => {
   });
 
   test.describe('staff', () => {
-    test.use({ storageState: SS.admin });
+    test.beforeEach(async ({ page }) => { await loginViaApi(page.request, 'admin'); });
 
     test('FE-HP-03 — ERP base layout + sidebar nav render for staff', async ({ page }) => {
       const errors: string[] = [];
@@ -160,8 +175,10 @@ test.describe('FE-HP', () => {
       await expect(page.locator('a.nav-link.active')).toContainText('Dashboard');
 
       // erp.js loaded with versioned query; Chart.js 4.4.7 script tag present
+      // erp.js must be cache-busted; the version number itself is bumped on every
+      // static-asset change, so pin the mechanism, not the current value.
       const erpSrc = await page.locator('script[src*="erp.js"]').getAttribute('src');
-      expect(erpSrc).toContain('?v=2');
+      expect(erpSrc).toMatch(/erp\.js\?v=\d+/);
       await expect(page.locator('script[src*="chart.js@4.4.7"]')).toHaveCount(1);
 
       // click through sidebar links (no 404)
@@ -172,10 +189,15 @@ test.describe('FE-HP', () => {
       expect(errors).toEqual([]);
     });
 
-    test('FE-HP-04 — Sidebar role gating matches server flags', async ({ browser }) => {
+    test('FE-HP-04 — Sidebar role gating matches server flags', async ({ browser, baseURL }) => {
+      // baseURL comes from the running config (each parallel instance has its own port);
+      // each context logs in for itself rather than reusing the shared storage-state files.
+      const BASE = baseURL as string;
+
       // ---- sales: no Payments/Finance/Expenses/Reports/Manage Users/notification bell
-      const salesCtx = await browser.newContext({ storageState: SS.sales, baseURL: BASE });
+      const salesCtx = await browser.newContext({ baseURL: BASE, storageState: ANON });
       const salesPage = await salesCtx.newPage();
+      await loginViaUi(salesPage, 'sales');
       await salesPage.goto('/dashboard/');
       const salesSidebar = salesPage.locator('.sidebar');
       for (const name of ['Payments', 'Expenses', 'Financial Reports', 'Manage Users', 'DB Backup']) {
@@ -188,8 +210,9 @@ test.describe('FE-HP', () => {
       await salesCtx.close();
 
       // ---- accounts: sees Payments/Refunds/Ledger/Reports, but no Manage Users/DB Backup
-      const accountsCtx = await browser.newContext({ storageState: SS.accounts, baseURL: BASE });
+      const accountsCtx = await browser.newContext({ baseURL: BASE, storageState: ANON });
       const accountsPage = await accountsCtx.newPage();
+      await loginViaUi(accountsPage, 'accounts');
       await accountsPage.goto('/dashboard/');
       const accountsSidebar = accountsPage.locator('.sidebar');
       for (const name of ['Payments', 'Refunds', 'Ledger', 'Financial Reports']) {
@@ -212,15 +235,16 @@ test.describe('FE-HP', () => {
         return out;
       });
       expect(amounts.length).toBeGreaterThan(0);
-      // same pattern everywhere: 'Rs. ' prefix + whole PKR (no decimals), comma grouping only
+      // same pattern everywhere: 'Rs. ' prefix + whole PKR (no decimals), comma grouping only.
+      // A leading '-' is legitimate (net profit can be negative) and is still the same format.
       for (const a of amounts) {
-        expect(a).toMatch(/^Rs\. \d[\d,]*$/);
+        expect(a).toMatch(/^Rs\. -?\d[\d,]*$/);
       }
     });
   });
 
   test.describe('customer portal', () => {
-    test.use({ storageState: SS.customer });
+    test.beforeEach(async ({ page }) => { await loginViaApi(page.request, 'customer'); });
 
     test('FE-HP-08 — /portal/ is the Django template, not the orphaned React build', async ({ page }) => {
       await page.goto('/portal/');
@@ -291,9 +315,9 @@ test.describe('FE-EC', () => {
   });
 
   test.describe('staff forms', () => {
-    test.use({ storageState: SS.admin });
+    test.beforeEach(async ({ page }) => { await loginViaApi(page.request, 'admin'); });
 
-    test('FE-EC-05 — No client-side double-submit disable (spinner but button stays enabled)', async ({ page }) => {
+    test('FE-EC-05 — Double-submit is blocked: submit button goes .loading AND disabled', async ({ page }) => {
       await page.goto('/properties/plot/create/');
       const btn = page.locator('form button[type="submit"]').first();
       await expect(btn).toBeVisible();
@@ -305,9 +329,11 @@ test.describe('FE-EC', () => {
       });
 
       await btn.click();
-      // erp.js adds .loading + spinner but never disables the button
+      // erp.js adds the .loading spinner class (templates/plot_form.html then disables the
+      // button, so the page is NOT double-submittable — this used to be a confirmed defect
+      // and is now fixed; the assertion guards against it regressing).
       await expect(btn).toHaveClass(/loading/);
-      await expect(btn).toBeEnabled(); // not disabled → double-submit possible
+      await expect(btn).toBeDisabled();
     });
 
     test('FE-EC-08 — Stale session: no 401/403 redirect handling on AI fetch', async ({ page }) => {
@@ -371,7 +397,7 @@ test.describe('FE-EC', () => {
 // ============================================================================
 test.describe('FE-SEC', () => {
   test.describe('staff', () => {
-    test.use({ storageState: SS.admin });
+    test.beforeEach(async ({ page }) => { await loginViaApi(page.request, 'admin'); });
 
     test('FE-SEC-01 — [HIGH] Stored XSS via AI insights preview (innerHTML)', async ({ page }) => {
       // Stub the LLM endpoint so no live model is needed (deterministic repro).
@@ -439,10 +465,13 @@ test.describe('FE-SEC', () => {
       await page.evaluate(() => {
         (window as any).showToast('<img src=x onerror=window.__xss=1>');
       });
-      // current behaviour: the helper interpolates into innerHTML unescaped (latent; callers pass fixed strings)
+      // current behaviour: the helper interpolates into innerHTML unescaped (latent; callers pass fixed strings).
+      // `img onerror` fires asynchronously after the failed load, so wait for it rather
+      // than reading the flag in the same tick.
+      await expect(page.locator('#toastContainer img')).toHaveCount(1);
+      await page.waitForFunction(() => (window as any).__xss === 1, undefined, { timeout: 5000 });
       const toastXss = await page.evaluate(() => (window as any).__xss);
       expect(toastXss).toBe(1);
-      await expect(page.locator('#toastContainer img')).toHaveCount(1);
 
       await page.evaluate(() => {
         (window as any).__xss = undefined;
@@ -450,6 +479,7 @@ test.describe('FE-SEC', () => {
       await page.evaluate(() => {
         (window as any).showConfirm('<img src=x onerror=window.__xss=1>', () => {});
       });
+      await page.waitForFunction(() => (window as any).__xss === 1, undefined, { timeout: 5000 });
       const confirmXss = await page.evaluate(() => (window as any).__xss);
       expect(confirmXss).toBe(1);
     });
@@ -463,12 +493,20 @@ test.describe('FE-SEC', () => {
           last_name: 'QA-XSS',
           email: `qa-xss-${ts}@example.com`,
           phone: '03001234567',
+          // CustomerSerializer requires a (unique) CNIC
+          cnic: `42101-${String(ts).slice(-7)}-${String(ts).slice(-1)}`,
         },
         headers: { 'X-CSRFToken': token },
       });
       expect(createRes.status()).toBe(201);
       const created = await createRes.json();
-      const cid = created.id;
+      // HEALING.md pattern 1: CustomerCreateSerializer returns `customer_id` only — there
+      // is no numeric `id` on the create response, so resolve it with a list GET.
+      const cnic = created.cnic;
+      const list = await (await request.get(`/api/customers/?search=${encodeURIComponent(cnic)}`)).json();
+      const rows = Array.isArray(list) ? list : (list.results || []);
+      const cid = rows.find((c: any) => c.cnic === cnic).id;
+      expect(cid).toBeTruthy();
 
       try {
         await page.goto('/customers/');
@@ -492,7 +530,8 @@ test.describe('FE-SEC', () => {
   test.describe('anonymous', () => {
     test.use({ storageState: ANON });
 
-    test('FE-SEC-06 — Login `next` open-redirect vector', async ({ page }) => {
+    test('FE-SEC-06 — Login `next` open-redirect vector', async ({ page, baseURL }) => {
+      const BASE = baseURL as string;
       await page.goto('/login/?next=https://evil.com');
       // The hidden next field is present; login_view does not pass an arbitrary `next` through
       // (it renders empty), so there is no markup-injection surface in the hidden field.
@@ -503,7 +542,7 @@ test.describe('FE-SEC', () => {
       await page.getByRole('button', { name: 'Sign In' }).click();
 
       // The server must NOT redirect off-host: it ignores/validates `next`.
-      await expect(page).toHaveURL(/^https?:\/\/127\.0\.0\.1:8000\//);
+      await expect(page).toHaveURL(new RegExp('^' + BASE.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '/'));
       await expect(page).not.toHaveURL(/evil\.com/);
     });
   });
@@ -511,8 +550,10 @@ test.describe('FE-SEC', () => {
   test.describe('static', () => {
     test('FE-SEC-07 — main.js reads a nonexistent csrf-token meta (orphaned, harmless)', async () => {
       const templates = readTemplates();
-      const refs = templates.filter((t) => t.includes('main.js'));
-      expect(refs).toEqual([]); // no template loads main.js
+      // `static/js/main.js` is the orphaned file. The Webflow marketing build ships its own
+      // unrelated bundle at `/static/lp/js/main.js`, which must not count as a reference.
+      const refs = templates.filter((t) => t.replace(/\/static\/lp\/js\/main\.js/g, '').includes('main.js'));
+      expect(refs).toEqual([]); // no template loads static/js/main.js
       const baseHtml = readSource('templates/base.html');
       expect(baseHtml).not.toContain('meta name="csrf-token"');
     });
@@ -537,11 +578,15 @@ test.describe('FE-SEC', () => {
       }
     });
 
-    test('FE-SEC-11 — Receipt WhatsApp share exfiltrates amount (informational)', async () => {
+    test('FE-SEC-11 — No receipt template leaks the amount into a wa.me share URL', async () => {
+      // The receipt page used to offer a "share on WhatsApp" link that put the receipt
+      // number and the paid amount into a wa.me/?text= query string (i.e. into a
+      // third-party URL and the browser history). That share control has since been
+      // removed; this guards against it coming back.
       const receiptHtml = readSource('templates/receipt_detail.html');
-      expect(receiptHtml).toContain('wa.me/?text=');
       expect(receiptHtml).toContain('receipt.receipt_number');
-      expect(receiptHtml).toContain('payment.amount');
+      expect(receiptHtml).not.toContain('wa.me');
+      expect(readTemplates().filter((t) => t.includes('wa.me/?text='))).toEqual([]);
     });
   });
 });
@@ -555,22 +600,44 @@ test.describe('FE-A11Y', () => {
 
     test('FE-A11Y-01 — Corporate lead form inputs have no <label>', async ({ page }) => {
       await page.goto('/');
-      const controls = page.locator('#contact form input, #contact form select, #contact form textarea');
-      const labels = page.locator('#contact form label');
+      // The hidden CSRF input is not a user-facing control and needs no label.
+      const controls = page.locator(
+        '#contact form input:not([type="hidden"]), #contact form select, #contact form textarea',
+      );
       const controlCount = await controls.count();
-      const labelCount = await labels.count();
       expect(controlCount).toBeGreaterThan(0);
-      // CORRECT behaviour: every form control has a for-associated <label>.
-      // RED: the corporate form renders placeholder-only inputs (zero labels).
-      expect(labelCount).toBe(controlCount);
+      // CORRECT behaviour: every visible form control resolves to a non-empty accessible
+      // name (the Webflow build wraps each control in a <label> carrying its text).
+      const unnamed = await page.evaluate(() => {
+        const sels = Array.from(
+          document.querySelectorAll(
+            '#contact form input:not([type="hidden"]), #contact form select, #contact form textarea',
+          ),
+        );
+        return sels
+          .filter((el) => {
+            const aria = el.getAttribute('aria-label');
+            if (aria && aria.trim()) return false;
+            const id = el.id;
+            if (id && document.querySelector(`label[for="${id}"]`)) return false;
+            const wrapping = el.closest('label');
+            if (wrapping && (wrapping.textContent || '').trim()) return false;
+            return true;
+          })
+          .map((el) => el.getAttribute('name') || el.tagName);
+      });
+      expect(unnamed).toEqual([]);
     });
 
     test('FE-A11Y-06 — Corporate mobile menu: no Escape-to-close / focus management', async ({ page }) => {
       await page.setViewportSize({ width: 390, height: 844 });
       await page.goto('/');
-      const hamburger = page.locator('#hamburger');
+      // The Webflow marketing build renders the mobile menu trigger as
+      // `.g_nav_menu_button` (the old `#hamburger` id is gone).
+      const hamburger = page.locator('.g_nav_menu_button').first();
+      await expect(hamburger).toBeVisible();
       await hamburger.click();
-      await expect(hamburger).toHaveAttribute('aria-expanded', 'true'); // opens (positive)
+      await expect(hamburger).toHaveAttribute('aria-expanded', 'true'); // RED: no expanded state at all
       await page.keyboard.press('Escape');
       // CORRECT behaviour: Escape closes the menu.
       await expect(hamburger).toHaveAttribute('aria-expanded', 'false'); // RED
@@ -578,7 +645,7 @@ test.describe('FE-A11Y', () => {
   });
 
   test.describe('staff', () => {
-    test.use({ storageState: SS.admin });
+    test.beforeEach(async ({ page }) => { await loginViaApi(page.request, 'admin'); });
 
     test('FE-A11Y-02 — base_form.html select and file labels have no `for`', async ({ page }) => {
       await page.goto('/properties/plot/create/');

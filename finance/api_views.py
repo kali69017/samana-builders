@@ -28,10 +28,46 @@ class IsFinanceOrAbove(permissions.BasePermission):
         if request.method in permissions.SAFE_METHODS:
             from core.permissions import user_role_allows
             return user_role_allows(request, ('super_admin', 'admin', 'management', 'accounts'))
-        if request.user.is_superuser:
-            return True
-        role = getattr(getattr(request.user, 'profile', None), 'role', None)
-        return role in ['super_admin', 'admin', 'management', 'accounts']
+        from core.permissions import api_write_allows
+        return api_write_allows(
+            request, view, ('super_admin', 'admin', 'management', 'accounts'))
+
+
+class IsApprover(permissions.BasePermission):
+    """Management or above — the *checker* half of maker-checker.
+
+    `IsFinanceOrAbove` includes `accounts`, which is correct for recording an
+    expense but not for approving or paying one. The web routes already draw
+    that line: `office_expense_approve_view`, `office_expense_pay_view`,
+    `project_cost_approve_view` and `project_cost_pay_view` are all
+    `@management_or_above`, so `accounts` gets a 302 to the dashboard.
+
+    The DRF actions had no such gate, so the same user who records an expense
+    could approve and pay it over the API. Verified as `qa_accounts`:
+    web approve → 302 (denied), `POST /api/office-expenses/<id>/approve/` →
+    200, `.../pay/` → 200, voucher **BP-00184 posted for Rs 100,000** — money
+    out of the bank with nobody checking. Same shape as FIN-EC-05, which was
+    closed on the form side and left open here.
+    """
+
+    message = 'Approving or paying requires a management role.'
+
+    def has_permission(self, request, view):
+        from core.permissions import MANAGEMENT_ROLES, user_role_allows
+        return bool(user_role_allows(request, MANAGEMENT_ROLES))
+
+
+#: Actions that move money and therefore need the checker role, not the maker.
+APPROVAL_ACTIONS = ('approve', 'pay')
+
+
+class ApproverGatedMixin:
+    """Apply `IsApprover` to the approval actions, `IsFinanceOrAbove` elsewhere."""
+
+    def get_permissions(self):
+        if getattr(self, 'action', None) in APPROVAL_ACTIONS:
+            return [IsApprover()]
+        return super().get_permissions()
 
 
 class OfficeViewSet(viewsets.ModelViewSet):
@@ -71,7 +107,7 @@ class ExpenseCategoryViewSet(viewsets.ModelViewSet):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
-class OfficeExpenseViewSet(viewsets.ModelViewSet):
+class OfficeExpenseViewSet(ApproverGatedMixin, viewsets.ModelViewSet):
     queryset = OfficeExpense.objects.select_related('office', 'category').all()
     serializer_class = OfficeExpenseSerializer
     permission_classes = [IsFinanceOrAbove]
@@ -136,7 +172,7 @@ class OfficeExpenseViewSet(viewsets.ModelViewSet):
         return Response(OfficeExpenseSerializer(expense).data)
 
 
-class ProjectCostViewSet(viewsets.ModelViewSet):
+class ProjectCostViewSet(ApproverGatedMixin, viewsets.ModelViewSet):
     queryset = ProjectCost.objects.select_related('project').all()
     serializer_class = ProjectCostSerializer
     permission_classes = [IsFinanceOrAbove]
@@ -212,13 +248,15 @@ class ProjectInvestmentViewSet(viewsets.ModelViewSet):
 class IsFinanceRole(permissions.BasePermission):
     """Finance roles only for *all* methods (no read leak to other staff)."""
 
+    ROLES = ('super_admin', 'admin', 'management', 'accounts')
+
     def has_permission(self, request, view):
         if not request.user or not request.user.is_authenticated:
             return False
-        if request.user.is_superuser:
-            return True
-        role = getattr(getattr(request.user, 'profile', None), 'role', None)
-        return role in ('super_admin', 'admin', 'management', 'accounts')
+        from core.permissions import api_write_allows, user_role_allows
+        if request.method in permissions.SAFE_METHODS:
+            return user_role_allows(request, self.ROLES)
+        return api_write_allows(request, view, self.ROLES)
 
 
 class IsManagementOrAbove(permissions.BasePermission):

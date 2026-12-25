@@ -3,7 +3,8 @@ from django.urls import path, include
 from django.conf import settings
 from django.conf.urls.static import static
 from core import views as core_views
-from core import views_crm, views_settings
+from core import views_protected_media
+from core import views_crm, views_settings, views_plot_import, views_permissions
 from bookings import views_installments
 from payments import views_workflow
 
@@ -40,6 +41,10 @@ urlpatterns = [
     path('properties/project/<int:pk>/edit/', core_views.project_edit_view, name='project_edit'),
     path('properties/project/<int:pk>/delete/', core_views.project_delete_view, name='project_delete'),
     path('properties/plot/create/', core_views.plot_create_view, name='plot_create'),
+    path('properties/plots/import/', views_plot_import.plot_import_upload_view, name='plot_import_upload'),
+    path('properties/plots/import/template/', views_plot_import.plot_import_template_view, name='plot_import_template'),
+    path('properties/plots/import/<int:pk>/preview/', views_plot_import.plot_import_preview_view, name='plot_import_preview'),
+    path('properties/plots/import/<int:pk>/confirm/', views_plot_import.plot_import_confirm_view, name='plot_import_confirm'),
     path('properties/reserve/', core_views.reservation_create_view, name='reservation_create'),
     path('properties/plot/<int:pk>/edit/', core_views.plot_edit_view, name='plot_edit'),
     path('properties/plot/<int:pk>/', core_views.plot_detail_view, name='plot_detail'),
@@ -78,6 +83,7 @@ urlpatterns = [
     path('users/<int:pk>/edit/', core_views.user_edit_view, name='user_edit'),
     path('users/<int:pk>/role/', core_views.user_role_update_view, name='user_role_update'),
     path('users/<int:pk>/toggle-active/', core_views.user_deactivate_view, name='user_deactivate'),
+    path('users/<int:pk>/permissions/', views_permissions.user_permissions_view, name='user_permissions'),
     path('audit-logs/', core_views.audit_logs_view, name='audit_logs'),
 
     # Notifications
@@ -115,8 +121,23 @@ urlpatterns = [
     path('installment-plans/<int:pk>/', views_installments.installment_plan_detail_view, name='installment_plan_detail'),
     path('installments/<int:pk>/mark-paid/', views_installments.installment_mark_paid_view, name='installment_mark_paid'),
     path('installments/<int:pk>/reschedule/', views_installments.installment_reschedule_view, name='installment_reschedule'),
+    path('bookings/<int:booking_pk>/installment-plan/create/', views_installments.installment_plan_create_view, name='installment_plan_create'),
+    path('installment-plans/<int:pk>/edit/', views_installments.installment_plan_edit_view, name='installment_plan_edit'),
+    path('installment-plans/<int:pk>/delete/', views_installments.installment_plan_delete_view, name='installment_plan_delete'),
+    path('installment-plans/<int:pk>/regenerate/', views_installments.installment_plan_regenerate_view, name='installment_plan_regenerate'),
+    path('installment-plans/<int:pk>/restructure/', views_installments.installment_plan_restructure_view, name='installment_plan_restructure'),
+    path('installment-plans/<int:pk>/apply-template/', views_installments.installment_plan_apply_template_view, name='installment_plan_apply_template'),
+    path('installment-plans/<int:plan_pk>/installments/add/', views_installments.installment_add_view, name='installment_add'),
+    path('installments/<int:pk>/edit/', views_installments.installment_edit_view, name='installment_edit'),
+    path('installments/<int:pk>/delete/', views_installments.installment_delete_view, name='installment_delete'),
+    path('installment-plan-templates/', views_installments.plan_templates_view, name='plan_templates'),
+    path('installment-plan-templates/create/', views_installments.plan_template_create_view, name='plan_template_create'),
+    path('installment-plan-templates/<int:pk>/edit/', views_installments.plan_template_edit_view, name='plan_template_edit'),
+    path('installment-plan-templates/<int:pk>/toggle-active/', views_installments.plan_template_toggle_active_view, name='plan_template_toggle_active'),
+    path('installment-plan-templates/<int:pk>/delete/', views_installments.plan_template_delete_view, name='plan_template_delete'),
 
     # Payment verification workflow
+    path('payments/<int:pk>/edit/', views_workflow.payment_edit_view, name='payment_edit'),
     path('payments/<int:pk>/verify/', views_workflow.payment_verify_view, name='payment_verify'),
     path('payments/<int:pk>/reject/', views_workflow.payment_reject_view, name='payment_reject'),
     path('payments/<int:pk>/bounce/', views_workflow.payment_bounce_view, name='payment_bounce'),
@@ -162,3 +183,6 @@ urlpatterns = [
 ]
 
 urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
+
+# NOTE: PROTECTED_MEDIA_ROOT is deliberately NOT added here. Those files are
+# reachable only through the gated view registered above.

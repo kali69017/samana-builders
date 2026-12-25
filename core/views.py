@@ -19,7 +19,8 @@ from .forms import UserForm, UserProfileForm, CreateUserForm, UserEditForm, Rest
 from .permissions import (
     role_required, super_admin_required, admin_or_above,
     management_or_above, finance_or_above, payments_access, get_user_role,
-    payment_create_access, PROPERTY_VIEW_ROLES, AI_VIEW_ROLES,
+    payment_create_access, booking_create_access,
+    PROPERTY_VIEW_ROLES, AI_VIEW_ROLES,
 )
 from customers.models import Customer, CustomerNominee
 from properties.models import Project, Plot
@@ -59,18 +60,20 @@ def login_view(request):
         # Brute-force guard: 5 failed attempts per 15 minutes locks the account.
         from api.views import _login_locked_out, _record_login_attempt
         if _login_locked_out(username, ip):
-            _record_login_attempt(username, ip, False)
+            # Deliberately NOT recorded — see api.views.api_login. Writing the
+            # rejected attempt back as a failure kept the window alive forever
+            # under sustained traffic.
             messages.error(request, 'Too many failed attempts. Try again after 15 minutes.')
             return render(request, 'login.html', {'form': form})
 
         if form.is_valid():
             user = form.get_user()
-            
-            # Deactivated users cannot log in
-            if not user.is_active:
-                messages.error(request, 'Your account has been deactivated. Contact an administrator.')
-                return render(request, 'login.html', {'form': form})
-            
+            # No is_active check here: Django's ModelBackend already refuses an
+            # inactive user, so AuthenticationForm never validates for one and
+            # this branch could not be reached (finding F12). The generic
+            # "invalid username or password" they get instead is also the
+            # better answer — a distinct "account deactivated" reply would
+            # confirm the account exists.
             _record_login_attempt(username, ip, True)
             login(request, user)
             AuditLog.objects.create(
@@ -283,9 +286,8 @@ def dashboard_view(request):
     project_revenue_data.sort(key=lambda item: item['revenue'], reverse=True)
     
     # Top defaulters (customers with overdue installments)
-    overdue_installments_qs = Installment.objects.filter(
-        status='overdue'
-    ).select_related('plan__booking__customer')
+    overdue_installments_qs = Installment.objects.overdue().select_related(
+        'plan__booking__customer')
     
     defaulter_map = {}
     for inst in overdue_installments_qs:
@@ -329,7 +331,7 @@ def dashboard_view(request):
     ]
     
     # Installment stats
-    overdue_installments = Installment.objects.filter(status='overdue').count()
+    overdue_installments = Installment.objects.overdue().count()
     paid_installments = Installment.objects.filter(status='paid').count()
     pending_installments = Installment.objects.filter(status='pending').count()
     partial_installments = Installment.objects.filter(status='partial').count()
@@ -560,6 +562,13 @@ def _financial_reports_context(request):
         'total_expenses': metrics_all.expenses,
         'expense_groups': metrics_all.expense_groups,
         'net_profit': metrics_all.profit,
+        # Consolidated Assets / Projects / Expenses. `assets` is a balance as at
+        # the end date, not a movement within the period — see
+        # `finance.reporting.assets_as_at`.
+        'total_assets': metrics_all.assets,
+        'asset_groups': sorted(metrics_all.asset_groups.values(),
+                               key=lambda row: row['code']),
+        'project_count': len(project_revenue),
         'year_collected': metrics_year.collected,
         'year_recognized_revenue': metrics_year.recognized_revenue,
         'month_collected': metrics_month.collected,
@@ -631,8 +640,16 @@ def customers_view(request):
 
 
 @login_required
+@management_or_above
 @transaction.atomic
 def customer_create_view(request):
+    # Was `@login_required` only — the same hole as `booking_create_view`
+    # (finding F15): any authenticated user could create a customer record,
+    # including a **portal customer**, while being unable to open the customer
+    # list two lines above. Gated to match `customers_view`.
+    #
+    # Sales is not locked out of customer creation: `lead_convert` is the
+    # intended funnel for them and remains open to LEAD_VIEW_ROLES.
     from customers.forms import CustomerForm, CustomerNomineeForm
     
     if request.method == 'POST':
@@ -1202,9 +1219,25 @@ def _find_existing_booking(idempotency_key):
 
 
 @login_required
+@booking_create_access
 @transaction.atomic
 @never_cache
 def booking_create_view(request):
+    """Create a booking.
+
+    ``booking_create_access`` is super_admin / admin / management / **sales** —
+    the same set the DRF ``BookingViewSet`` allows to write, and the set
+    ``bookings/tests_maker_checker.py`` exercises explicitly. Sales are
+    included deliberately: opening a booking is their job, and the advance
+    still lands as a *pending* payment for someone else to verify.
+
+    Until F15 this view carried only ``@login_required``, so **any**
+    authenticated account — including a portal customer, a project_manager or a
+    contractor — could POST a booking for an arbitrary customer, flip a plot to
+    ``booked`` and create a pending payment. Note it is deliberately *not*
+    ``management_or_above`` like ``bookings_view``: the list and detail pages
+    are management-tier, but creation is not.
+    """
     from uuid import uuid4
     from bookings.forms import BookingForm
     from bookings.models import InstallmentPlanTemplate
@@ -1245,32 +1278,61 @@ def booking_create_view(request):
             plot.status = 'booked'
             plot.save()
             
-            # Auto-generate installment plan from template if selected
+            # Auto-generate installment plan from template if selected.
+            #
+            # Every failure here is reported. This used to `pass` silently, so a
+            # template belonging to another project produced a confirmed booking
+            # with no schedule and a success message — the picker was unfiltered,
+            # so that was a reachable mis-click, not a rare edge case.
             template_id = request.POST.get('installment_template')
             if template_id:
                 from bookings.models import InstallmentPlanTemplate, InstallmentPlan
-                try:
-                    template = InstallmentPlanTemplate.objects.get(pk=template_id, project=booking.plot.project)
+                template = InstallmentPlanTemplate.objects.filter(
+                    pk=template_id,
+                    project=booking.plot.project,
+                    # Matches the picker's filter; without it an inactive
+                    # template still applied when its id was posted.
+                    is_active=True,
+                ).first()
+                if template is None:
+                    messages.error(
+                        request,
+                        f'No installment plan was created: the selected plan template is '
+                        f'not an active template of {booking.plot.project.name}. '
+                        f'The booking was saved — add a plan from the booking page.')
+                else:
                     # Down payment = what the customer actually paid at booking
                     # time (falling back to the template's expected percentage).
                     down_payment = requested_advance if requested_advance > 0 else (
                         booking.total_amount * template.down_payment_percentage / 100
                     )
-                    plan = InstallmentPlan.objects.create(
-                        booking=booking,
-                        template=template,
-                        total_installments=template.total_installments,
-                        installment_amount=(booking.total_amount - down_payment) / template.total_installments,
-                        down_payment_amount=down_payment,
-                        start_date=booking.booking_date,
-                        frequency=template.frequency,
-                        late_fee_per_day=template.late_fee_per_day,
-                        grace_period_days=template.grace_period_days,
-                    )
-                    plan.auto_generate()
-                    messages.success(request, f'Installment plan generated: {template.total_installments} {template.frequency} installments.')
-                except InstallmentPlanTemplate.DoesNotExist:
-                    pass
+                    installment_amount = (
+                        (booking.total_amount - down_payment) / template.total_installments
+                    ).quantize(Decimal('0.01'))
+                    if installment_amount <= 0:
+                        # Installment.amount has a strict > 0 check constraint, so
+                        # auto_generate() would raise IntegrityError. Reachable with
+                        # a 100%-down-payment template (the seed data ships one).
+                        messages.error(
+                            request,
+                            f'No installment plan was created: "{template.name}" leaves '
+                            f'nothing to schedule after a down payment of '
+                            f'Rs. {down_payment:,.2f}. Record the balance as a single '
+                            f'payment instead.')
+                    else:
+                        plan = InstallmentPlan.objects.create(
+                            booking=booking,
+                            template=template,
+                            total_installments=template.total_installments,
+                            installment_amount=installment_amount,
+                            down_payment_amount=down_payment,
+                            start_date=booking.booking_date,
+                            frequency=template.frequency,
+                            late_fee_per_day=template.late_fee_per_day,
+                            grace_period_days=template.grace_period_days,
+                        )
+                        plan.auto_generate()
+                        messages.success(request, f'Installment plan generated: {template.total_installments} {template.frequency} installments.')
             
             # Record the upfront advance as a pending Payment. The booking
             # balance and receipt are only applied when it is verified.
@@ -1308,43 +1370,90 @@ def booking_create_view(request):
     else:
         form = BookingForm(initial={**initial, 'idempotency_key': uuid4().hex})
     
-    projects = Project.objects.exclude(status='inactive')
+    # Only projects still open for sales — matches the plot picker's filter in
+    # BookingForm, so the offered installment templates agree with it.
+    projects = Project.objects.filter(status__in=Project.BOOKABLE_STATUSES)
     templates = InstallmentPlanTemplate.objects.filter(project__in=projects, is_active=True).select_related('project')
     
     return render(request, 'booking_form.html', {
-        'form': form, 
+        'form': form,
         'title': 'Create New Booking',
         'plan_templates': templates,
-        'projects': projects,
+        # `projects` is deliberately NOT passed. The template never read it —
+        # there has never been a separate project dropdown here — and now that
+        # the plot picker groups its options under each project (see
+        # `bookings.forms.GroupedPlotChoiceField`) there is nothing for a second
+        # control to do. The local `projects` above is still needed to scope the
+        # installment-template list.
     })
 
 
 @login_required
 def plan_templates_api_view(request):
-    """JSON endpoint: return installment plan templates for a given project."""
+    """Active installment plan templates for one project, as JSON.
+
+    Drives the booking form's template picker, which repopulates whenever the
+    plot changes — templates are project-scoped, so offering every project's at
+    once lets a user pick one that cannot apply.
+
+    ``plot_id`` and ``project_id`` are now resolved separately. They used to
+    share one variable, so the value was tried as a Plot pk first and a Project
+    pk second whichever name was used — meaning a project id that happened to
+    match a plot id resolved to the wrong project.
+    """
     from bookings.models import InstallmentPlanTemplate
-    project_id = request.GET.get('project_id') or request.GET.get('plot_id')
-    templates = InstallmentPlanTemplate.objects.filter(is_active=True)
-    if project_id:
-        try:
-            from properties.models import Plot
-            plot = Plot.objects.filter(pk=project_id).first()
-            if plot:
-                templates = templates.filter(project=plot.project)
-            else:
-                templates = templates.filter(project_id=project_id)
-        except (ValueError, TypeError):
-            templates = templates.filter(project_id=project_id)
+    from core.permissions import is_portal_customer
+    from properties.models import Plot
+
+    # Staff-only. A deliberate in-body check rather than a role decorator: this
+    # feeds the booking form's picker, so any role tuple narrow enough to be
+    # worth adding would break the picker for someone who can create a booking.
+    # The real exposure was portal customers, who `@login_required` alone admits.
+    if is_portal_customer(request.user):
+        return JsonResponse({'templates': [], 'project': None}, status=403)
+
+    templates = InstallmentPlanTemplate.objects.select_related('project').filter(
+        is_active=True)
+
+    plot_id = (request.GET.get('plot_id') or '').strip()
+    project_id = (request.GET.get('project_id') or '').strip()
+    resolved_project = None
+
+    if plot_id:
+        plot = Plot.objects.filter(pk=plot_id).select_related('project').first() \
+            if plot_id.isdigit() else None
+        if plot is None:
+            # An unknown plot must yield nothing, not everything.
+            return JsonResponse({'templates': [], 'project': None})
+        resolved_project = plot.project
+    elif project_id:
+        if not project_id.isdigit():
+            return JsonResponse({'templates': [], 'project': None})
+        resolved_project = Project.objects.filter(pk=project_id).first()
+        if resolved_project is None:
+            return JsonResponse({'templates': [], 'project': None})
+
+    if resolved_project is not None:
+        templates = templates.filter(project=resolved_project)
+
     data = [{
         'id': t.id,
         'name': t.name,
+        'project_id': t.project_id,
+        'project_name': t.project.name,
         'total_installments': t.total_installments,
         'frequency': t.frequency,
+        'frequency_display': t.get_frequency_display(),
         'down_payment_percentage': float(t.down_payment_percentage),
         'late_fee_per_day': float(t.late_fee_per_day),
         'grace_period_days': t.grace_period_days,
+        'has_balloon_payment': t.has_balloon_payment,
     } for t in templates]
-    return JsonResponse({'templates': data})
+    return JsonResponse({
+        'templates': data,
+        'project': ({'id': resolved_project.pk, 'name': resolved_project.name}
+                    if resolved_project else None),
+    })
 
 
 @login_required
@@ -1662,46 +1771,37 @@ def booking_confirm_view(request, pk):
 @login_required
 @management_or_above
 def booking_transfer_view(request, pk):
-    from bookings.models import BookingTransfer
-    
+    from bookings.forms import BookingTransferForm
+
     booking = get_object_or_404(Booking, pk=pk)
-    
+
     if request.method == 'POST':
-        to_customer_id = request.POST.get('to_customer')
-        transfer_fee = Decimal(request.POST.get('transfer_fee', '0'))
-        handling = request.POST.get('payment_handling', 'transfer')
-        notes = request.POST.get('notes', '')
-        
-        try:
-            to_customer = Customer.objects.get(pk=to_customer_id)
-            transfer = BookingTransfer.objects.create(
-                booking=booking,
-                from_customer=booking.customer,
-                to_customer=to_customer,
-                transfer_fee=transfer_fee,
-                previous_payments_handling=handling,
-                approved_by=request.user,
-                notes=notes,
-            )
-            # Update booking customer
+        form = BookingTransferForm(request.POST, booking=booking)
+        if form.is_valid():
             old_customer = booking.customer
-            booking.customer = to_customer
+            transfer = form.save(commit=False)
+            transfer.booking = booking
+            transfer.from_customer = old_customer
+            transfer.approved_by = request.user
+            transfer.save()
+
+            booking.customer = transfer.to_customer
             booking.save()
-            
+
             AuditLog.objects.create(
                 user=request.user, action='transfer', model_name='Booking',
                 object_id=booking.booking_id,
-                description=f'Transferred booking {booking.booking_id} from {old_customer.full_name} to {to_customer.full_name}'
+                description=f'Transferred booking {booking.booking_id} from {old_customer.full_name} to {transfer.to_customer.full_name}'
             )
-            messages.success(request, f'Booking transferred successfully!')
+            messages.success(request, 'Booking transferred successfully!')
             return redirect('booking_detail', pk=booking.pk)
-        except Customer.DoesNotExist:
-            messages.error(request, 'Customer not found.')
-    
-    customers = Customer.objects.filter(is_active=True).exclude(pk=booking.customer.pk)
+        messages.error(request, 'Please correct the errors below.')
+    else:
+        form = BookingTransferForm(booking=booking)
+
     return render(request, 'booking_transfer.html', {
         'booking': booking,
-        'customers': customers,
+        'form': form,
     })
 
 
@@ -1904,7 +2004,10 @@ def payment_create_view(request):
             messages.success(
                 request,
                 f'Payment {payment.payment_id} recorded as pending verification.')
-            if get_user_role(request) == 'sales':
+            # Whoever cannot open the payments list is sent back to the
+            # dashboard rather than to a page that would deny them.
+            from .capabilities import has_capability
+            if not has_capability(request, 'payments.view'):
                 return redirect('dashboard')
             return redirect('payments')
     else:
@@ -1971,6 +2074,13 @@ def payment_detail_view(request, pk):
         'payment_summary': payment_summary,
         'attachments': all_attachments,
         'customer_payments': customer_payments,
+        # Amending a posted payment rewrites the ledger, so it is super-admin
+        # only. Supplied locally rather than as a global erp_context flag
+        # because this is the one page that offers it.
+        'can_amend_payment': (
+            request.user.is_superuser or get_user_role(request) == 'super_admin'),
+        'amendments': payment.amendments.select_related(
+            'reversal_voucher', 'repost_voucher', 'amended_by').all(),
     })
 
 
@@ -2066,9 +2176,22 @@ def customer_profile_pdf_view(request, pk):
 @management_or_above
 def users_view(request):
     users = User.objects.select_related('profile').order_by('-date_joined')
+    search = request.GET.get('search', '')
+    role_filter = request.GET.get('role', '')
+    if search:
+        users = users.filter(
+            Q(username__icontains=search)
+            | Q(first_name__icontains=search)
+            | Q(last_name__icontains=search)
+            | Q(email__icontains=search)
+        )
+    if role_filter:
+        users = users.filter(profile__role=role_filter)
     role_choices = [(k, v) for k, v in UserProfile.ROLE_CHOICES if k != 'super_admin']
     return render(request, 'users.html', {
         'users': users,
+        'search': search,
+        'role_filter': role_filter,
         'role_choices': role_choices,
         'active_count': User.objects.filter(is_active=True).count(),
         'admin_count': User.objects.filter(profile__role__in=['super_admin', 'admin']).count(),
@@ -2243,20 +2366,32 @@ def profile_view(request):
     
     if request.method == 'POST':
         user_form = UserForm(request.POST, instance=user)
-        # Build profile form manually
+        # Bind to an EXISTING profile only — never create one here.
+        #
+        # This used to fall back to `UserProfileForm(request.POST)`, which saves
+        # a brand-new `UserProfile`, and `role` defaults to `'sales'`
+        # (core/models.py). A portal customer has no profile by design — that
+        # absence is what keeps them out of staff endpoints — so saving the
+        # self-service profile page PROMOTED them: `GET /api/bookings/` went
+        # from 403 to 200, exposing every customer's name, plot, total and
+        # balance. Verified end-to-end.
+        #
+        # The form being `theme`-only (F1/F2) does not help: the escalation is
+        # in the row being *created* with the model's default role, not in any
+        # field the user submits. Same defect as `save_theme_view` had; this is
+        # the second door to it.
         profile = getattr(user, 'profile', None)
-        if profile:
-            profile_form = UserProfileForm(request.POST, instance=profile)
-        else:
-            profile_form = UserProfileForm(request.POST)
-        
-        if user_form.is_valid() and profile_form.is_valid():
+        profile_form = (UserProfileForm(request.POST, instance=profile)
+                        if profile else None)
+
+        if user_form.is_valid() and (profile_form is None or profile_form.is_valid()):
             user_form.save()
-            profile = profile_form.save(commit=False)
-            profile.user = user
-            profile.save()
+            if profile_form is not None:
+                profile_form.save()
             messages.success(request, 'Profile updated successfully!')
             return redirect('profile')
+        if profile_form is None:
+            profile_form = UserProfileForm()
     else:
         user_form = UserForm(instance=user)
         profile = getattr(user, 'profile', None)
@@ -2282,11 +2417,25 @@ def save_theme_view(request):
         
         valid_themes = ['professional-blue', 'modern-green', 'elegant-dark', 'warm-earth', 'minimalist-purple']
         if theme in valid_themes:
-            profile, _ = UserProfile.objects.get_or_create(user=request.user)
-            profile.theme = theme
-            profile.save()
+            # UPDATE an existing profile — never create one.
+            #
+            # This was `get_or_create(user=request.user)`, and `UserProfile.role`
+            # defaults to `'sales'` (core/models.py). A portal customer has no
+            # profile by design, so saving a theme MINTED them a sales role:
+            # one unprivileged POST took `GET /api/bookings/` from 403 to 200,
+            # exposing every customer's name, plot, total and outstanding
+            # balance. Verified end-to-end.
+            #
+            # There is no safe role to create here — the cheapest fix is not to
+            # create. Someone with no profile has no theme preference to store,
+            # and `erp_context` already falls back to the default theme.
+            updated = UserProfile.objects.filter(user=request.user).update(theme=theme)
+            if not updated:
+                return JsonResponse(
+                    {'status': 'error', 'error': 'No staff profile for this account.'},
+                    status=403)
             return JsonResponse({'status': 'ok', 'theme': theme})
-    
+
     return JsonResponse({'status': 'error'}, status=400)
 
 
@@ -2360,22 +2509,40 @@ def _perform_restore(request, data, name):
         messages.error(request, f'Restore failed: {exc}')
         return False
 
+    # Protected uploads are counted separately so a restore from a backup taken
+    # before they were included reads as "0 protected files" rather than looking
+    # complete. `.get` because such an archive has no such entry at all.
+    counts = (summary['total_rows'], len(summary['tables']),
+              summary['media_files'], summary.get('protected_files', 0))
     AuditLog.objects.create(
         user=request.user, action='restore', model_name='Database',
         object_id=name,
-        description='Database restored: {} rows across {} tables, {} media files'.format(
-            summary['total_rows'], len(summary['tables']), summary['media_files']),
+        description='Database restored: {} rows across {} tables, {} media files, '
+                    '{} protected files'.format(*counts),
     )
     messages.success(
         request,
-        'Database restored successfully: {} rows across {} tables, {} media files.'.format(
-            summary['total_rows'], len(summary['tables']), summary['media_files']),
+        'Database restored successfully: {} rows across {} tables, {} media files, '
+        '{} protected files.'.format(*counts),
     )
     return True
 
 
 def _restore_blocked(request, name):
-    """Basic guard against duplicate restores in quick succession (non-DEBUG)."""
+    """Basic guard against duplicate restores in quick succession (non-DEBUG).
+
+    ``AuditLog`` stamps its rows with ``timestamp``, not ``created_at`` — most
+    other models in ``core`` use the latter, which is how the wrong name got
+    here. Filtering on a field that does not exist raises ``FieldError``, so
+    this guard did not merely fail open, it **500'd every restore attempt**.
+
+    What let it survive a 2,125-test suite is simply that **nothing tested
+    backup or restore at all** — ``build_backup_zip``, ``restore_from_backup``
+    and this guard had zero coverage before ``core/tests_backup_restore.py``.
+    Note it is *not* the ``DEBUG`` early return that hid it: ``DiscoverRunner``
+    forces ``settings.DEBUG = False`` for the duration of a test run, so any
+    test that reached this call would have raised immediately.
+    """
     from django.conf import settings
     if settings.DEBUG:
         return False
@@ -2383,7 +2550,7 @@ def _restore_blocked(request, name):
     return AuditLog.objects.filter(
         user=request.user, action='restore', object_id=name,
         description__icontains=(user_ip or ''),
-        created_at__gte=timezone.now() - timedelta(seconds=60),
+        timestamp__gte=timezone.now() - timedelta(seconds=60),
     ).exists()
 
 
@@ -2489,8 +2656,28 @@ def lead_submit_view(request):
         notes_parts.append(f'Interest: {interest}')
     if message:
         notes_parts.append(f'Message: {message}')
-    lead = Lead.objects.create(name=name, email=email, phone=phone, source=source,
-                               notes='\n'.join(notes_parts))
+
+    # This view is public and unauthenticated, and writes raw POST strings into
+    # bounded CharFields (name 100, email 254, phone 20). SQLite ignores
+    # VARCHAR limits, so an over-length value is stored and the tests pass;
+    # PostgreSQL raises `DataError: value too long for type character
+    # varying(n)`, which is an unhandled 500 on the corporate site that any
+    # visitor can trigger. Truncate rather than reject — this is lead capture,
+    # and refusing an enquiry because a phone number carried an extra space is
+    # worse than storing a trimmed one — but keep the full value in `notes`
+    # (a TextField) so nothing the visitor typed is actually lost.
+    overflow = []
+    trimmed = {}
+    for field, value in (('name', name), ('email', email), ('phone', phone)):
+        limit = Lead._meta.get_field(field).max_length
+        if len(value) > limit:
+            overflow.append(f'{field} (submitted in full): {value}')
+            value = value[:limit]
+        trimmed[field] = value
+    notes_parts.extend(overflow)
+
+    lead = Lead.objects.create(source=source, notes='\n'.join(notes_parts),
+                               **trimmed)
 
     if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
         return JsonResponse({'success': True, 'message': 'Thank you! Your enquiry has been received. Our team will contact you soon.'})
@@ -2587,14 +2774,13 @@ def ai_assistant_page_view(request):
     """ERP AI chat assistant page (staff only)."""
     from django.conf import settings
     from core.models import CompanySettings
-    from core.permissions import get_user_role, ADMIN_ROLES
+    from .capabilities import has_capability
     settings_obj = CompanySettings.load()
-    role = get_user_role(request)
     context = {
         'ai_enabled': bool(getattr(settings, 'AI_ENABLED', False)),
         'ai_configured': bool(getattr(settings, 'OPENROUTER_API_KEY', '')),
         'ai_language': settings_obj.ai_language,
-        'can_manage_ai_language': request.user.is_superuser or role in ADMIN_ROLES,
+        'can_manage_ai_language': has_capability(request, 'settings.manage'),
     }
     return render(request, 'ai/assistant.html', context)
 
@@ -2615,8 +2801,8 @@ def ai_insights_page_view(request):
     metrics_all = get_financial_metrics(date(2000, 1, 1), today)
     metrics_month = get_financial_metrics(month_start, today)
     pending_payments = Payment.objects.filter(status='pending').count()
-    overdue_count = Installment.objects.filter(status='overdue').count()
-    overdue_amount = Installment.objects.filter(status='overdue').aggregate(
+    overdue_count = Installment.objects.overdue().count()
+    overdue_amount = Installment.objects.overdue().aggregate(
         total=Sum('amount'))['total'] or 0
     available_plots = Plot.objects.filter(status='available').count()
     active_bookings = Booking.objects.filter(status__in=['active', 'confirmed']).count()
@@ -2651,10 +2837,9 @@ def ai_insights_page_view(request):
 def ai_hr_page_view(request):
     """AI HR tools page (HR/management roles)."""
     from django.conf import settings
-    from .permissions import get_user_role
+    from .capabilities import has_capability
 
-    role = get_user_role(request)
-    if not (request.user.is_superuser or role in ('super_admin', 'admin', 'management', 'hr')):
+    if not has_capability(request, 'ai.hr'):
         messages.error(request, 'You do not have permission to access this page.')
         return redirect('dashboard')
 

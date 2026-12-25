@@ -20,6 +20,10 @@ class FinancialMetrics:
     expenses: Decimal
     expense_groups: dict
     profit: Decimal
+    #: Total assets **as at** `end_date`, not the movement within the period.
+    #: See `assets_as_at` for why that distinction matters.
+    assets: Decimal
+    asset_groups: dict
 
 
 def _posted_lines(start_date, end_date):
@@ -28,6 +32,48 @@ def _posted_lines(start_date, end_date):
         voucher__date__gte=start_date,
         voucher__date__lte=end_date,
     )
+
+
+def assets_as_at(as_of):
+    """Total assets (chart code `1`) as at a date, broken down by sub-head.
+
+    **This is a balance, not a flow, and that is the whole subtlety.** Every
+    other figure in `FinancialMetrics` describes what happened *between* two
+    dates — money collected, revenue recognised, expenses incurred. Assets do
+    not work that way: summing asset movements within a period gives the
+    *change* in assets, which is not what anyone means by "total assets".
+
+    So this deliberately ignores `start_date` and accumulates every posted line
+    from the beginning of the ledger up to `as_of`, which is the same basis the
+    trial balance uses.
+
+    Assets are debit-natured, so the balance is debits minus credits; a credit
+    balance on an asset head (an overdrawn bank account, say) correctly shows
+    as negative rather than being clamped away.
+    """
+    rows = VoucherLine.objects.filter(
+        voucher__status='posted',
+        voucher__date__lte=as_of,
+        account_head__code__startswith='1',
+    ).values('account_head__code', 'account_head__name').annotate(
+        debit=Sum('debit'), credit=Sum('credit'),
+    ).order_by('account_head__code')
+
+    groups = {}
+    total = Decimal('0.00')
+    for row in rows:
+        net = (row['debit'] or Decimal('0.00')) - (row['credit'] or Decimal('0.00'))
+        if not net:
+            continue
+        # Grouped at the second level of the chart (1.1, 1.2, ...) so the panel
+        # reads as a handful of lines rather than every leaf account.
+        parts = row['account_head__code'].split('.')
+        key = '.'.join(parts[:2]) if len(parts) > 1 else parts[0]
+        entry = groups.setdefault(key, {'code': key, 'name': row['account_head__name'],
+                                        'total': Decimal('0.00')})
+        entry['total'] += net
+        total += net
+    return total, groups
 
 
 def _expense_group(code, system_role):
@@ -86,6 +132,7 @@ def get_financial_metrics(start_date, end_date):
         expense_groups[group] += net
     expenses = sum(expense_groups.values(), Decimal('0.00'))
     profit = recognized_revenue - expenses
+    assets, asset_groups = assets_as_at(end_date)
 
     return FinancialMetrics(
         start_date=start_date,
@@ -96,6 +143,8 @@ def get_financial_metrics(start_date, end_date):
         expenses=expenses,
         expense_groups=expense_groups,
         profit=profit,
+        assets=assets,
+        asset_groups=asset_groups,
     )
 
 

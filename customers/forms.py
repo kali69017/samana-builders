@@ -2,6 +2,7 @@ import re
 from django import forms
 from django.core.exceptions import ValidationError
 from django.contrib.auth.models import User
+from django.db import transaction
 from .models import Customer, CustomerLedgerEntry, CustomerNominee, format_cnic, format_phone
 
 
@@ -165,15 +166,28 @@ class CustomerProfileForm(forms.Form):
         confirm = cleaned.get('confirm_password')
         if password and confirm and password != confirm:
             self.add_error('confirm_password', ValidationError('Passwords do not match'))
+        customer = cleaned.get('customer')
+        if customer is not None and customer.user_id:
+            # Same guard as `CustomerProfileCreateSerializer.validate` — see the
+            # comment there. Re-pointing `customer.user` orphans the previous
+            # login, and because `is_portal_customer` is defined by the Customer
+            # FK, the orphan stops being a portal customer and starts reaching
+            # the full staff dashboard with its original password.
+            self.add_error('customer', ValidationError(
+                f'{customer.customer_id} already has the portal login '
+                f'"{customer.user.username}". Deactivate or delete that user '
+                f'first; creating a second one would leave the first able to '
+                f'log in with staff-level access.'))
         return cleaned
 
     def save(self):
         customer = self.cleaned_data['customer']
-        user = User(username=self.cleaned_data['username'], email=self.cleaned_data['email'])
-        user.set_password(self.cleaned_data['password'])
-        user.save()
-        customer.user = user
-        customer.save(update_fields=['user'])
+        with transaction.atomic():
+            user = User(username=self.cleaned_data['username'], email=self.cleaned_data['email'])
+            user.set_password(self.cleaned_data['password'])
+            user.save()
+            customer.user = user
+            customer.save(update_fields=['user'])
         return user
 
 

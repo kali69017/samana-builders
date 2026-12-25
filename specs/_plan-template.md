@@ -20,7 +20,13 @@ Categories:
 - `API` — API contract (only where the module exposes DRF endpoints)
 
 Scenario ID convention: `<APP>-<CATEGORY>-<NN>`, e.g. `CUS-HP-01`, `BOOK-EC-03`, `PAY-SEC-02`, `HR-API-01`.
-App prefixes: CORE, CUS, PROP, BOOK, PAY, FIN, EXP, HR, NOTIF, AI, API, FE.
+App prefixes: CORE, CUS, PROP, BOOK, PAY, FIN, EXP, HR, NOTIF, AI, API, FE, INST, PERM, AUTH, DASH, LEAD, AGT.
+
+Numbering is contiguous from `01` within each `<APP>-<CATEGORY>` pair. Before adding a
+scenario, take the next free number — `specs/README.md` lists the modules and
+`grep -hoE '^(#### |\*\*)<APP>-<CAT>-[0-9]+' specs/<app>.md | sort -u | tail -1` gives the
+current maximum. Never renumber an existing ID: Playwright test titles are keyed to them
+(`tests/CONVENTIONS.md`).
 
 ## 4. Data isolation rules
 - What is unique/timestamped so tests never depend on each other; what to clean up.

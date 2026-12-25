@@ -1,4 +1,23 @@
-﻿{% if items %}
+{% comment %}
+Error summary. This template has TWO callers, and they pass different things:
+
+1. {% form_error_summary form %} — the inclusion tag in
+   core/templatetags/form_errors.py, which flattens form.errors into `items`
+   ({label, errors} pairs). Used by templates/expense_form.html and friends.
+   This branch is the original behaviour; its wording is asserted by
+   expenses/tests_create_form.py, so do not reword it.
+
+2. {% include 'includes/form_errors_summary.html' with form=form %} — the six
+   standalone form pages that extend base.html rather than base_form.html.
+   Those pass `form`, which this template never read, so the include rendered
+   nothing and every **non-field** error on those pages was invisible
+   (finding F14). Field errors still showed, because each of those templates
+   loops field.errors itself — which is why the gap went unnoticed.
+
+Pages extending base_form.html get their own summary from that base and need
+neither branch.
+{% endcomment %}
+{% if items %}
 <div class="alert alert-error animate-slide-right" role="alert">
     <strong>Please correct the following:</strong>
     <ul style="margin:8px 0 0 18px;">
@@ -6,5 +25,19 @@
         <li><strong>{{ item.label }}:</strong> {{ item.errors|join:", " }}</li>
         {% endfor %}
     </ul>
+</div>
+{% elif form.errors %}
+<div class="alert alert-error animate-slide-right" role="alert">
+    <span>⚠️</span>
+    <span>
+        Please correct the errors below.
+        {% if form.non_field_errors %}
+        <ul style="margin:8px 0 0 18px;">
+            {% for error in form.non_field_errors %}
+            <li>{{ error }}</li>
+            {% endfor %}
+        </ul>
+        {% endif %}
+    </span>
 </div>
 {% endif %}

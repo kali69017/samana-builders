@@ -16,24 +16,55 @@ live app.
 
 ## 2. Coverage map
 
+> Revised 2026-12-07. Six modules added (`installments`, `permissions`, `auth`, `dashboard`,
+> `leads`, `agents`) and six extended, to cover the fifteen features shipped in the 2026-12
+> batches and to give the four orphan namespaces (`AUTH-`, `DASH-`, `LEAD-`, `AGT-`) the spec
+> files their live Playwright suites never had. Counts below are generated from the spec files,
+> not maintained by hand.
+
 | Module | Scenarios Planned | Edge Cases (EC) | Negative/Security | Auth Required | Spec | Test File (Phase C) | Status |
 |---|---|---|---|---|---|---|---|
 | core | 35 | 8 | 12 | Yes | `specs/core.md` | `tests/core/core.spec.ts` | Planned |
 | customers | 35 | 8 | 10 | Yes | `specs/customers.md` | `tests/customers/customers.spec.ts` | Planned |
-| properties | 47 | 15 | 11 | Yes | `specs/properties.md` | `tests/properties/properties.spec.ts` | Planned |
-| bookings | 40 | 13 | 8 | Yes | `specs/bookings.md` | `tests/bookings/bookings.spec.ts` | Planned |
-| payments | 38 | 14 | 8 | Yes | `specs/payments.md` | `tests/payments/payments.spec.ts` | Planned |
-| finance | 34 | 12 | 6 | Yes | `specs/finance.md` | `tests/finance/finance.spec.ts` | Planned |
+| properties | 58 | 20 | 14 | Yes | `specs/properties.md` | `tests/properties/properties.spec.ts` | Planned |
+| bookings | 47 | 16 | 10 | Yes | `specs/bookings.md` | `tests/bookings/bookings.spec.ts` | Planned |
+| payments | 55 | 21 | 14 | Yes | `specs/payments.md` | `tests/payments/payments.spec.ts` | Planned |
+| finance | 44 | 16 | 9 | Yes | `specs/finance.md` | `tests/finance/finance.spec.ts` | Planned |
 | expenses | 32 | 12 | 10 | Yes | `specs/expenses.md` | `tests/expenses/expenses.spec.ts` | Planned |
-| hr | 28 | 10 | 5 | Yes | `specs/hr.md` | `tests/hr/hr.spec.ts` | Planned |
+| hr | 47 | 18 | 10 | Yes | `specs/hr.md` | `tests/hr/hr.spec.ts` | Planned |
 | notifications | 27 | 9 | 8 | Yes | `specs/notifications.md` | `tests/notifications/notifications.spec.ts` | Planned |
 | ai | 44 | 14 | 14 | Yes | `specs/ai.md` | `tests/ai/ai.spec.ts` | Planned |
 | api | 35 | 6 | 14 | Mixed¹ | `specs/api.md` | `tests/api/api.spec.ts` | Planned |
-| frontend | 35 | 9 | 11 + 7 a11y | Mixed² | `specs/frontend.md` | `tests/frontend/frontend.spec.ts` | Planned |
-| **Total** | **≈430** | **130** | **117** | | | | |
+| frontend | 38 | 11 | 11 + 7 a11y | Mixed² | `specs/frontend.md` | `tests/frontend/frontend.spec.ts` | Planned |
+| installments | 51 | 17 | 13 | Yes | `specs/installments.md` | *(none yet)* | Planned |
+| permissions | 15 | 5 | 6 | Yes | `specs/permissions.md` | *(none yet)* | Planned |
+| auth | 15 | 8 | 2 | Mixed³ | `specs/auth.md` | `tests/browser/auth.browser.spec.ts` | Automated⁴ |
+| dashboard | 12 | 0 | 3 | Yes | `specs/dashboard.md` | `tests/browser/dashboard.browser.spec.ts` | Automated⁴ |
+| leads | 16 | 4 | 3 | Yes | `specs/leads.md` | `tests/browser/leads.browser.spec.ts` | Automated⁴ |
+| agents | 10 | 3 | 2 | Yes | `specs/agents.md` | `tests/browser/agents.browser.spec.ts` | Automated⁴ |
+| **Total** | **616** | **196** | **155 + 7 a11y** | | | | |
 
 ¹ `api`: one public endpoint (`/api/plots/list/`); everything else authenticated.
 ² `frontend`: corporate landing/lead form are public; ERP pages authenticated.
+³ `auth`: login and the two password-reset pages are public; profile is authenticated.
+⁴ **Automated** means a Playwright suite already asserts most of these IDs; the spec was
+written *after* the tests to close the documentation gap, so the plan follows the test rather
+than the reverse. Newly added IDs in those four files (`AUTH-EC-08`, `AUTH-SEC-02`,
+`DASH-HP-09`, `DASH-SEC-03`, `LEAD-SEC-03`, `AGT-SEC-01/02`) have **no** test yet.
+
+### Closed legacy sub-namespaces
+
+`CUS-DEL-01/02` and `PAY-BR-{HP,EC,SEC,INT}-NN` are live Playwright titles that predate the
+ID contract and do not follow `<APP>-<CAT>-<NN>`. They are deliberately **not** renumbered
+(that would mean editing passing tests) and their numbers are **not** reused. Documented in
+the §5 checklist of `specs/customers.md` and `specs/payments.md`.
+
+### Manual execution
+
+`specs/MANUAL_RUN.md` is the run sheet (seed recipe, identity roster, phase order, snapshot
+points, and the list of assertions that are not browser-observable).
+`specs/MANUAL_RESULTS.md` is the results ledger — one row per scenario, recording the actual
+outcome rather than a tick.
 
 ## 3. Priority targets for Phase D reproduction
 

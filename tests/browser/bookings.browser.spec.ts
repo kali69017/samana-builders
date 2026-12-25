@@ -1,4 +1,4 @@
-import { test, expect, request as apiRequest, type APIRequestContext } from '@playwright/test';
+import { test, expect, request as apiRequest, type APIRequestContext, type Page } from '@playwright/test';
 import { loginViaApi, type RoleName } from '../helpers/auth';
 
 /**
@@ -23,6 +23,20 @@ import { loginViaApi, type RoleName } from '../helpers/auth';
  * zero-advance confirm are documented in the spec as BOOK-API-02 / BOOK-API-03; here they are
  * exercised through the real UI form rather than the DRF endpoint.
  */
+
+/**
+ * Base URL for the ad-hoc `apiRequest.newContext()` used by `cleanupAll()`.
+ *
+ * Previously hardcoded to `http://127.0.0.1:8000`. Under an isolated instance
+ * config (pw/NN/playwright.config.ts — own server, own database, own port) that
+ * made afterAll fire DELETE /api/{bookings,plots,customers,projects}/{id}/ at a
+ * DIFFERENT server than the one the ids came from, destroying unrelated rows.
+ * `baseURL` is a test-scoped option, so capture it in a beforeEach.
+ */
+let BASE = process.env.PW_BASE_URL ?? 'http://127.0.0.1:8000';
+test.beforeEach(async ({ baseURL: configuredBaseURL }) => {
+  if (configuredBaseURL) BASE = configuredBaseURL;
+});
 
 // Plot fixture values. Charges (development/lease/other) are not writable through any
 // API/form/admin surface, so total_cost === price here (see tests/bookings/bookings.spec.ts).
@@ -66,7 +80,9 @@ async function apiLogin(req: APIRequestContext, role: RoleName): Promise<string>
 // ── fixture helpers (data-plane) ──────────────────────────────────────────────────────
 async function createProject(req: APIRequestContext, token: string): Promise<number> {
   const res = await req.post('/api/projects/', {
-    data: { name: `QA Proj ${uid('proj')}`, location: 'Karachi' },
+    // `status: 'coming_soon'` is mandatory — see finding F18 and
+    // properties/serializers.py (a project needs a phase otherwise).
+    data: { name: `QA Proj ${uid('proj')}`, location: 'Karachi', status: 'coming_soon' },
     headers: csrf(token),
   });
   expect(res.status(), 'create project').toBe(201);
@@ -87,6 +103,8 @@ async function createPlot(
       plot_number: plotNumber,
       project: projectId,
       size_marla: '5.00',
+      size_unit: 'marla',
+      size_value: '5.00',
       price: opts.price ?? PRICE,
       holding_deposit: opts.holdingDeposit ?? HOLDING_DEPOSIT,
       status: 'available',
@@ -115,7 +133,7 @@ async function createCustomer(req: APIRequestContext, token: string): Promise<nu
   });
   expect(res.status(), 'create customer').toBe(201);
   // Create serializer omits numeric `id` — resolve it via the list (search by CNIC).
-  const list = await (await req.get(`/api/customers/?search=${encodeURIComponent(cnic)}`)).json();
+  const list = await authedGet(req, `/api/customers/?search=${encodeURIComponent(cnic)}`, 'read');
   const row = list.find((c: any) => c.cnic === cnic);
   expect(row, 'created customer resolvable by cnic').toBeTruthy();
   created.customers.push(row.id);
@@ -161,7 +179,7 @@ async function createBookingViaApi(
     headers: csrf(token),
   });
   expect(res.status(), 'create booking via API').toBe(201);
-  const list = (await (await req.get(`/api/bookings/?project=${f.projectId}`)).json()) as any[];
+  const list = (await authedGet(req, `/api/bookings/?project=${f.projectId}`, 'read')) as any[];
   const booking = list.find((b) => b.plot_number === f.plotNumber);
   expect(booking, 'booking found by plot_number').toBeTruthy();
   created.bookings.push(booking.id);
@@ -176,35 +194,119 @@ async function createBookingViaApi(
   return booking;
 }
 
-async function getBooking(req: APIRequestContext, id: number): Promise<any> {
-  const res = await req.get(`/api/bookings/${id}/`);
-  expect(res.status(), 'get booking').toBe(200);
+/**
+ * Authenticated GET that survives losing its session.
+ *
+ * Every context in this run authenticates as a user other contexts also
+ * authenticate as, and Django's `login()` calls `session.cycle_key()`, which
+ * DELETES the previous session row. So a `request` fixture that has already made
+ * successful authenticated calls can go 403 "Authentication credentials were not
+ * provided" part-way through a test — intermittently, and only when the suite is
+ * run in file order rather than with `-g`. That reads exactly like a permission
+ * defect and is not one. One re-login and one retry makes it deterministic; a
+ * second 403 is a real denial and is reported as such.
+ *
+ * Ported from tests/bookings/bookings.spec.ts, which already carried this fix.
+ */
+async function authedGet(
+  req: APIRequestContext,
+  url: string,
+  label: string,
+  role: RoleName = 'admin',
+): Promise<any> {
+  let res = await req.get(url);
+  if (res.status() === 403 || res.status() === 401) {
+    await apiLogin(req, role);
+    res = await req.get(url);
+  }
+  expect(res.status(), `${label} (${url})`).toBe(200);
   return res.json();
+}
+
+async function getBooking(req: APIRequestContext, id: number): Promise<any> {
+  return authedGet(req, `/api/bookings/${id}/`, 'get booking');
 }
 
 async function getPlot(req: APIRequestContext, id: number): Promise<any> {
-  const res = await req.get(`/api/plots/${id}/`);
-  expect(res.status(), 'get plot').toBe(200);
-  return res.json();
+  return authedGet(req, `/api/plots/${id}/`, 'get plot');
 }
 
 async function getPayments(req: APIRequestContext, bookingId: number): Promise<any[]> {
-  const res = await req.get(`/api/payments/?booking=${bookingId}`);
-  expect(res.status(), 'get payments').toBe(200);
-  return res.json();
+  return authedGet(req, `/api/payments/?booking=${bookingId}`, 'get payments');
+}
+
+/**
+ * Select a plot on the booking create form and WAIT for the page's own auto-fill
+ * to land before the test types any amount.
+ *
+ * templates/booking_form.html wires `change` on #id_plot to `fillFromPlot()`,
+ * which GETs /properties/plot/<id>/price/ and then overwrites #id_total_amount
+ * with the plot's total_cost (and #id_advance_paid with the holding deposit when
+ * that field is still empty/zero). That is asynchronous, so a test that types a
+ * DIFFERENT total immediately after selectOption() is racing the fetch: when the
+ * response lands late it silently replaces the typed value.
+ *
+ * BOOK-API-02 is the test this actually broke. It types 107000.00 — deliberately
+ * one thousand below the plot's cost — expecting the form to refuse it. When the
+ * fetch won the race the field held 108000.00, the form was VALID, and the test
+ * failed with "expected /bookings/create/, received /bookings/" — i.e. it looked
+ * like the price guard had stopped working. It passed in isolation and failed in
+ * file order purely on server latency.
+ *
+ * Waiting for the auto-filled value first removes the race and additionally
+ * asserts the auto-fill itself works.
+ */
+async function selectPlotAwaitingAutofill(page: Page, plotId: number): Promise<void> {
+  await page.locator('select[name="plot"]').selectOption(String(plotId));
+  await expect(page.locator('#id_total_amount')).toHaveValue(TOTAL_COST);
 }
 
 async function reversePayment(req: APIRequestContext, token: string, paymentId: number): Promise<void> {
   await req.post(`/payments/${paymentId}/reverse/`, { form: {}, headers: csrf(token) });
 }
 
-async function verifyPayment(req: APIRequestContext, token: string, paymentId: number): Promise<void> {
-  const res = await req.post(`/payments/${paymentId}/verify/`, {
-    form: {},
-    headers: csrf(token),
-    maxRedirects: 0,
-  });
-  expect(res.status(), 'verify payment').toBe(302);
+/**
+ * Verify a payment as a DIFFERENT user than the one that created it.
+ *
+ * The old three-line version verified using the CALLER's session — the same
+ * `admin` that created the booking and therefore the advance Payment.
+ * `payment_verify_view` enforces maker-checker: the creator cannot verify their
+ * own payment unless they are a Django superuser, and in this database `admin`
+ * has role='super_admin' on its profile but is_superuser=False. So the verify
+ * was REFUSED — and because a denial also redirects, `toBe(302)` passed and the
+ * refusal surfaced four tests later as "advance_paid expected 10000.00,
+ * received 0.00", plus cascading failures in BOOK-HP-02/05/06 which all depend
+ * on a verified advance existing.
+ *
+ * Verifying as `accounts` is both correct for maker-checker and what the
+ * business flow does. This mirrors the fix already made in
+ * tests/bookings/bookings.spec.ts; this file had not received it.
+ */
+async function verifyPayment(req: APIRequestContext, _token: string, paymentId: number): Promise<void> {
+  const checker = await apiRequest.newContext({ baseURL: BASE });
+  try {
+    const checkerToken = await apiLogin(checker, 'accounts');
+    const res = await checker.post(`/payments/${paymentId}/verify/`, {
+      form: {},
+      headers: csrf(checkerToken),
+      maxRedirects: 0,
+    });
+    expect(res.status(), 'verify payment').toBe(302);
+    expect(
+      res.headers()['location'] ?? '',
+      'verify must not bounce to the dashboard (that is a permission denial)',
+    ).not.toContain('/dashboard/');
+    // Read back through the checker's own context: `req` may be holding a
+    // session another context has since cycled away.
+    const readback = await checker.get(`/api/payments/${paymentId}/`);
+    const payment = await readback.json();
+    expect(
+      payment.status,
+      `payment ${paymentId} should be verified (readback HTTP ${readback.status()}: ${JSON.stringify(payment)})`,
+    ).toBe('verified');
+  } finally {
+    await checker.dispose();
+  }
 }
 
 async function cancelBookingWeb(
@@ -220,7 +322,7 @@ async function cancelBookingWeb(
 }
 
 async function cleanupAll(): Promise<void> {
-  const ctx = await apiRequest.newContext({ baseURL: 'http://127.0.0.1:8000' });
+  const ctx = await apiRequest.newContext({ baseURL: BASE });
   try {
     const token = await apiLogin(ctx, 'admin');
     for (const bid of created.bookings) {
@@ -274,13 +376,13 @@ test.describe('HP — happy path', () => {
     await expect(page.locator('select[name="plot"]').locator('option', { hasText: f.plotNumber })).toBeAttached();
 
     await page.locator('select[name="customer"]').selectOption(String(f.customerId));
-    await page.locator('select[name="plot"]').selectOption(String(f.plotId));
+    await selectPlotAwaitingAutofill(page, f.plotId);
     await page.getByLabel('Total amount').fill(TOTAL_COST);
     await page.getByLabel('Advance paid').fill(ADVANCE);
     await page.getByRole('button', { name: 'Create Booking' }).click();
     await expect(page).toHaveURL(/\/bookings\/$/);
 
-    const booking = (await (await request.get(`/api/bookings/?project=${f.projectId}`)).json() as any[]).find(
+    const booking = (await authedGet(request, `/api/bookings/?project=${f.projectId}`, 'read') as any[]).find(
       (b) => b.plot_number === f.plotNumber,
     );
     expect(booking).toBeTruthy();
@@ -302,7 +404,7 @@ test.describe('HP — happy path', () => {
     expect(pendingPays).toHaveLength(1);
     expect(pendingPays[0].status).toBe('pending');
     expect(pendingPays[0].amount).toBe(ADVANCE);
-    expect(await (await request.get(`/api/receipts/?payment=${pendingPays[0].id}`)).json()).toHaveLength(0);
+    expect(await authedGet(request, `/api/receipts/?payment=${pendingPays[0].id}`, 'read')).toHaveLength(0);
 
     await verifyPayment(request, token, pendingPays[0].id);
     expect((await getBooking(request, booking.id)).advance_paid).toBe(ADVANCE);
@@ -310,7 +412,7 @@ test.describe('HP — happy path', () => {
     const verified = (await getPayments(request, booking.id)).filter((p) => p.status === 'verified');
     expect(verified.length).toBe(1);
     expect(verified[0].amount).toBe(ADVANCE);
-    const receipts = await (await request.get(`/api/receipts/?payment=${verified[0].id}`)).json();
+    const receipts = await authedGet(request, `/api/receipts/?payment=${verified[0].id}`, 'read');
     expect(receipts.length).toBe(1);
   });
 
@@ -373,7 +475,7 @@ test.describe('HP — happy path', () => {
     const f = await createBaseFixture(request, token);
     const note = `QA note ${uid('n')}`;
     const booking = await createBookingViaApi(request, token, f, { notes: note });
-    const cust = await (await request.get(`/api/customers/${f.customerId}/`)).json();
+    const cust = await authedGet(request, `/api/customers/${f.customerId}/`, 'read');
 
     await page.goto(`/bookings/${booking.id}/`);
 
@@ -466,7 +568,7 @@ test.describe('EC — edge cases / boundaries', () => {
     // Below total cost.
     await page.goto('/bookings/create/');
     await page.locator('select[name="customer"]').selectOption(String(f.customerId));
-    await page.locator('select[name="plot"]').selectOption(String(f.plotId));
+    await selectPlotAwaitingAutofill(page, f.plotId);
     await page.getByLabel('Total amount').fill('107000.00');
     await page.getByLabel('Advance paid').fill(ADVANCE);
     await page.getByRole('button', { name: 'Create Booking' }).click();
@@ -482,7 +584,7 @@ test.describe('EC — edge cases / boundaries', () => {
 
     // No booking was created — the plot is still available.
     expect((await getPlot(request, f.plotId)).status).toBe('available');
-    const bookings = (await (await request.get(`/api/bookings/?project=${f.projectId}`)).json() as any[]).filter(
+    const bookings = (await authedGet(request, `/api/bookings/?project=${f.projectId}`, 'read') as any[]).filter(
       (b) => b.plot_number === f.plotNumber,
     );
     expect(bookings.length).toBe(0);
@@ -490,9 +592,19 @@ test.describe('EC — edge cases / boundaries', () => {
 
   test('BOOK-API-03 — Confirm with zero advance rejected', async ({ page, request }) => {
     const token = await apiLogin(request, 'admin');
-    // holding_deposit = 0 lets us create a zero-advance booking via API.
-    const f = await createBaseFixture(request, token, { holdingDeposit: '0' });
-    const booking = await createBookingViaApi(request, token, f, { advance: '0' });
+    // Reaching a zero-advance booking: the old fixture used holding_deposit = 0,
+    // which `properties/serializers.py:126` now rejects outright ("Holding deposit
+    // must be greater than 0."), so the fixture 400'd before the assertion ran.
+    //
+    // No workaround is needed, because maker-checker already produces exactly the
+    // state the guard is about: `booking_confirm_view` gates on
+    // `booking.advance_paid <= 0` (core/views.py:1697), and advance_paid stays
+    // 0.00 until the advance Payment is VERIFIED. So create normally and leave
+    // the advance pending — this is both a reachable production state and a
+    // stronger scenario than a plot with no deposit requirement.
+    const f = await createBaseFixture(request, token);
+    const booking = await createBookingViaApi(request, token, f, { verifyAdvance: false });
+    expect(booking.advance_paid, 'advance stays unapplied until verified').toBe('0.00');
 
     await page.goto(`/bookings/${booking.id}/confirm/`);
     // The view refuses even a GET and bounces back to detail with an error toast.

@@ -50,9 +50,15 @@ class BookingPaymentSummaryTests(TestCase):
         api.force_authenticate(self.user)
         response = api.get(f'/api/bookings/{self.booking.pk}/payment_summary/')
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.data['total_paid'], 1000.0)
-        self.assertEqual(response.data['outstanding'], 4999000.0)
-        self.assertEqual(response.data['refundable'], 800.0)
+        # Quantized Decimal strings, not floats. These three assertions used to
+        # expect `1000.0` / `4999000.0` / `800.0`, pinning the `float()` calls
+        # this action used to make — the one endpoint in the API that did. Every
+        # other endpoint returns DRF `DecimalField` output, and binary floats
+        # cannot represent most two-decimal values exactly, so the figures were
+        # both inconsistent and lossy (finding F24 / `BOOK-API-08`).
+        self.assertEqual(response.data['total_paid'], '1000.00')
+        self.assertEqual(response.data['outstanding'], '4999000.00')
+        self.assertEqual(response.data['refundable'], '800.00')
 
     def test_hyphenated_summary_url_is_not_the_route(self):
         api = APIClient()

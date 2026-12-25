@@ -25,6 +25,26 @@
             </div>
         </div>
 
+        {% if receipt.is_superseded %}
+        <div class="alert alert-danger" style="margin-bottom:16px;">
+            <span>⚠️</span>
+            <span>
+                <strong>SUPERSEDED.</strong> This receipt was withdrawn on
+                {{ receipt.superseded_at|date:"d M Y" }} and replaced by
+                {% if receipt.superseded_by %}<strong>{{ receipt.superseded_by.receipt_number }}</strong>{% else %}a corrected receipt{% endif %}.
+                It is no longer valid. Reason: {{ receipt.superseded_reason }}
+            </span>
+        </div>
+        {% elif receipt.supersedes %}
+        <div class="alert alert-info" style="margin-bottom:16px;">
+            <span>ℹ️</span>
+            <span>
+                <strong>Amended receipt.</strong> This replaces
+                {{ receipt.supersedes.receipt_number }}, which has been withdrawn.
+            </span>
+        </div>
+        {% endif %}
+
         <!-- Receipt -->
         <div class="receipt-wrapper">
             <div class="receipt">

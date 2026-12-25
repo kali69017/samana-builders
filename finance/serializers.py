@@ -107,6 +107,15 @@ class ProjectBudgetSerializer(serializers.ModelSerializer):
                   'total_actual', 'remaining_budget', 'updated_at']
         read_only_fields = ['id', 'updated_at']
 
+    def validate_total_budget(self, value):
+        # FIN-EC-07 / FIN-API-08: `project_budget_total_non_negative` is a DB
+        # CheckConstraint, which Django only evaluates in `full_clean()` — the
+        # HTML form does, DRF does not.  Without this the write reaches the
+        # database and the IntegrityError surfaces as an unhandled 500.
+        if value is not None and value < 0:
+            raise serializers.ValidationError('Total budget cannot be negative.')
+        return value
+
 
 class ProjectInvestmentSerializer(serializers.ModelSerializer):
     project_name = serializers.CharField(source='project.name', read_only=True)
@@ -115,6 +124,12 @@ class ProjectInvestmentSerializer(serializers.ModelSerializer):
         model = ProjectInvestment
         fields = ['id', 'project', 'project_name', 'total_investment', 'notes', 'updated_at']
         read_only_fields = ['id', 'updated_at']
+
+    def validate_total_investment(self, value):
+        # FIN-EC-08 / FIN-API-09 — see ProjectBudgetSerializer.validate_total_budget.
+        if value is not None and value < 0:
+            raise serializers.ValidationError('Total investment cannot be negative.')
+        return value
 
 
 # ─── DOUBLE-ENTRY ACCOUNTING ─────────────────────────────────────────────────

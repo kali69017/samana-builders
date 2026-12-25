@@ -6,6 +6,7 @@ post an idempotent ``Voucher`` keyed on ``(reference_type, reference_id)``. See
 """
 from decimal import Decimal
 
+from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import Sum
 from django.utils import timezone
@@ -19,11 +20,29 @@ BANK_METHODS = {'bank_transfer', 'cheque', 'online', 'jazzcash', 'easypaisa', 'r
 def get_system_account(role):
     """Resolve a system account by stable role, never by a hard-coded code."""
     try:
-        return AccountHead.objects.get(system_role=role)
+        head = AccountHead.objects.get(system_role=role)
     except AccountHead.DoesNotExist as exc:
         raise RuntimeError(
             f'System account role "{role}" is not configured. Run the finance seed migration.'
         ) from exc
+    # `VoucherLine.clean` posts to leaves only, so a system account that has
+    # acquired a child can no longer receive the postings it exists for. Say so
+    # here, naming the account, rather than letting the failure surface deep in
+    # `Voucher.post` as an uncaught ValidationError — which reached the user as
+    # a bare 500 on "pay payroll run" in production.
+    #
+    # `AccountHead.clean` now refuses to create such a child, so this is a guard
+    # for data that predates it.
+    if not head.is_leaf:
+        children = ', '.join(
+            head.children.values_list('name', flat=True)[:5]) or 'a sub-account'
+        raise ValidationError(
+            f'The "{head.name}" account ({head.code}) is used for automatic '
+            f'{role} postings, but it now has sub-accounts ({children}), and '
+            f'postings are only allowed on leaf accounts. Move or remove the '
+            f'sub-account, or point the {role} role at a leaf account.'
+        )
+    return head
 
 
 def cash_bank_head(method, explicit=None):
@@ -137,35 +156,72 @@ def post_payment(payment):
     )
 
 
+#: Receipt ↔ payment voucher-type inverses, used when reversing.
+INVERSE_VOUCHER_TYPES = {'CR': 'CP', 'BR': 'BP', 'CP': 'CR', 'BP': 'BR'}
+
+
+def customer_money_head_for(booking):
+    """The head that currently holds this booking's customer money.
+
+    Before the delivery journal is posted it is a liability in Customer
+    Advances; once delivery is posted the money has been recognised as Revenue.
+
+    **Both legs of an amendment must use this one function.** Deriving the
+    repost leg from ``post_payment``'s ``payment_date >= delivery_date`` test
+    instead would, when a payment's date is amended across the delivery
+    boundary, credit Customer Advances while the reversal debited Revenue —
+    stranding a credit in Advances with no matching delivery debit.
+    """
+    delivery_posted = Voucher.objects.filter(
+        reference_type='BookingDelivery',
+        reference_id=booking.pk if hasattr(booking, 'pk') else booking,
+        status='posted',
+    ).exists()
+    return revenue_head() if delivery_posted else customer_advance_head()
+
+
+def current_payment_posting(payment):
+    """The voucher representing the payment's *live* position in the ledger.
+
+    After an amendment that is the newest repost voucher, not the original
+    ``('Payment', pk)`` receipt. Anything that reverses a payment must start
+    from here or it will reverse a stale amount.
+    """
+    last = (payment.amendments
+            .filter(applied_at__isnull=False, ledger_effect=True,
+                    repost_voucher__isnull=False)
+            .order_by('-sequence')
+            .first())
+    if last is not None:
+        return last.repost_voucher
+    return Voucher.objects.filter(
+        reference_type='Payment', reference_id=payment.pk, status='posted',
+    ).first()
+
+
 def post_payment_reversal(payment):
     """Reverse a posted payment receipt using the correct head at reversal time.
 
     If the delivery journal is already posted, the customer money has moved from
     Customer Advances to Revenue, so the reversal debits Revenue. Otherwise it
-    debits Customer Advances. The cash or bank line is the original receipt's
-    debit line. The reversal is idempotent on
+    debits Customer Advances. The cash or bank line comes from the payment's
+    *live* posting — the latest amendment repost if there is one, else the
+    original receipt — so reversing an amended payment reverses the corrected
+    amount rather than the superseded one. Idempotent on
     ``('PaymentReversal', payment id)``.
     """
-    original = Voucher.objects.filter(
-        reference_type='Payment', reference_id=payment.pk, status='posted',
-    ).first()
+    original = current_payment_posting(payment)
     if original is None:
         return None
     cash_bank_line = original.lines.filter(debit__gt=0).select_related(
         'account_head').first()
     if cash_bank_line is None:
         return None
-    delivery_posted = Voucher.objects.filter(
-        reference_type='BookingDelivery',
-        reference_id=payment.booking_id,
-        status='posted',
-    ).exists()
-    debit_head = revenue_head() if delivery_posted else customer_advance_head()
+    debit_head = customer_money_head_for(payment.booking)
     amount = cash_bank_line.debit
-    inverse_types = {'CR': 'CP', 'BR': 'BP', 'CP': 'CR', 'BP': 'BR'}
     return post_source_voucher(
         reference_type='PaymentReversal', reference_id=payment.pk,
-        voucher_type=inverse_types.get(original.voucher_type, 'JV'),
+        voucher_type=INVERSE_VOUCHER_TYPES.get(original.voucher_type, 'JV'),
         date=timezone.localdate(),
         narration=(
             f'Reversal of Payment {payment.payment_id} - '
@@ -179,15 +235,79 @@ def post_payment_reversal(payment):
     )
 
 
+def post_payment_amendment_reversal(amendment):
+    """Reverse the payment's live posting, keyed on the amendment's own pk.
+
+    Dated today, not on the amended payment date: a period that has already
+    been reported must not silently restate.
+    """
+    payment = amendment.payment
+    live = current_payment_posting(payment)
+    if live is None:
+        return None
+    cash_bank_line = live.lines.filter(debit__gt=0).select_related(
+        'account_head').first()
+    if cash_bank_line is None:
+        return None
+    amount = cash_bank_line.debit  # the LIVE amount, not necessarily the original
+    # The booking as it stood before this amendment — a cross-booking
+    # correction must credit the account the money actually sat in.
+    booking = payment.booking
+    before_booking_id = (amendment.before or {}).get('booking')
+    if before_booking_id and before_booking_id != booking.pk:
+        from bookings.models import Booking
+        booking = Booking.objects.filter(pk=before_booking_id).first() or booking
+    return post_source_voucher(
+        reference_type='PaymentAmendmentReversal', reference_id=amendment.pk,
+        voucher_type=INVERSE_VOUCHER_TYPES.get(live.voucher_type, 'JV'),
+        date=timezone.localdate(),
+        narration=(
+            f'Amendment {amendment.sequence} of Payment {payment.payment_id}: '
+            f'reversal of {live.voucher_number}'
+        ),
+        lines=[
+            (customer_money_head_for(booking), amount, Decimal('0.00')),
+            (cash_bank_line.account_head, Decimal('0.00'), amount),
+        ],
+        user=amendment.amended_by,
+    )
+
+
+def post_payment_amendment_repost(amendment):
+    """Post the corrected receipt. Call *after* the payment row is amended."""
+    payment = amendment.payment
+    return post_source_voucher(
+        reference_type='PaymentAmendmentRepost', reference_id=amendment.pk,
+        voucher_type=voucher_type_for(payment.payment_method, 'receipt'),
+        date=timezone.localdate(),
+        narration=(
+            f'Amendment {amendment.sequence} of Payment {payment.payment_id}: '
+            f'corrected posting - {amendment.reason[:120]}'
+        ),
+        lines=[
+            (cash_bank_head(payment.payment_method, payment.received_into),
+             payment.amount, Decimal('0.00')),
+            (customer_money_head_for(payment.booking),
+             Decimal('0.00'), payment.amount),
+        ],
+        user=amendment.amended_by,
+    )
+
+
 def post_refund(refund):
     """Post money paid back to a customer.
 
     A refund paid before delivery reduces the customer liability. A refund paid
     on or after delivery reduces revenue.
     """
-    from datetime import date
+    # `processed_date` is an aware UTC datetime (`timezone.now()`), so calling
+    # `.date()` on it yields the **UTC** calendar date, not the Karachi one. A
+    # refund processed at 01:30 PKT on 1 January posts to 31 December — into a
+    # year whose trial balance may already be signed off. `localtime()` converts
+    # to settings.TIME_ZONE first; `localdate()` is the same fix for "today".
     post_date = refund.refund_date or (
-        refund.processed_date.date() if refund.processed_date else date.today())
+        timezone.localtime(refund.processed_date).date()
+        if refund.processed_date else timezone.localdate())
     delivery_date = refund.booking.delivery_date
     after_delivery = bool(delivery_date and post_date >= delivery_date)
     debit_head = revenue_head() if after_delivery else customer_advance_head()

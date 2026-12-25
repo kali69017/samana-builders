@@ -34,12 +34,22 @@
             </a>
             {% endif %}
             <div class="user-menu" id="userMenu">
-                <button class="user-menu-trigger" onclick="document.getElementById('userMenu').classList.toggle('open')">
+                {% comment %}
+                   `aria-expanded` is what tells a screen-reader user whether this
+                   menu is open; without it the control announced nothing and the
+                   dropdown's state was purely visual (FE-A11Y-05). `toggleUserMenu`
+                   keeps the attribute and the `open` class in step and adds
+                   Escape-to-close.
+                {% endcomment %}
+                <button class="user-menu-trigger" type="button"
+                        aria-expanded="false" aria-haspopup="true"
+                        aria-controls="userMenuDropdown"
+                        onclick="toggleUserMenu(this)">
                     <span class="user-avatar">{{ user_initials }}</span>
                     <span class="user-name">{{ user_display_name }}</span>
                     <span class="chev"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg></span>
                 </button>
-                <div class="user-menu-dropdown">
+                <div class="user-menu-dropdown" id="userMenuDropdown">
                     <div class="menu-label">Signed in as</div>
                     {% if not is_employee %}
                     <a href="{% url 'profile' %}">
@@ -75,7 +85,7 @@
         window.SAMANA_THEME = '{{ user_theme|default:"professional-blue" }}';
         window.SAMANA_IS_AUTHED = {% if user.is_authenticated %}true{% else %}false{% endif %};
     </script>
-    <script src="{% static 'js/erp.js' %}?v=2"></script>
+    <script src="{% static 'js/erp.js' %}?v=4"></script>
 
     {% block extra_scripts %}{% endblock %}
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>

@@ -20,6 +20,13 @@ bookings, payments, finance, HR). The two headline risk areas are:
    `SAFE_METHODS` on any authenticated user, so a customer portal account can
    dump staff/customer PII and financials across all endpoints.
 
+**Not covered here, by design:** the per-model DRF guards on the installment
+endpoints (`/api/installments/`, `/api/installment-plans/`,
+`/api/installment-plan-templates/`) are specced in `specs/installments.md` as
+`INST-API-01..08`, beside the web routes they mirror. This plan covers the auth
+handshake, the portal surface and the role×method permission matrix — not
+per-model business guards.
+
 Roles exercised (seeded per §2): `super_admin`, `admin`, `management`,
 `accounts`, `sales`, `hr`, and `customer` (a `User` linked via `Customer.user`).
 Anonymous is exercised on `plots/list` and the login/csrf endpoints.

@@ -1,8 +1,16 @@
-import { test, expect, APIRequestContext, Page } from '@playwright/test';
+import { test, expect, APIRequestContext, Page, request as apiRequest } from '@playwright/test';
 import { loginViaApi, ROLES } from '../helpers/auth';
 import { countVouchersFor } from '../helpers/ledger';
+import { financeAccounts } from '../helpers/accounts';
 
 type Role = keyof typeof ROLES;
+
+// The checker contexts below must reach THIS instance's server, not the default
+// one. `baseURL` is a test-scoped option, so capture it in a beforeEach.
+let BASE = process.env.PW_BASE_URL ?? 'http://127.0.0.1:8000';
+test.beforeEach(async ({ baseURL: configuredBaseURL }) => {
+  if (configuredBaseURL) BASE = configuredBaseURL;
+});
 
 // ================================================================================
 // Samana ERP — Payments (browser-driven, cross-table money verification)
@@ -116,6 +124,21 @@ async function createCustomer(request: APIRequestContext, token: string, tag: st
   return id;
 }
 
+/**
+ * Remove the pending upfront-advance Payment that `BookingViewSet.perform_create`
+ * writes for the holding deposit, so a freshly seeded booking has no payments.
+ */
+async function dropUpfrontAdvance(
+  request: APIRequestContext, token: string, bookingId: number,
+): Promise<void> {
+  const pays = await (await request.get(`/api/payments/?booking=${bookingId}`)).json();
+  for (const p of pays) {
+    if (p.status === 'pending') {
+      await request.delete(`/api/payments/${p.id}/`, { headers: { 'X-CSRFToken': token } });
+    }
+  }
+}
+
 /** project → plot → customer → booking → installment plan (+1 auto-generated installment). */
 async function seedFixture(
   request: APIRequestContext, token: string, opts: { totalAmount?: number } = {},
@@ -123,16 +146,30 @@ async function seedFixture(
   const totalAmount = opts.totalAmount ?? 1000000;
   const tag = uniq();
   const customerId = await createCustomer(request, token, tag);
-  const project = await mustPost(request, token, '/api/projects/', { name: `QA-BR-${tag}`, location: 'Lahore', status: 'booking_open' });
+  const project = await mustPost(request, token, '/api/projects/', {
+    name: `QA-BR-${tag}`, location: 'Lahore', status: 'booking_open',
+    // A non-coming_soon project needs at least one phase
+    // (properties/serializers.py); this fixture predates that rule.
+    phases: [{ name: 'P1', phase_number: 1, total_plots: 200, status: 'booking_open', price_per_marla: '100' }],
+  });
   createdProjects.push(project.id);
-  const plot = await mustPost(request, token, '/api/plots/', { plot_number: `B-${tag}`, project: project.id, size_marla: 5, price: totalAmount });
+  // PlotSerializer requires `phase` once the project has phases, and takes the size
+  // as unit+value (size_marla is derived server-side and read-only).
+  // `holding_deposit` must be > 0 and <= price (PlotSerializer.validate), so the
+  // smallest legal token is used and the booking pays exactly that.
+  const plot = await mustPost(request, token, '/api/plots/', {
+    plot_number: `B-${tag}`, project: project.id, phase: project.phases[0].id,
+    size_unit: 'marla', size_value: '5.00', price: totalAmount, holding_deposit: '0.01',
+  });
   createdPlots.push(plot.id);
-  // advance_paid: 0 -> BookingViewSet.perform_create records no upfront Payment.
-  await mustPost(request, token, '/api/bookings/', { customer: customerId, plot: plot.id, total_amount: totalAmount, advance_paid: 0 });
+  await mustPost(request, token, '/api/bookings/', { customer: customerId, plot: plot.id, total_amount: totalAmount, advance_paid: '0.01' });
   const bookings = await (await request.get(`/api/bookings/?customer=${customerId}`)).json();
   const booking = bookings[0];
   if (!booking) throw new Error('created booking not found');
   createdBookings.push(booking.id);
+  // BookingViewSet.perform_create records the holding deposit as a PENDING upfront
+  // Payment; the fixture wants a booking with nothing collected yet, so drop it.
+  await dropUpfrontAdvance(request, token, booking.id);
   const plan = await mustPost(request, token, '/api/installment-plans/', {
     booking: booking.id, total_installments: 1,
     installment_amount: Math.floor(totalAmount / 2),
@@ -145,10 +182,24 @@ async function seedFixture(
   };
 }
 
+/**
+ * `received_into` (the cash/bank head the money landed in) is now required by both
+ * `PaymentCreateSerializer` and `PaymentForm`, and must match `payment_method`:
+ * cash -> a `cash` head, everything else -> a `bank` head
+ * (`finance/accounting.py::validate_cash_bank_account`).
+ */
+async function receivedInto(request: APIRequestContext, method: string): Promise<number> {
+  const accounts = await financeAccounts(request);
+  return method === 'cash' ? accounts.cash : accounts.bank;
+}
+
 /** POST /api/payments/ (creates a pending payment) and resolve the full row (id + status). */
 async function createApiPayment(
   request: APIRequestContext, token: string, data: any,
 ): Promise<{ status: number; payment: any }> {
+  if (data.received_into === undefined) {
+    data = { ...data, received_into: await receivedInto(request, data.payment_method) };
+  }
   const res = await request.post('/api/payments/', { data, headers: { 'X-CSRFToken': token } });
   const status = res.status();
   if (status !== 201) return { status, payment: null };
@@ -189,6 +240,59 @@ function acceptDialogs(page: Page): void {
   page.on('dialog', (d) => d.accept());
 }
 
+/**
+ * Maker-checker: `payment_verify_view` and `PaymentViewSet.verify` both refuse the
+ * user who CREATED the payment unless they are a Django superuser. `admin` here
+ * carries `role='super_admin'` on its profile but `is_superuser=False`, so an
+ * admin-creates / admin-verifies flow is silently REFUSED — and because the web
+ * view redirects on denial exactly as on success, that showed up much later as
+ * `advance_paid` staying 0.00. Verification runs as `accounts` instead, which is
+ * both a payment-verifier role and never the creator in these fixtures.
+ */
+async function asChecker<T>(
+  fn: (ctx: APIRequestContext, token: string) => Promise<T>,
+): Promise<T> {
+  const ctx = await apiRequest.newContext({ baseURL: BASE });
+  try {
+    await loginViaApi(ctx, 'accounts');
+    const t = await readCsrf(ctx);
+    return await fn(ctx, t);
+  } finally {
+    await ctx.dispose();
+  }
+}
+
+/** API-verify a payment as the checker; asserts the expected status. */
+async function verifyPaymentApi(
+  paymentId: number, opts: { action?: 'verify' | 'reject'; expect?: number } = {},
+): Promise<void> {
+  await asChecker(async (ctx, t) => {
+    const res = await ctx.post(`/api/payments/${paymentId}/verify/`, {
+      data: { action: opts.action ?? 'verify' }, headers: { 'X-CSRFToken': t },
+    });
+    expect(res.status(), await res.text()).toBe(opts.expect ?? 200);
+  });
+}
+
+/**
+ * Click "Verify" in the UI as the checker.
+ *
+ * `login()` copies the API context's cookies onto the page, so the page and the
+ * `request` fixture share ONE Django session. Django's `login()` calls
+ * `session.cycle_key()`, which DELETES the previous session row — so logging the
+ * page in as the checker also logs the API context out, and every later API read
+ * comes back "Authentication credentials were not provided". The admin session is
+ * therefore re-established before returning.
+ */
+async function verifyViaUi(page: Page, request: APIRequestContext, paymentId: number): Promise<void> {
+  await loginViaApi(page.request, 'accounts');
+  await page.goto(`/payments/${paymentId}/`);
+  acceptDialogs(page);
+  await page.getByRole('button', { name: 'Verify' }).click();
+  await expect(page.getByText('Verified', { exact: true }).first()).toBeVisible();
+  await login(request, 'admin');
+}
+
 // ================================================================================
 // PAY-BR-HP — happy path (browser UI + cross-table API verification)
 // ================================================================================
@@ -203,6 +307,10 @@ test.describe('PAY-BR-HP', () => {
     await page.getByLabel('Amount (PKR)').fill('300000');
     await page.getByLabel('Payment Type').selectOption('down_payment');
     await page.locator('select[name="payment_method"]').selectOption('bank_transfer');
+    // `received_into` is a required field on PaymentForm (the cash/bank head the
+    // money landed in); it must be a bank head for a non-cash method.
+    await page.locator('select[name="received_into"]')
+      .selectOption(String(await receivedInto(request, 'bank_transfer')));
     await page.getByRole('button', { name: 'Receive Payment' }).click();
 
     await expect(page).toHaveURL(/\/payments\/$/);
@@ -214,10 +322,7 @@ test.describe('PAY-BR-HP', () => {
     expect((await getBooking(request, fx.bookingId)).advance_paid).toBe('0.00');
     expect(await findReceipts(request, pending.id)).toHaveLength(0);
 
-    await page.goto(`/payments/${pending.id}/`);
-    acceptDialogs(page);
-    await page.getByRole('button', { name: 'Verify' }).click();
-    await expect(page.getByText('Verified', { exact: true }).first()).toBeVisible();
+    await verifyViaUi(page, request, pending.id);
 
     // Cross-table verification (exact Decimal strings).
     const pays = await getPayments(request, fx.bookingId);
@@ -262,9 +367,7 @@ test.describe('PAY-BR-HP', () => {
     await page.goto(`/payments/${payment.id}/`);
     await expect(page.getByText('Pending Verification', { exact: true }).first()).toBeVisible();
 
-    acceptDialogs(page);
-    await page.getByRole('button', { name: 'Verify' }).click();
-    await expect(page.getByText('Verified', { exact: true }).first()).toBeVisible();
+    await verifyViaUi(page, request, payment.id);
 
     // Cross-table.
     const p = await (await request.get(`/api/payments/${payment.id}/`)).json();
@@ -331,7 +434,7 @@ test.describe('PAY-BR-HP', () => {
       booking: fx.bookingId, installment: fx.installmentId, amount: 200000,
       payment_date: '2026-09-01', payment_method: 'bank_transfer', payment_type: 'down_payment',
     });
-    await request.post(`/api/payments/${payment.id}/verify/`, { data: { action: 'verify' }, headers: { 'X-CSRFToken': token } });
+    await verifyPaymentApi(payment.id);
     expect((await getBooking(request, fx.bookingId)).advance_paid).toBe('200000.00');
 
     await page.goto(`/payments/${payment.id}/`);
@@ -355,7 +458,7 @@ test.describe('PAY-BR-HP', () => {
       booking: fx.bookingId, amount: 300000, payment_date: '2026-09-01',
       payment_method: 'bank_transfer', payment_type: 'down_payment',
     });
-    await request.post(`/api/payments/${payment.id}/verify/`, { data: { action: 'verify' }, headers: { 'X-CSRFToken': token } });
+    await verifyPaymentApi(payment.id);
     const receipt = (await findReceipts(request, payment.id))[0];
 
     await page.goto(`/receipts/${receipt.id}/`);
@@ -377,7 +480,7 @@ test.describe('PAY-BR-HP', () => {
       booking: fx.bookingId, amount: 500000, payment_date: '2026-09-01',
       payment_method: 'bank_transfer', payment_type: 'down_payment',
     });
-    await request.post(`/api/payments/${payment.id}/verify/`, { data: { action: 'verify' }, headers: { 'X-CSRFToken': token } });
+    await verifyPaymentApi(payment.id);
     expect((await getBooking(request, fx.bookingId)).advance_paid).toBe('500000.00');
 
     // Create the refund through the UI form.
@@ -386,6 +489,10 @@ test.describe('PAY-BR-HP', () => {
     await page.getByLabel('Amount').fill('100000');
     await page.locator('select[name="reason"]').selectOption('cancellation');
     await page.locator('select[name="refund_method"]').selectOption('bank_transfer');
+    // `paid_from` (the cash/bank head the refund leaves from) is now required by
+    // RefundForm and must match `refund_method`.
+    await page.locator('select[name="paid_from"]')
+      .selectOption(String(await receivedInto(request, 'bank_transfer')));
     await page.getByRole('button', { name: 'Create' }).click();
     await expect(page.getByText('Refund request created successfully!')).toBeVisible();
 
@@ -424,6 +531,8 @@ test.describe('PAY-BR-EC', () => {
       await page.getByLabel('Amount (PKR)').fill(bad);
       await page.getByLabel('Payment Date').fill('2026-09-01');
       await page.getByLabel('Payment Type').selectOption('down_payment');
+      await page.locator('select[name="received_into"]')
+        .selectOption(String(await receivedInto(request, 'cash')));
       await page.getByRole('button', { name: 'Receive Payment' }).click();
       await expect(page.getByText('Please correct the errors below.')).toBeVisible();
       await expect(page).toHaveURL(/\/payments\/create\//);
@@ -439,6 +548,8 @@ test.describe('PAY-BR-EC', () => {
     await page.getByLabel('Amount (PKR)').fill('1200000');
     await page.getByLabel('Payment Date').fill('2026-09-01');
     await page.getByLabel('Payment Type').selectOption('down_payment');
+    await page.locator('select[name="received_into"]')
+      .selectOption(String(await receivedInto(request, 'cash')));
     await page.getByRole('button', { name: 'Receive Payment' }).click();
     await expect(page.getByText(/Amount exceeds remaining balance/)).toBeVisible();
     await expect(page).toHaveURL(/\/payments\/create\//);
@@ -454,6 +565,8 @@ test.describe('PAY-BR-EC', () => {
     await page.getByLabel('Payment Date').fill('2026-09-01');
     await page.getByLabel('Payment Type').selectOption('down_payment');
     await page.locator('select[name="payment_method"]').selectOption('cheque');
+    await page.locator('select[name="received_into"]')
+      .selectOption(String(await receivedInto(request, 'cheque')));
     await page.getByRole('button', { name: 'Receive Payment' }).click();
     await expect(page.getByText('Please correct the errors below.')).toBeVisible();
     await expect(page).toHaveURL(/\/payments\/create\//);
@@ -468,6 +581,8 @@ test.describe('PAY-BR-EC', () => {
     await page.getByLabel('Amount (PKR)').fill('50000');
     await page.getByLabel('Payment Date').fill('');
     await page.getByLabel('Payment Type').selectOption('down_payment');
+    await page.locator('select[name="received_into"]')
+      .selectOption(String(await receivedInto(request, 'cash')));
     await page.getByRole('button', { name: 'Receive Payment' }).click();
     await expect(page.getByText('Please correct the errors below.')).toBeVisible();
     await expect(page).toHaveURL(/\/payments\/create\//);
@@ -499,7 +614,7 @@ test.describe('PAY-BR-SEC', () => {
       booking: fx.bookingId, installment: fx.installmentId, amount: 500000,
       payment_date: '2026-09-01', payment_method: 'bank_transfer', payment_type: 'down_payment',
     });
-    await request.post(`/api/payments/${p1.id}/verify/`, { data: { action: 'verify' }, headers: { 'X-CSRFToken': token } });
+    await verifyPaymentApi(p1.id);
     expect((await getBooking(request, fx.bookingId)).advance_paid).toBe('500000.00');
     expect((await getInstallment(request, fx.installmentId!)).paid_amount).toBe('500000.00');
 
@@ -529,8 +644,8 @@ test.describe('PAY-BR-SEC', () => {
       payment_date: '2026-09-01', payment_method: 'bank_transfer', payment_type: 'installment',
     });
 
-    expect((await request.post(`/api/payments/${p.id}/verify/`, { data: { action: 'verify' }, headers: { 'X-CSRFToken': token } })).status()).toBe(200);
-    expect((await request.post(`/api/payments/${p.id}/verify/`, { data: { action: 'verify' }, headers: { 'X-CSRFToken': token } })).status()).toBe(400);
+    await verifyPaymentApi(p.id);
+    await verifyPaymentApi(p.id, { expect: 400 });
 
     expect((await getBooking(request, fx.bookingId)).advance_paid).toBe('200000.00');
     expect((await getInstallment(request, fx.installmentId!)).paid_amount).toBe('200000.00');
@@ -546,11 +661,11 @@ test.describe('PAY-BR-SEC', () => {
       booking: fx.bookingId, amount: 500000, payment_date: '2026-09-01',
       payment_method: 'bank_transfer', payment_type: 'down_payment',
     });
-    await request.post(`/api/payments/${p.id}/verify/`, { data: { action: 'verify' }, headers: { 'X-CSRFToken': token } });
+    await verifyPaymentApi(p.id);
 
     token = await login(request, 'accounts');
     await request.post('/refunds/create/', {
-      form: { booking: String(fx.bookingId), amount: '100000', reason: 'cancellation', refund_method: 'bank_transfer' },
+      form: { booking: String(fx.bookingId), amount: '100000', reason: 'cancellation', refund_method: 'bank_transfer', paid_from: String(await receivedInto(request, 'bank_transfer')) },
       headers: { 'X-CSRFToken': token },
       maxRedirects: 0,
     });
@@ -571,7 +686,7 @@ test.describe('PAY-BR-SEC', () => {
     const { payment: p } = await createApiPayment(request, token, {
       booking: fx.bookingId, amount: 100000, payment_date: '2026-09-01', payment_method: 'cash', payment_type: 'other',
     });
-    await request.post(`/api/payments/${p.id}/verify/`, { data: { action: 'verify' }, headers: { 'X-CSRFToken': token } });
+    await verifyPaymentApi(p.id);
     await findReceipts(request, p.id); // ensure a receipt exists
 
     await login(request, 'sales');
@@ -596,7 +711,7 @@ test.describe('PAY-BR-INT', () => {
       booking: fx.bookingId, amount: 200000, payment_date: '2026-09-01',
       payment_method: 'bank_transfer', payment_type: 'down_payment',
     });
-    await request.post(`/api/payments/${p.id}/verify/`, { data: { action: 'verify' }, headers: { 'X-CSRFToken': token } });
+    await verifyPaymentApi(p.id);
 
     await page.goto('/payments/');
     await page.getByPlaceholder('Search by ID, booking, or customer...').fill(p.payment_id);

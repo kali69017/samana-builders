@@ -67,7 +67,7 @@ async function createCustomer(
 
 test.describe('Notifications — HP', () => {
   test.describe('Notification Center (management)', () => {
-    test.use({ storageState: 'tests/.auth/management.json' });
+    test.beforeEach(async ({ page }) => { await loginViaApi(page.request, 'management'); });
 
     test('NOTIF-HP-01 — Notification Center list renders stats and 100-row cap', async ({ page }) => {
       await page.goto('/notifications/');
@@ -75,7 +75,9 @@ test.describe('Notifications — HP', () => {
       // Four stat cards render. (Exact DB-count agreement is covered by the Django suite;
       // here we assert the SHAPE: all four labels are present.)
       for (const label of ['Total Sent', 'Sent', 'Pending', 'Skipped', 'Failed', 'Needs check']) {
-        await expect(page.locator('.stat-label').filter({ hasText: label })).toHaveCount(1);
+        // Exact match: 'Sent' is a substring of 'Total Sent', so a hasText filter
+        // resolves to two cards and the count assertion measures nothing.
+        await expect(page.locator('.stat-label', { hasText: new RegExp(`^${label}$`) })).toHaveCount(1);
       }
       // The list renders as a table, or an empty-state when there are no logs yet.
       await expect(page.getByRole('table').or(page.getByText('No Notifications'))).toBeVisible();
@@ -85,7 +87,7 @@ test.describe('Notifications — HP', () => {
   });
 
   test.describe('Customer create welcome (admin)', () => {
-    test.use({ storageState: 'tests/.auth/admin.json' });
+    test.beforeEach(async ({ page }) => { await loginViaApi(page.request, 'admin'); });
 
     test('NOTIF-HP-02 — Customer welcome email sent on customer create', async ({ page }) => {
       const { email } = await createCustomer(page, { email: `qa-welcome-${tag()}@example.com` });
@@ -95,12 +97,21 @@ test.describe('Notifications — HP', () => {
       await expect(page.getByRole('row').filter({ hasText: email })).toHaveCount(1);
     });
 
-    test('NOTIF-HP-03 — Customer welcome skipped when no email (failure-safe)', async ({ page }) => {
+    test('NOTIF-HP-03 — Customer welcome with no email goes out on SMS only', async ({ page }) => {
+      // STALE as written: it asserted that a customer with no email produces NO
+      // notification row at all. `NotificationService.send_customer_welcome`
+      // (notifications/services.py:1036) picks its channels independently — SMS
+      // when a phone is present, email when an address is present — and the web
+      // form REQUIRES a phone. So exactly one row is expected, on SMS, and the
+      // email channel must be absent. The failure-safe property (customer created
+      // even though the provider is off) is what the scenario is really about.
       const { fullName } = await createCustomer(page, {}); // no email
       await expect(page.getByText(/created successfully/)).toBeVisible();
       await page.goto('/notifications/');
-      // No welcome row is created, so this customer's name never appears in the log.
-      await expect(page.getByText(fullName, { exact: true })).toHaveCount(0);
+      const rows = page.getByRole('row').filter({ hasText: fullName });
+      await expect(rows).toHaveCount(1);
+      await expect(rows.first()).toContainText('SMS');
+      await expect(rows.first()).toContainText('Customer Welcome');
     });
   });
 
@@ -128,7 +139,7 @@ test.describe('Notifications — HP', () => {
 
 test.describe('Notifications — EC', () => {
   test.describe('Notification Center filters (management)', () => {
-    test.use({ storageState: 'tests/.auth/management.json' });
+    test.beforeEach(async ({ page }) => { await loginViaApi(page.request, 'management'); });
 
     test('NOTIF-EC-01 — Notification Center filter use works (FIXED feb2689)', async ({ page }) => {
       await page.goto('/notifications/');
@@ -148,7 +159,7 @@ test.describe('Notifications — EC', () => {
   });
 
   test.describe('Customer create triggers (admin)', () => {
-    test.use({ storageState: 'tests/.auth/admin.json' });
+    test.beforeEach(async ({ page }) => { await loginViaApi(page.request, 'admin'); });
 
     test('NOTIF-EC-02 — Disabled email recorded as skipped, not sent (FIXED feb2689)', async ({ page }) => {
       const email = `qa-ec02-${tag()}@example.com`;
@@ -187,7 +198,7 @@ test.describe('Notifications — EC', () => {
 
 test.describe('Notifications — SEC', () => {
   test.describe('Notification Center abuse (management)', () => {
-    test.use({ storageState: 'tests/.auth/management.json' });
+    test.beforeEach(async ({ page }) => { await loginViaApi(page.request, 'management'); });
 
 
 

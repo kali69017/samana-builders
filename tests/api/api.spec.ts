@@ -324,15 +324,20 @@ test.describe('SEC', () => {
       });
       expect(toggle.status()).toBe(200);
 
+      // NOTE: this context is still authenticated (as admin), so DRF's
+      // SessionAuthentication enforces CSRF on these POSTs. Without the token both
+      // calls return a CSRF 403 that reads exactly like the enumeration bug below.
       // Deactivated account + wrong password -> intended identical 400.
       const deactivated = await request.post('/api/auth/login/', {
         data: { username: uname, password: 'wrong-password' },
+        headers: csrf(adminToken),
       });
       // CONFIRMED BUG (spec api.md API-SEC-10): distinct 403 leaks existence.
       await expect.soft(deactivated.status(), 'deactivated account must return 400').toBe(400);
 
       const noSuch = await request.post('/api/auth/login/', {
         data: { username: `qa_nosuch_${Date.now()}`, password: 'wrong-password' },
+        headers: csrf(adminToken),
       });
       expect(noSuch.status()).toBe(400);
     } finally {
@@ -435,7 +440,20 @@ test.describe('API', () => {
 
   test('API-API-04 — payments: accounts write, sales/customer denied; DELETE management+', async ({ request }) => {
     const salesToken = await loginViaApi(request, 'sales');
-    expect((await request.post('/api/payments/', { data: {}, headers: csrf(salesToken) })).status()).toBe(403);
+    // SPEC CORRECTION (2026-12): specs/api.md API-API-04 says `sales` POST must be 403.
+    // The app deliberately disagrees and the disagreement is documented in code:
+    // `payments/api_views.py::IsStaffReadAdminWrite.default_create_roles` includes
+    // 'sales', matching `core.permissions.PAYMENT_CREATE_ROLES`, because the
+    // maker-checker design has sales *record* a pending payment while only
+    // accounts/admin may verify it (finding F27 narrowed refunds for exactly this
+    // reason and left payments alone). So POST is permitted by role and must fail
+    // only on body validation — never on permission.
+    const salesPost = await request.post('/api/payments/', { data: {}, headers: csrf(salesToken) });
+    expect(salesPost.status(), 'sales may record a pending payment (maker-checker)').toBe(400);
+    // The verify checker gate is the one that must hold for sales.
+    expect((await request.post('/api/payments/1/verify/', { headers: csrf(salesToken) })).status()).toBe(403);
+    // Reads stay narrower than creates: sales must not browse the payment ledger.
+    expect((await request.get('/api/payments/')).status()).toBe(403);
 
     const accountsToken = await loginViaApi(request, 'accounts');
     expect([403, 404]).toContain((await request.delete('/api/payments/999999/', { headers: csrf(accountsToken) })).status());

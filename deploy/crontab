@@ -1,10 +1,42 @@
 # Samana ERP - notification scheduler crontab (installed by the `scheduler` Docker service)
 # cron uses a minimal PATH; make sure python (and system tools) resolve.
 PATH=/usr/local/bin:/usr/bin:/bin
-# Run the installment reminders + overdue alerts every day at 08:00 server time.
+
+# Output goes to the container's stdout (PID 1), NOT to a file.
+#
+# These lines used to append to /var/log/samana-*.log inside the container.
+# Nothing ever rotated or truncated them: they sat in the container's writable
+# layer, grew without limit, and were invisible to `docker compose logs` and to
+# the json-file size cap in docker-compose.yml — so the one place the output
+# accumulated was the one place nothing was watching it.
+#
+# Writing to /proc/1/fd/1 puts it on the container's stdout instead, where the
+# rotating log driver applies and `docker compose logs scheduler` shows it.
+# NOTE: the times below are the CONTAINER clock, which is UTC — no TZ is set in
+# the Dockerfile or compose file. 08:00 here is 13:00 Asia/Karachi.
+
+# Installment reminders + overdue alerts.
 # Providers are gated by their own ENABLED env vars; when off, sends are recorded skipped.
-0 8 * * * cd /app && python manage.py send_installment_reminders --days=7 --cooldown=6 >> /var/log/samana-reminders.log 2>&1
+0 8 * * * cd /app && python manage.py send_installment_reminders --days=7 --cooldown=6 > /proc/1/fd/1 2>&1
 
 # Retry failed notification logs once a day. The queue itself is drained by the
 # long running `worker` service, not by cron.
-15 2 * * * cd /app && python manage.py retry_failed_notifications --days=2 >> /var/log/samana-retry.log 2>&1
+15 2 * * * cd /app && python manage.py retry_failed_notifications --days=2 > /proc/1/fd/1 2>&1
+
+# Expire lapsed reservations and release their plots back to `available`.
+#
+# Nothing ever did this. `Reservation.expires_at` and the `expired` status both
+# existed, but the only writer of `expired` was the convert action, so a
+# reservation that merely lapsed stayed `active` for ever and its plot stayed
+# `reserved` — inventory permanently locked out of sale. The dev database still
+# had reservations that fell due in August.
+#
+# 01:00 UTC = 06:00 PKT: the released plots are back on the board before the
+# sales day starts, and it is well clear of the 02:15 retry job.
+#
+# Safe to run at any frequency — it is idempotent, and it only releases a plot
+# that is still `reserved` with no other live reservation on it, so a plot that
+# has since been booked or sold is left alone. Run it with --dry-run first on a
+# new environment; against production data most lapsed rows turn out to be the
+# careful case.
+0 1 * * * cd /app && python manage.py expire_reservations > /proc/1/fd/1 2>&1

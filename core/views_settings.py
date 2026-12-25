@@ -148,10 +148,21 @@ def receivables_aging_view(request):
         if balance <= 0:
             continue
 
-        # Days overdue derived from the earliest overdue installment if present.
+        # Days overdue derived from the earliest installment that is actually
+        # past due and not settled.
+        #
+        # This used to filter on ``status='overdue'``. Nothing in the
+        # application ever assigns that status — it is written only by seed
+        # scripts, and every ``refresh_statuses()`` / ``recalculate_paid_amount()``
+        # pass rewrites a row to pending/partial/paid — so the whole report
+        # bucketed every outstanding booking as "current" and showed zero
+        # defaulters while installments sat months past due (finding F10).
+        # Deriving it from ``due_date`` and "not paid" needs no background job
+        # and cannot silently stop working.
         overdue_inst = booking.installment_plan.installments.filter(
-            status='overdue', due_date__lt=today
-        ).order_by('due_date').first() if hasattr(booking, 'installment_plan') else None
+            due_date__lt=today
+        ).exclude(status='paid').order_by('due_date').first() if hasattr(
+            booking, 'installment_plan') else None
 
         if overdue_inst:
             days = (today - overdue_inst.due_date).days

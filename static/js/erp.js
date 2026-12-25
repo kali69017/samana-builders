@@ -118,6 +118,45 @@
         });
 
         // ============================================================
+        // USER MENU (accessible disclosure)
+        // ============================================================
+        // The trigger used to toggle a CSS class inline and nothing else, so
+        // `aria-expanded` never existed and the menu's state was invisible to
+        // assistive tech (FE-A11Y-05). Keeping the attribute next to the class
+        // change is the only way the two cannot drift.
+        function toggleUserMenu(trigger) {
+            const menu = document.getElementById('userMenu');
+            if (!menu) return;
+            const open = menu.classList.toggle('open');
+            trigger.setAttribute('aria-expanded', open ? 'true' : 'false');
+        }
+
+        function closeUserMenu() {
+            const menu = document.getElementById('userMenu');
+            if (!menu || !menu.classList.contains('open')) return;
+            menu.classList.remove('open');
+            const trigger = menu.querySelector('.user-menu-trigger');
+            if (trigger) {
+                trigger.setAttribute('aria-expanded', 'false');
+                trigger.focus();
+            }
+        }
+
+        document.addEventListener('keydown', function(e) {
+            if (e.key === 'Escape') closeUserMenu();
+        });
+
+        document.addEventListener('click', function(e) {
+            const menu = document.getElementById('userMenu');
+            if (menu && menu.classList.contains('open') && !menu.contains(e.target)) {
+                // Click-away: close without stealing focus back.
+                menu.classList.remove('open');
+                const trigger = menu.querySelector('.user-menu-trigger');
+                if (trigger) trigger.setAttribute('aria-expanded', 'false');
+            }
+        });
+
+        // ============================================================
         // TABLE SORTING
         // ============================================================
         document.addEventListener('DOMContentLoaded', function() {
@@ -127,8 +166,24 @@
                     if (header.classList.contains('no-sort')) return;
                     header.style.cursor = 'pointer';
                     header.innerHTML += ' <span class="sort-icon">&#8597;</span>';
+
+                    // A sortable header is a control, so it has to behave like
+                    // one (FE-A11Y-04). It was click-only: not reachable by
+                    // keyboard, and a screen reader announced no sort state, so
+                    // the whole feature was unusable without a mouse.
+                    header.setAttribute('role', 'button');
+                    header.setAttribute('tabindex', '0');
+                    header.setAttribute('aria-sort', 'none');
+
                     header.addEventListener('click', function() {
                         sortTable(table, index, header);
+                    });
+                    header.addEventListener('keydown', function(e) {
+                        // Enter and Space are what `role="button"` promises.
+                        if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') {
+                            e.preventDefault();   // Space would scroll the page
+                            sortTable(table, index, header);
+                        }
                     });
                 });
             });
@@ -140,9 +195,11 @@
             const rows = Array.from(tbody.querySelectorAll('tr'));
             const isAsc = header.classList.contains('sorted-asc');
 
-            // Clear sorting
+            // Clear sorting. `aria-sort` is reset alongside the classes so the
+            // announced state cannot drift from the visible one.
             table.querySelectorAll('thead th').forEach(function(th) {
                 th.classList.remove('sorted', 'sorted-asc', 'sorted-desc');
+                if (th.hasAttribute('aria-sort')) th.setAttribute('aria-sort', 'none');
             });
 
             rows.sort(function(a, b) {
@@ -158,8 +215,10 @@
 
             if (isAsc) {
                 header.classList.add('sorted', 'sorted-desc');
+                header.setAttribute('aria-sort', 'descending');
             } else {
                 header.classList.add('sorted', 'sorted-asc');
+                header.setAttribute('aria-sort', 'ascending');
             }
 
             rows.forEach(function(row) { tbody.appendChild(row); });
@@ -221,7 +280,26 @@
             };
             toast.style.background = colors[type] || colors.info;
             toast.style.color = 'white';
-            toast.innerHTML = '<span>' + message + '</span><button class="close-btn" onclick="this.parentElement.remove()" style="margin-left:auto; background:none; border:none; color:white; cursor:pointer; font-size:18px;">&times;</button>';
+            // Built as DOM nodes, NOT innerHTML. `message` reaches here from
+            // server data (customer names, plot numbers, error text), so
+            // concatenating it into innerHTML is a stored-XSS sink — verified
+            // live-executing an injected `<img onerror>`. `textContent` makes
+            // the payload inert without escaping anything by hand.
+            const label = document.createElement('span');
+            label.textContent = message;
+
+            const close = document.createElement('button');
+            close.type = 'button';
+            close.className = 'close-btn';
+            close.setAttribute('aria-label', 'Dismiss notification');
+            close.textContent = '×';
+            close.style.cssText = 'margin-left:auto; background:none; border:none; color:white; cursor:pointer; font-size:18px;';
+            close.addEventListener('click', function() { toast.remove(); });
+
+            toast.replaceChildren(label, close);
+            // Announce to screen readers without stealing focus.
+            toast.setAttribute('role', type === 'error' ? 'alert' : 'status');
+            toast.setAttribute('aria-live', type === 'error' ? 'assertive' : 'polite');
             container.appendChild(toast);
             setTimeout(function() {
                 toast.classList.add('removing');
@@ -233,27 +311,96 @@
         // CONFIRM DIALOG HELPER
         // ============================================================
         function showConfirm(message, onConfirm) {
+            // Built as DOM nodes rather than innerHTML: `message` carries
+            // server data (a plot number, a customer name) and was previously
+            // concatenated straight in, which is a stored-XSS sink.
+            //
+            // Also carries the dialog semantics it never had — role, aria-modal,
+            // a label, Escape-to-close and a focus trap. Without them a keyboard
+            // or screen-reader user could tab out of a modal asking them to
+            // confirm a destructive action and never find their way back.
+            const lastFocused = document.activeElement;
+
             const overlay = document.createElement('div');
             overlay.className = 'modal-overlay';
-            overlay.innerHTML = '<div class="modal">' +
-                '<div class="modal-icon">⚠️</div>' +
-                '<h3>Confirm Action</h3>' +
-                '<p>' + message + '</p>' +
-                '<div class="modal-actions">' +
-                '<button class="btn btn-danger" id="confirmYes">Yes, Proceed</button>' +
-                '<button class="btn btn-secondary" id="confirmNo">Cancel</button>' +
-                '</div></div>';
+
+            const modal = document.createElement('div');
+            modal.className = 'modal';
+            modal.setAttribute('role', 'dialog');
+            modal.setAttribute('aria-modal', 'true');
+            modal.setAttribute('aria-labelledby', 'confirmTitle');
+            modal.setAttribute('aria-describedby', 'confirmBody');
+
+            const icon = document.createElement('div');
+            icon.className = 'modal-icon';
+            icon.setAttribute('aria-hidden', 'true');
+            icon.textContent = '⚠️';
+
+            const title = document.createElement('h3');
+            title.id = 'confirmTitle';
+            title.textContent = 'Confirm Action';
+
+            const body = document.createElement('p');
+            body.id = 'confirmBody';
+            body.textContent = message;
+
+            const actions = document.createElement('div');
+            actions.className = 'modal-actions';
+
+            const yes = document.createElement('button');
+            yes.type = 'button';
+            yes.className = 'btn btn-danger';
+            yes.id = 'confirmYes';
+            yes.textContent = 'Yes, Proceed';
+
+            const no = document.createElement('button');
+            no.type = 'button';
+            no.className = 'btn btn-secondary';
+            no.id = 'confirmNo';
+            no.textContent = 'Cancel';
+
+            actions.append(yes, no);
+            modal.append(icon, title, body, actions);
+            overlay.appendChild(modal);
             document.body.appendChild(overlay);
-            document.getElementById('confirmYes').addEventListener('click', function() {
-                document.body.removeChild(overlay);
+
+            function close() {
+                document.removeEventListener('keydown', onKeydown, true);
+                if (overlay.parentNode) document.body.removeChild(overlay);
+                if (lastFocused && lastFocused.focus) lastFocused.focus();
+            }
+
+            function onKeydown(e) {
+                if (e.key === 'Escape') {
+                    e.preventDefault();
+                    close();
+                    return;
+                }
+                if (e.key !== 'Tab') return;
+                // Trap focus between the two buttons.
+                const focusable = [yes, no];
+                const first = focusable[0];
+                const last = focusable[focusable.length - 1];
+                if (e.shiftKey && document.activeElement === first) {
+                    e.preventDefault();
+                    last.focus();
+                } else if (!e.shiftKey && document.activeElement === last) {
+                    e.preventDefault();
+                    first.focus();
+                }
+            }
+
+            yes.addEventListener('click', function() {
+                close();
                 if (onConfirm) onConfirm();
             });
-            document.getElementById('confirmNo').addEventListener('click', function() {
-                document.body.removeChild(overlay);
-            });
+            no.addEventListener('click', close);
             overlay.addEventListener('click', function(e) {
-                if (e.target === overlay) document.body.removeChild(overlay);
+                if (e.target === overlay) close();
             });
+            document.addEventListener('keydown', onKeydown, true);
+            // Default to Cancel, so a stray Enter does not confirm a deletion.
+            no.focus();
         }
 
         // ============================================================
@@ -415,3 +562,19 @@ document.addEventListener('DOMContentLoaded', function() {
         body.dataset.collapseWired = '1';
     });
 });
+
+// ============================================================
+// NUMERIC INPUTS: DON'T CHANGE VALUE ON MOUSE WHEEL
+// ============================================================
+// A focused <input type="number"> increments/decrements when the wheel is used
+// over it, which silently corrupts amounts while the user is just scrolling the
+// page. erp.css already hides the spinner arrows; this removes the wheel
+// behaviour too. Blurring (rather than preventDefault) keeps the listener
+// passive so scrolling stays smooth, and also stops the arrow-key increment
+// surprise once the field has lost focus.
+document.addEventListener('wheel', function (e) {
+    var el = document.activeElement;
+    if (el && el.type === 'number' && el === e.target) {
+        el.blur();
+    }
+}, { passive: true });

@@ -103,11 +103,11 @@
                     <select name="installment_template" id="installment_template" class="form-control">
                         <option value="">-- No Template (Manual Setup) --</option>
                         {% for template in plan_templates %}
-                        <option value="{{ template.id }}" data-info="{{ template.total_installments }}|{{ template.frequency }}|{{ template.down_payment_percentage }}">{{ template.name }} ({{ template.total_installments }} {{ template.frequency }})</option>
+                        <option value="{{ template.id }}" data-project="{{ template.project_id }}" data-info="{{ template.total_installments }}|{{ template.get_frequency_display }}|{{ template.down_payment_percentage }}">{{ template.project.name }} &middot; {{ template.name }} ({{ template.total_installments }} {{ template.get_frequency_display }})</option>
                         {% endfor %}
                     </select>
                     <div id="template-info" class="template-info"></div>
-                    <div class="form-hint">Select a template to auto-generate the installment plan for this booking.</div>
+                    <div class="form-hint" id="template-hint">Choose a plot first — only that project&rsquo;s plan templates can be applied.</div>
                 </div>
 
                 <div class="btn-group form-grid-full" style="margin-top:24px; padding-top:20px; border-top:1px solid var(--border);">
@@ -189,6 +189,53 @@ document.addEventListener('DOMContentLoaded', function() {
     plotSelect.addEventListener('change', fillFromPlot);
     // On create (empty total), populate as soon as a plot is pre-selected.
     if (!totalInput.value) fillFromPlot();
+
+    // Plan templates are scoped to a project, and booking_create_view refuses a
+    // template that does not belong to the plot's project. Repopulate the picker
+    // from the plot so an inapplicable option is never offered in the first
+    // place. /api/plan-templates/ already filters by project and to is_active.
+    var templateSelect = document.getElementById('installment_template');
+    var templateHint = document.getElementById('template-hint');
+    var templateInfoBox = document.getElementById('template-info');
+
+    function loadTemplates() {
+        if (!templateSelect) return;
+        var plotId = plotSelect.value;
+        var keep = templateSelect.value;
+        if (!plotId) {
+            templateSelect.innerHTML = '<option value="">-- No Template (Manual Setup) --</option>';
+            if (templateHint) templateHint.textContent =
+                'Choose a plot first — only that project’s plan templates can be applied.';
+            if (templateInfoBox) templateInfoBox.classList.remove('visible');
+            return;
+        }
+        fetch('/api/plan-templates/?plot_id=' + encodeURIComponent(plotId))
+            .then(function (r) { return r.json(); })
+            .then(function (d) {
+                var opts = ['<option value="">-- No Template (Manual Setup) --</option>'];
+                (d.templates || []).forEach(function (t) {
+                    var info = t.total_installments + '|' + t.frequency_display + '|' + t.down_payment_percentage;
+                    opts.push('<option value="' + t.id + '" data-info="' + info + '">' +
+                        t.name + ' (' + t.total_installments + ' ' + t.frequency_display + ')</option>');
+                });
+                templateSelect.innerHTML = opts.join('');
+                // Keep the user's choice if it is still applicable.
+                if (keep) templateSelect.value = keep;
+                if (templateHint) {
+                    var name = d.project ? d.project.name : 'this project';
+                    templateHint.textContent = (d.templates || []).length
+                        ? 'Showing plan templates for ' + name + '.'
+                        : 'No active plan templates for ' + name + '. The schedule can be set up manually afterwards.';
+                }
+                if (templateInfoBox && !templateSelect.value) {
+                    templateInfoBox.classList.remove('visible');
+                }
+            })
+            .catch(function () { /* leave the server-rendered list in place */ });
+    }
+
+    plotSelect.addEventListener('change', loadTemplates);
+    loadTemplates();
 });
 </script>
 {% endblock %}

@@ -18,7 +18,7 @@
                     Dashboard
                 </a>
             </li>
-            {% if user_role != 'project_manager' and user_role != 'contractor' %}
+            {% if can_view_customers %}
             <li>
                 <a href="{% url 'customers' %}" class="nav-link{% if url_name == 'customers' or url_name == 'customer_create' or url_name == 'customer_edit' or url_name == 'customer_detail' or url_name == 'customer_profile_create' %} active{% endif %}">
                     <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></span>
@@ -26,7 +26,7 @@
                 </a>
             </li>
             {% endif %}
-            {% if user_role != 'contractor' %}
+            {% if can_view_properties %}
             <li>
                 <a href="{% url 'properties' %}" class="nav-link{% if url_name == 'properties' or url_name == 'project_create' or url_name == 'project_edit' or url_name == 'plot_create' or url_name == 'plot_edit' or url_name == 'reservation_create' %} active{% endif %}">
                     <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 22V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v18Z"/><path d="M6 12H4a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2"/><path d="M18 9h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2"/><path d="M10 6h4"/><path d="M10 10h4"/><path d="M10 14h4"/><path d="M10 18h4"/></svg></span>
@@ -34,7 +34,7 @@
                 </a>
             </li>
             {% endif %}
-            {% if user_role != 'project_manager' and user_role != 'contractor' %}
+            {% if can_view_bookings %}
             <li>
                 <a href="{% url 'bookings' %}" class="nav-link{% if url_name == 'bookings' or url_name == 'booking_create' or url_name == 'booking_edit' or url_name == 'booking_detail' or url_name == 'booking_transfer' %} active{% endif %}">
                     <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg></span>
@@ -87,22 +87,34 @@
             {% endif %}
         </ul>
 
-        {% if can_view_payments %}
+        {% if can_view_finance_nav %}
         <div class="nav-divider"></div>
         <div class="nav-section">Finance</div>
         <ul class="nav-menu">
+            {% if can_view_installments %}
             <li>
                 <a href="{% url 'installment_plans' %}" class="nav-link{% if url_name == 'installment_plans' or url_name == 'installment_plan_detail' %} active{% endif %}">
                     <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 7.5V6a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h3.5"/><path d="M16 2v4"/><path d="M8 2v4"/><path d="M3 10h5"/><circle cx="17" cy="15" r="5"/><path d="M17 13v2l1.5 1.5"/></svg></span>
                     Installment Plans
                 </a>
             </li>
+            {% endif %}
+            {% if can_view_installments %}
+            <li>
+                <a href="{% url 'plan_templates' %}" class="nav-link{% if url_name == 'plan_templates' or url_name == 'plan_template_create' or url_name == 'plan_template_edit' %} active{% endif %}">
+                    <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 3h16v18l-3-2-3 2-3-2-3 2-4-2z"/><path d="M8 8h8"/><path d="M8 12h5"/></svg></span>
+                    Plan Templates
+                </a>
+            </li>
+            {% endif %}
+            {% if can_view_refunds %}
             <li>
                 <a href="{% url 'refunds' %}" class="nav-link{% if url_name == 'refunds' or url_name == 'refund_create' %} active{% endif %}">
                     <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg></span>
                     Refunds
                 </a>
             </li>
+            {% endif %}
             {% if can_view_reports %}
             <li>
                 <a href="{% url 'receivables_aging' %}" class="nav-link{% if url_name == 'receivables_aging' %} active{% endif %}">
@@ -131,7 +143,7 @@
             </li>
         </ul>
 
-        {% if can_view_expenses %}
+        {% if can_view_ledger_nav %}
         <div class="nav-divider"></div>
         <div class="nav-section">Finance &amp; Accounts</div>
         <ul class="nav-menu">
@@ -141,6 +153,14 @@
                     Ledger
                 </a>
             </li>
+            {% if can_view_ledger %}
+            <li>
+                <a href="{% url 'finance_trial_balance' %}" class="nav-link{% if url_name == 'finance_trial_balance' or url_name == 'finance_trial_balance_export_excel' or url_name == 'finance_trial_balance_export_pdf' %} active{% endif %}">
+                    <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18"/><path d="M5 7h14"/><path d="M5 7l-2 6h6z"/><path d="M19 7l-2 6h6z"/><path d="M8 21h8"/></svg></span>
+                    Trial Balance
+                </a>
+            </li>
+            {% endif %}
             <li>
                 <a href="{% url 'finance_vouchers' %}" class="nav-link{% if url_name == 'finance_vouchers' or url_name == 'finance_voucher_create' or url_name == 'finance_voucher_detail' %} active{% endif %}">
                     <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 3h16v18l-3-2-3 2-3-2-3 2-4-2z"/><path d="M8 8h8"/><path d="M8 12h8"/></svg></span>
@@ -252,6 +272,12 @@
                 <a href="{% url 'hr_my_leave' %}" class="nav-link{% if url_name == 'hr_my_leave' %} active{% endif %}">
                     <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M16 2v4"/><path d="M8 2v4"/><path d="M3 10h18"/><path d="m9 16 2 2 4-4"/></svg></span>
                     My Leave
+                </a>
+            </li>
+            <li>
+                <a href="{% url 'hr_my_payslips' %}" class="nav-link{% if url_name == 'hr_my_payslips' or url_name == 'hr_my_payslip_detail' %} active{% endif %}">
+                    <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2v20l2-1 2 1 2-1 2 1 2-1 2 1 2-1 2 1V2l-2 1-2-1-2 1-2-1-2 1-2-1-2 1Z"/><path d="M8 7h8"/><path d="M8 11h8"/><path d="M8 15h5"/></svg></span>
+                    My Payslips
                 </a>
             </li>
         </ul>

@@ -16,10 +16,36 @@
         <div class="page-header">
             <h1>Plan — {{ plan.booking.booking_id }}</h1>
             <div class="page-actions">
+                <a href="{% url 'installment_add' plan.pk %}" class="btn btn-success btn-sm">+ Add Installment</a>
+                <a href="{% url 'installment_plan_edit' plan.pk %}" class="btn btn-secondary btn-sm">✏️ Edit Plan</a>
+                <form method="post" action="{% url 'installment_plan_regenerate' plan.pk %}" style="display:inline;"
+                      onsubmit="return confirm('Rebuild the schedule from the plan terms? Every current installment is replaced{% if plan.is_manually_edited %}, discarding your manual changes{% endif %}.');">
+                    {% csrf_token %}
+                    {% if plan.is_manually_edited %}<input type="hidden" name="confirm_overwrite" value="1">{% endif %}
+                    <button type="submit" class="btn btn-warning btn-sm">⟳ Regenerate</button>
+                </form>
+                {% if can_delete %}
+                <a href="{% url 'installment_plan_restructure' plan.pk %}" class="btn btn-primary btn-sm">↻ Restructure</a>
+                {% endif %}
+                {% if can_delete %}
+                <a href="{% url 'installment_plan_delete' plan.pk %}" class="btn btn-danger btn-sm">Delete Plan</a>
+                {% endif %}
                 <a href="{% url 'booking_detail' plan.booking.pk %}" class="btn btn-secondary btn-sm">Booking</a>
                 <a href="{% url 'installment_plans' %}" class="btn btn-ghost btn-sm">← All Plans</a>
             </div>
         </div>
+
+        {% if plan.is_manually_edited %}
+        <div class="alert alert-info" style="margin-bottom:16px;">
+            <span>✏️</span>
+            <span>
+                This schedule was <strong>edited by hand</strong>, so automatic
+                recalculation leaves the amounts alone — only each row's paid status is
+                refreshed as payments come in. Regenerate to return it to an automatic
+                schedule.
+            </span>
+        </div>
+        {% endif %}
 
         <div class="detail-grid" style="margin-bottom:24px;">
             <div class="card">
@@ -38,6 +64,50 @@
                 <div class="detail-item"><div class="detail-label">Late Fee / Day</div><div class="detail-value">Rs. {{ plan.late_fee_per_day|floatformat:0 }}</div></div>
             </div>
         </div>
+
+        {% if applicable_templates and remaining_balance > 0 %}
+        <div class="card animate-fade-up" style="margin-bottom:24px;">
+            <div class="card-header">
+                <h3>Apply a Plan Template</h3>
+                <span class="badge badge-info">Rs. {{ remaining_balance|floatformat:0 }} remaining</span>
+            </div>
+            <div class="card-body">
+                <p class="text-muted" style="margin-bottom:12px;">
+                    Rebuilds the <strong>unpaid</strong> part of this schedule on the
+                    template's terms. Settled installments are left exactly as they are,
+                    and no money moves — only the plan changes.
+                </p>
+                <form method="post" action="{% url 'installment_plan_apply_template' plan.pk %}"
+                      onsubmit="return confirm('Rebuild the unpaid installments from this template?');">
+                    {% csrf_token %}
+                    <div class="form-row">
+                        <div class="form-group">
+                            <label class="form-label" for="apply-template">Template</label>
+                            <select name="template" id="apply-template" class="form-control" required>
+                                {% for t in applicable_templates %}
+                                <option value="{{ t.pk }}">{{ t.name }} — {{ t.total_installments }} × {{ t.get_frequency_display }}</option>
+                                {% endfor %}
+                            </select>
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label" for="apply-reason">Reason</label>
+                            <select name="reason" id="apply-reason" class="form-control">
+                                {% for key, label in reschedule_reasons %}
+                                <option value="{{ key }}">{{ label }}</option>
+                                {% endfor %}
+                            </select>
+                        </div>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label" for="apply-notes">What changed and why</label>
+                        <textarea name="notes" id="apply-notes" class="form-control" rows="2" required
+                                  placeholder="Recorded permanently against this plan."></textarea>
+                    </div>
+                    <button type="submit" class="btn btn-primary btn-sm">Apply Template</button>
+                </form>
+            </div>
+        </div>
+        {% endif %}
 
         <div class="card animate-fade-up">
             <div class="card-header"><h3>Installments</h3><span class="badge badge-info">{{ installments|length }} entries</span></div>
@@ -79,16 +149,27 @@
                                         <button type="submit" class="btn btn-success btn-sm">Mark Paid</button>
                                     </form>
                                     {% endif %}
+                                    {% if inst.status != 'paid' %}
                                     <button class="btn btn-secondary btn-sm" onclick="document.getElementById('reschedule-{{ inst.pk }}').style.display='block';">Reschedule</button>
+                                    {% endif %}
+                                    <a href="{% url 'installment_edit' inst.pk %}" class="btn btn-secondary btn-sm">✏️ Edit</a>
+                                    {% if can_delete %}
+                                        {% if inst.verified_paid_total %}
+                                        <span class="badge badge-secondary" title="Rs. {{ inst.verified_paid_total|floatformat:2 }} verified against this installment — reverse or reallocate those payments first.">Paid</span>
+                                        {% else %}
+                                        <a href="{% url 'installment_delete' inst.pk %}" class="btn btn-danger btn-sm">Delete</a>
+                                        {% endif %}
+                                    {% endif %}
                                 </div>
                                 <form id="reschedule-{{ inst.pk }}" method="post" action="{% url 'installment_reschedule' inst.pk %}" style="display:none; margin-top:8px; gap:6px; align-items:center;">
                                     {% csrf_token %}
                                     <input type="date" name="new_due_date" class="form-control" value="{{ inst.due_date|date:'Y-m-d' }}" style="width:auto;">
                                     <select name="reason" class="form-control" style="width:auto;">
-                                        {% for key, label in inst.plan.reschedules.model.REASONS %}
+                                        {% for key, label in reschedule_reasons %}
                                         <option value="{{ key }}">{{ label }}</option>
                                         {% endfor %}
                                     </select>
+                                    <input type="text" name="notes" class="form-control" placeholder="Note (optional)" style="width:auto;">
                                     <button type="submit" class="btn btn-primary btn-sm">Save</button>
                                 </form>
                             </td>
@@ -101,16 +182,27 @@
 
         {% if reschedules %}
         <div class="card animate-fade-up">
-            <div class="card-header"><h3>Reschedule History</h3></div>
+            <div class="card-header"><h3>Schedule Change History</h3></div>
             <div class="table-container">
                 <table>
-                    <thead><tr><th>Original</th><th>New</th><th>Reason</th><th>Approved By</th></tr></thead>
+                    <thead><tr><th>When</th><th>Change</th><th>Original</th><th>New</th><th>Reason</th><th>Note</th><th>By</th></tr></thead>
                     <tbody>
                         {% for r in reschedules %}
                         <tr>
+                            <td>{{ r.rescheduled_at|date:"d M Y H:i" }}</td>
+                            <td>
+                                {% if r.is_plan_level %}
+                                <span class="badge badge-warning" title="{{ r.replaced_snapshot|length }} installment(s) replaced">
+                                    Restructure → {{ r.new_installment_count }} × Rs. {{ r.new_installment_amount|floatformat:0 }}
+                                </span>
+                                {% else %}
+                                <span class="badge badge-secondary">Installment #{{ r.installment.installment_number|default:"—" }}</span>
+                                {% endif %}
+                            </td>
                             <td>{{ r.original_due_date|date:"d M Y" }}</td>
                             <td>{{ r.new_due_date|date:"d M Y" }}</td>
                             <td>{{ r.get_reason_display }}</td>
+                            <td>{{ r.notes|default:"-" }}</td>
                             <td>{{ r.approved_by.username|default:"-" }}</td>
                         </tr>
                         {% endfor %}

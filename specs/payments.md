@@ -349,6 +349,133 @@ API URLs (DRF router, session-auth):
 - **Actual observed defect:** `PaymentViewSet` exposes `verify`/`mark_bounced`/`upload_attachment` only; there is no `reverse` action, so API clients cannot reverse (web-only). Confirm the router does not 500/404 unexpectedly.
 - **Evidence on failure:** unexpected 404/405 vs documented behavior; or an undocumented reverse action present.
 
+### 2026-12 additions — payment amendment and bounced/rejected edit
+
+> `PAY-HP-09..12`, `PAY-EC-15..21` and `PAY-SEC-09..14` cover the two branches of
+> `/payments/<pk>/edit/` shipped in the 2026-12 batch. **One route, two behaviours**, chosen in
+> the view by `payment._has_live_ledger_exposure()`:
+>
+> | Payment state | Branch | Form | Who |
+> |---|---|---|---|
+> | posted and not reversed | **amendment** — reverse, repost, reissue the receipt | `PaymentAmendmentForm` | **super_admin only** |
+> | never posted, or posted then reversed | **ordinary edit** | `PaymentBouncedEditForm` | `admin_or_above` |
+>
+> The distinction to hold onto: the ledger is **append-only**, so a reversal is a *separate*
+> voucher and "has this payment ever posted a receipt voucher?" stays true forever once a
+> payment has been verified. Only *"posted **and not reversed**"* means the payment still moves
+> the books. A bounced payment's receipt voucher and its reversal cancel out, which is precisely
+> why correcting it is ledger-safe and does not need an amendment.
+>
+> Amendment works around the `voucher_source_unique` constraint by keying its two correction
+> vouchers on the `PaymentAmendment` row's own pk (`PaymentAmendmentReversal` /
+> `PaymentAmendmentRepost`), so a payment can be amended **repeatedly**.
+>
+> Extra fixtures: `F-PAY-POSTED` (verified, posted, live receipt), `F-PAY-BOUNCED-CLEAN`
+> (bounced, never posted) and `F-PAY-BOUNCED-REVERSED` (verified → posted → bounced, so its
+> voucher and reversal cancel).
+
+#### PAY-HP-09 — super_admin amends a posted payment's amount
+- **Preconditions:** `F-PAY-POSTED` on a booking with a known `advance_paid`; logged in as `qa_super`. Note the booking's balances, the receipt number and the current voucher count.
+- **Steps:** 1) From `/payments/<pk>/` click **✎ Amend Payment**. 2) Change **amount** in the *"Ledger fields — changing these reverses & reposts"* card. 3) Enter an **amendment_reason** of ≥ 10 characters. 4) Submit and accept the confirm.
+- **Expected result:** Exactly **two** new posted vouchers — a reversal of the *live* amount and a repost of the new one — leaving the ledger balanced. The old receipt is marked superseded and a new receipt is issued with the next number in the `RCP-FY..` sequence. The booking's `advance_paid` and `remaining_balance` are recomputed from the new amount. An **Amendment History** row appears showing `# | When | By | Changed | Reason | Vouchers | Receipt`. The trial balance still balances afterwards.
+- **Evidence on failure:** The reversal posting the *original* rather than the live amount (that was a real bug — it leaves a residue after a second amendment); the ledger unbalanced; the old receipt still active, so two live receipts exist for one payment.
+
+#### PAY-HP-10 — An amendment touching no financial field says so
+- **Preconditions:** `F-PAY-POSTED`; logged in as `qa_super`. Note the voucher count.
+- **Steps:** Amend only descriptive fields — `notes`, `reference_number`, `bank_name` — with a valid reason. Submit.
+- **Expected result:** Saved, with **no new vouchers** and **no new receipt**; the history row is badged **no ledger effect**; the voucher count is unchanged. Only the five `LEDGER_FIELDS` (amount, booking, received_into, payment_date, payment_method) trigger the reverse-and-repost.
+- **Evidence on failure:** Two vouchers posted for a note change — needless ledger churn that makes the audit trail unreadable.
+
+#### PAY-HP-11 — Edit a bounced payment; the ledger is untouched
+- **Preconditions:** `F-PAY-BOUNCED-CLEAN`; logged in as `qa_admin` (role admin, **not** a superuser). Note the voucher count.
+- **Steps:** From the payment detail click **✎ Edit Payment**; change `amount`, `payment_date` and `payment_method`; submit.
+- **Expected result:** Saved as an **ordinary edit** — the info alert reads *"This payment is not posted to the ledger, so this is an ordinary edit — no vouchers are written."*; the voucher count is unchanged; no receipt is issued. Reaching this branch as a role-`admin` is the point: the amendment branch would have refused them.
+- **Evidence on failure:** The immutability guard firing on a bounced payment (the pre-fix behaviour — it used "has it ever posted a receipt?", which stays true forever), or vouchers written.
+
+#### PAY-HP-12 — Return a never-posted payment to Pending Verification
+- **Preconditions:** `F-PAY-BOUNCED-CLEAN` — bounced, never posted; logged in as `qa_admin`.
+- **Steps:** On the edit form tick **Return this payment to Pending Verification**; submit. Then open the payment detail and the booking.
+- **Expected result:** Status is `pending`; `verified_by` and `verified_at` are cleared; the success message ends *"Returned to Pending Verification."*; the booking's `advance_paid` does not include it; and it can now be verified normally through the maker-checker flow.
+- **Evidence on failure:** The payment reading `verified` while contributing nothing to the booking — the exact state this control must not be able to produce.
+
+#### PAY-EC-15 — A short amendment reason is rejected
+- **Preconditions:** `F-PAY-POSTED`; logged in as `qa_super`.
+- **Steps:** Submit the amendment form with `amendment_reason` = `"typo"`, then with whitespace only.
+- **Expected result:** Field error demanding at least 10 characters; **nothing** changes — no vouchers, no receipt, no `PaymentAmendment` row. An amendment with no usable explanation is worse than none.
+- **Evidence on failure:** An amendment recorded with an empty or meaningless reason.
+
+#### PAY-EC-16 — The amended amount recomputes the booking balances
+- **Preconditions:** `F-PAY-POSTED`; note `advance_paid`, `remaining_balance` and the booking status.
+- **Steps:** Amend the amount **upward** so it closes the balance; then amend it **downward** again.
+- **Expected result:** After each amendment `advance_paid` equals the sum of **verified, non-reversed** payments and `remaining_balance = total_amount − advance_paid`, never negative. If the upward amendment closes the balance the booking status follows; the downward one restores it. `payment_progress` agrees.
+- **Evidence on failure:** Balances computed from the original amount; a booking left `completed` after the amount dropped below the total.
+
+#### PAY-EC-17 — The receipt is superseded, not overwritten
+- **Preconditions:** `F-PAY-POSTED` with a known receipt number.
+- **Steps:** Amend a ledger field. Open both the old and the new receipt, and both PDFs.
+- **Expected result:** The old receipt still exists and is flagged superseded (with its timestamp); the new one carries the **next** number in the fiscal-year sequence (`RCP-FY<YY>-<YY>/NNNNN`) and the amended figures; the amount in words matches the new amount. The old PDF remains retrievable — a receipt already in a customer's hands must stay auditable.
+- **Evidence on failure:** The original receipt mutated in place (destroying the record of what the customer was given) or hard-deleted; a duplicate receipt number.
+
+#### PAY-EC-18 — A payment can be amended repeatedly
+- **Preconditions:** PAY-HP-09 has already amended `F-PAY-POSTED` once.
+- **Steps:** Amend the same payment a second time, changing the amount again.
+- **Expected result:** Succeeds. Two `PaymentAmendment` rows exist, both listed in the history and numbered; four correction vouchers in total, all posted and balanced; the second reversal reverses the **first amendment's** amount, not the original. The latest receipt is the only live one.
+- **Evidence on failure:** The second amendment failing on `voucher_source_unique` — the constraint the design works around by keying the correction vouchers on the amendment row's own pk.
+
+#### PAY-EC-19 — Bounce reason and fee persist and display
+- **Preconditions:** `F-PAY-BOUNCED-CLEAN`; logged in as `qa_admin`.
+- **Steps:** Set `bounce_reason` and a positive `bounce_fee`; save; open the payment detail.
+- **Expected result:** Both persist and render on the detail page; the fee is stored as a Decimal (e.g. `500.00`), not a string.
+- **Evidence on failure:** The fee stored as a raw string (it previously needed coercion) and then breaking an arithmetic or template filter downstream.
+
+#### PAY-EC-20 — A negative or non-numeric bounce fee is rejected
+- **Preconditions:** As above.
+- **Steps:** Submit `bounce_fee` = `-100`, then `abc`, then empty.
+- **Expected result:** `-100` → *"Bounce fee cannot be negative."*; `abc` → a field error; empty is accepted as zero. No 500 in any case.
+- **Evidence on failure:** A negative fee stored, which would subtract from what the customer owes.
+
+#### PAY-EC-21 — A posted-then-reversed payment offers no return-to-pending
+- **Preconditions:** `F-PAY-BOUNCED-REVERSED`; logged in as `qa_admin`.
+- **Steps:** Open `/payments/<pk>/edit/`; look for the **Status** card and the checkbox.
+- **Expected result:** The ordinary-edit branch renders (the reversal cancelled the voucher, so there is no live exposure) **but the return-to-pending checkbox and its whole card are absent**, replaced by an explanation. Re-verifying would not re-post — `post_source_voucher` early-returns the existing `('Payment', pk)` voucher — while `booking_net_advances` excludes any payment carrying a posted reversal, so the payment would read `verified` yet add nothing. The remedy is a new payment.
+- **Evidence on failure:** The checkbox present on a once-posted payment.
+
+#### PAY-SEC-09 — A role-admin is refused the amendment branch
+- **Preconditions:** `F-PAY-POSTED`; logged in as `qa_admin` (role `admin`, `is_superuser=False`).
+- **Steps:** From the payment detail look for **✎ Amend Payment**; then GET `/payments/<pk>/edit/` directly; then POST a valid amendment payload.
+- **Expected result:** The button is not rendered; the GET redirects to the payment detail with *"Amending a payment that is currently posted to the ledger is restricted to Super Admin."*; the POST changes nothing — re-check the voucher count and the amount.
+- **Evidence on failure:** A role-admin rewriting a posted payment. Note the actor **must not** be the `admin` superuser: `request_allows` returns True for any `is_superuser` before any role check, so testing with it proves nothing.
+
+#### PAY-SEC-10 — management and accounts are refused the same branch
+- **Preconditions:** `F-PAY-POSTED`; `qa_management`, then `qa_accounts`.
+- **Steps:** For each, GET `/payments/<pk>/edit/` and POST an amendment payload.
+- **Expected result:** `qa_management` and `qa_accounts` are below `admin_or_above` and are refused the route outright, redirecting to `/dashboard/`. Nothing changes.
+- **Evidence on failure:** Either role reaching the form; `accounts` in particular records payments daily and must not be able to rewrite a posted one.
+
+#### PAY-SEC-11 — There is no hidden entry into the amendment form
+- **Preconditions:** `F-PAY-POSTED`; `qa_admin`.
+- **Steps:** Inspect the payment-detail HTML for any disabled-but-present amendment control. Submit the **ordinary-edit** field set against the posted payment. Submit an amendment payload with `amendment_reason` omitted entirely.
+- **Expected result:** No amendment affordance exists in the markup for a non-super_admin; every posted-payment write by a non-super_admin is refused by the five immutability guards (model `save`, queryset `update`, the web form, the DRF serializer, and Django admin's readonly fields) rather than by the template alone.
+- **Evidence on failure:** Any path that mutates a posted payment without creating a `PaymentAmendment` row and its two vouchers — that is a silent divergence between a payment and the ledger.
+
+#### PAY-SEC-12 — Amending a payment on a delivered booking
+- **Preconditions:** A verified, posted payment on a **delivered** booking (revenue recognised, advances released); logged in as `qa_super`. Note delivery is recorded by `Booking.delivery_date` / `delivered_by` and moves the status to **`completed`** — there is no `delivered` status value, so select the fixture on `delivery_date__isnull=False`. The booking must be fully paid before `/bookings/<pk>/deliver/` will accept it.
+- **Steps:** Attempt an amount amendment. Read the trial balance and the booking's revenue/advance position before and after.
+- **Expected result:** **Record the actual behaviour.** Either the amendment is refused with a clear reason, or it is permitted and the delivery postings are adjusted coherently — what must not happen is a reversal/repost pair that leaves recognised revenue and customer advances inconsistent with the payment. Confirm the trial balance still balances and `finance_integrity_check` reports no new issue.
+- **Evidence on failure:** A new integrity-check finding after the amendment, or recognised revenue moving without an explanation. This is the least-explored corner of the amendment design and deserves careful recording either way.
+
+#### PAY-SEC-13 — Injecting return-to-pending on a once-posted payment has no effect
+- **Preconditions:** `F-PAY-BOUNCED-REVERSED`; `qa_admin`.
+- **Steps:** POST the edit form with `return_to_pending=on` injected, even though the field is not rendered.
+- **Expected result:** Refused with *"This payment was posted to the ledger and reversed, so it cannot be re-verified. Record a new payment instead."*, or at minimum ignored — the status stays as it was. The field is popped from the form **and** validated, so the markup is not the only control.
+- **Evidence on failure:** The payment returning to `pending`, from where a verify would produce the phantom-verified state described in PAY-EC-21.
+
+#### PAY-SEC-14 — accounts cannot edit a bounced payment
+- **Preconditions:** `F-PAY-BOUNCED-CLEAN`; logged in as `qa_accounts`, then `qa_sales`.
+- **Steps:** For each, GET `/payments/<pk>/edit/` and POST a changed amount.
+- **Expected result:** Both redirect to `/dashboard/` with a permission message; the payment is unchanged. The route is `admin_or_above` — opening bounced payments for correction did **not** widen who may do it.
+- **Evidence on failure:** `accounts` editing payment amounts; they are the maker in the maker-checker flow and must not also be able to rewrite rejected work.
+
 ## 4. Data isolation rules
 
 - All seeded entities use a timestamped unique suffix (e.g. `QA-PAY-20260913-<hhmmss>`), and money amounts are chosen per-scenario so parallel runs cannot cross-contaminate.
@@ -397,3 +524,26 @@ API URLs (DRF router, session-auth):
 - PAY-API-06 — GET /api/receipts/ read-open (IsAuthenticated)
 - PAY-API-07 — PATCH /api/refunds/{pk} update does not exclude self (serializer bug)
 - PAY-API-08 — No reverse action on PaymentViewSet (reverse is web-only)
+- PAY-HP-09 — super_admin amends a posted payment's amount
+- PAY-HP-10 — An amendment touching no financial field says so
+- PAY-HP-11 — Edit a bounced payment; the ledger is untouched
+- PAY-HP-12 — Return a never-posted payment to Pending Verification
+- PAY-EC-15 — A short amendment reason is rejected
+- PAY-EC-16 — The amended amount recomputes the booking balances
+- PAY-EC-17 — The receipt is superseded, not overwritten
+- PAY-EC-18 — A payment can be amended repeatedly
+- PAY-EC-19 — Bounce reason and fee persist and display
+- PAY-EC-20 — A negative or non-numeric bounce fee is rejected
+- PAY-EC-21 — A posted-then-reversed payment offers no return-to-pending
+- PAY-SEC-09 — A role-admin is refused the amendment branch
+- PAY-SEC-10 — management and accounts are refused the same branch
+- PAY-SEC-11 — There is no hidden entry into the amendment form
+- PAY-SEC-12 — Amending a payment on a delivered booking
+- PAY-SEC-13 — Injecting return-to-pending on a once-posted payment has no effect
+- PAY-SEC-14 — accounts cannot edit a bounced payment
+
+55 scenarios: 12 HP, 21 EC, 14 SEC, 8 API. (38 original + 17 added 2026-12.)
+
+> **Closed legacy sub-namespace:** `tests/browser/payments.browser.spec.ts` uses its own
+> `PAY-BR-{HP,EC,SEC,INT}-NN` titles, which predate this plan and do not follow the
+> `<APP>-<CAT>-<NN>` contract. They are not renumbered and those numbers are not reused.

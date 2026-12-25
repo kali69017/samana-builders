@@ -69,3 +69,31 @@ export async function loginViaApi(request: APIRequestContext, role: RoleName): P
   }
   throw new Error(`Login failed for ${role} after 3 attempts (CSRF race)`);
 }
+
+/**
+ * Give a `page` its own, independent login.
+ *
+ * `test.use({ storageState })` hands the `page` and the `request` fixture each a
+ * COPY of the same `sessionid`, so they share ONE session server-side. Any
+ * data-plane step that re-authenticates, and anything the browser itself does
+ * to that session, is then visible to the other — in this suite the symptom was
+ * a `page.goto()` landing on `/login/?next=...`, or a later `request.get()`
+ * returning 403 "Authentication credentials were not provided". Both read
+ * exactly like application defects. Neither is one.
+ *
+ * Logging the page in through the rendered form gives it a session of its own,
+ * which removes the coupling entirely rather than trying to keep two copies of
+ * one cookie in step. Call this after the API setup and before the first
+ * `page.goto()` that must be authenticated.
+ */
+export async function syncSession(
+  page: Page,
+  _request: APIRequestContext,
+  role: RoleName = 'admin',
+): Promise<void> {
+  // The page arrives already carrying `storageState`, so `/login/` would just
+  // redirect it to its landing page and `loginViaUi` would time out looking for
+  // a Username box that is not there. Drop the inherited cookies first.
+  await page.context().clearCookies();
+  await loginViaUi(page, role);
+}

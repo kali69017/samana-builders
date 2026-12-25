@@ -22,6 +22,9 @@
             <div class="page-actions">
                 <a href="{% url 'project_create' %}" class="btn btn-primary btn-sm">+ Add Project</a>
                 <a href="{% url 'plot_create' %}" class="btn btn-success btn-sm">+ Add Plot</a>
+                {% if can_delete %}
+                <a href="{% url 'plot_import_upload' %}" class="btn btn-secondary btn-sm">⬆ Import Plots (CSV/Excel)</a>
+                {% endif %}
             </div>
         </div>
 

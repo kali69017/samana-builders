@@ -9,6 +9,11 @@ urlpatterns = [
     path('ledger/export/excel/', views.ledger_export_excel_view, name='finance_ledger_export_excel'),
     path('ledger/export/pdf/', views.ledger_export_pdf_view, name='finance_ledger_export_pdf'),
 
+    # Trial balance
+    path('trial-balance/', views.trial_balance_view, name='finance_trial_balance'),
+    path('trial-balance/export/excel/', views.trial_balance_export_excel_view, name='finance_trial_balance_export_excel'),
+    path('trial-balance/export/pdf/', views.trial_balance_export_pdf_view, name='finance_trial_balance_export_pdf'),
+
     # Vouchers (double-entry)
     path('vouchers/', views.vouchers_view, name='finance_vouchers'),
     path('vouchers/create/', views.voucher_create_view, name='finance_voucher_create'),

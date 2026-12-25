@@ -149,18 +149,24 @@ async function createBookingViaApi(
 ): Promise<{ id: number; booking_id: string }> {
   const plotsRes = await request.get('/api/plots/');
   const plots = await plotsRes.json();
+  // Any available plot will do. This used to require `holding_deposit` of 0 so
+  // it could post `advance_paid: '0.00'`, but a zero deposit is no longer
+  // creatable (`properties/serializers.py` requires `0 < deposit <= price`) and
+  // no seeded plot has one — so the candidate list came back empty and every
+  // caller died on "No available plot could be booked". Pay the plot's actual
+  // deposit instead, which is the minimum `BookingCreateSerializer` accepts.
   const candidates = plots.filter(
-    (p: { status: string; holding_deposit: string | null }) =>
-      p.status === 'available' && (p.holding_deposit === '0.00' || p.holding_deposit == null),
+    (p: { status: string }) => p.status === 'available',
   );
   let lastStatus = 0;
+  let lastBody = '';
   for (const plot of candidates) {
     const res = await request.post('/api/bookings/', {
       data: {
         customer: customerId,
         plot: plot.id,
         total_amount: plot.price,
-        advance_paid: '0.00',
+        advance_paid: plot.holding_deposit ?? '0.00',
         source: 'walk_in',
       },
       headers: { 'X-CSRFToken': token },
@@ -173,8 +179,11 @@ async function createBookingViaApi(
       return booking;
     }
     lastStatus = res.status();
+    lastBody = await res.text();
   }
-  throw new Error(`No available plot could be booked (last status ${lastStatus})`);
+  throw new Error(
+    `No available plot could be booked out of ${candidates.length} candidate(s) ` +
+    `(last status ${lastStatus}: ${lastBody})`);
 }
 
 /** Add a nominee via the HTML nominee form (POST with csrfmiddlewaretoken). */
@@ -331,7 +340,7 @@ test.describe('CUS — browser happy path (admin)', () => {
     await expect(page.getByText(newPhone)).toBeVisible();
   });
 
-  test('CUS-HP-07 — clearing nominee name does NOT remove (required field)', async ({
+  test('CUS-HP-07 — clearing nominee name removes the nominee', async ({
     page,
     request,
   }) => {
@@ -344,13 +353,13 @@ test.describe('CUS — browser happy path (admin)', () => {
     await page.locator('#id_nominee_name').fill('');
     await page.getByRole('button', { name: 'Save Nominee' }).click();
 
-    // The template hints "leave Nominee Name blank to remove", but `nominee_name`
-    // is required (customers/models.py:167, no blank=True), so the form re-renders
-    // with a required-field error and the nominee is NOT removed.
-    await expect(page).toHaveURL(new RegExp(`/customers/${cust.id}/nominee/$`));
-    await expect(page.getByText('This field is required')).toBeVisible();
+    // `CustomerNominee.nominee_name` is `blank=True` (customers/models.py:188) and
+    // `customer_nominee_manage_view` (core/views.py:790) deletes the nominee when the
+    // name comes back blank — which is what the template's "leave blank to remove"
+    // hint promises. Matches tests/customers/customers.spec.ts CUS-HP-07.
+    await expect(page).toHaveURL(new RegExp(`/customers/${cust.id}/$`));
     const detail = await request.get(`/customers/${cust.id}/`);
-    expect(await detail.text()).toContain('Sara Khan');
+    expect(await detail.text()).not.toContain('Sara Khan');
   });
 
   test('CUS-HP-08 — create portal login (profile-create)', async ({ page, request }) => {
@@ -422,7 +431,9 @@ test.describe('CUS — browser edge cases (admin)', () => {
     await page.getByRole('button', { name: 'Create Customer' }).click();
 
     await expect(page).toHaveURL(/\/customers\/create\/$/);
-    await expect(page.getByText(/already exists/i)).toBeVisible();
+    // Rendered twice: the base_form.html error summary <li> and the inline
+    // .form-error under the field. Both are the real message; assert the first.
+    await expect(page.getByText(/already exists/i).first()).toBeVisible();
 
     const list = await request.get('/api/customers/', { params: { search: existing.cnic } });
     const rows = await list.json();
@@ -444,7 +455,7 @@ test.describe('CUS — browser edge cases (admin)', () => {
     await page.getByRole('button', { name: 'Create Customer' }).click();
 
     await expect(page).toHaveURL(/\/customers\/create\/$/);
-    await expect(page.getByText(/already exists/i)).toBeVisible();
+    await expect(page.getByText(/already exists/i).first()).toBeVisible();
   });
 
   test('CUS-EC-03 — invalid phone format rejected (form strict)', async ({ page }) => {
@@ -456,7 +467,7 @@ test.describe('CUS — browser edge cases (admin)', () => {
     await page.getByRole('button', { name: 'Create Customer' }).click();
 
     await expect(page).toHaveURL(/\/customers\/create\/$/);
-    await expect(page.getByText(/Phone must be in format/)).toBeVisible();
+    await expect(page.getByText(/Phone must be in format/).first()).toBeVisible();
   });
 
   test('CUS-EC-04 — empty required fields rejected', async ({ page }) => {
@@ -494,7 +505,7 @@ test.describe('CUS — browser edge cases (admin)', () => {
     await page.getByLabel('Phone Number').fill(makePhone());
     await page.getByRole('button', { name: 'Create Customer' }).click();
     await expect(page).toHaveURL(/\/customers\/create\/$/);
-    await expect(page.getByText(/CNIC must be exactly 13 digits/)).toBeVisible();
+    await expect(page.getByText(/CNIC must be exactly 13 digits/).first()).toBeVisible();
 
     // Above boundary — 14 digits are silently sliced to 13 by the client-side
     // JS handler (`this.value.replace(/\D/g,'').slice(0,13)`), so the create
@@ -629,19 +640,19 @@ test.describe('CUS — browser security (IDOR, sales)', () => {
     await expect(page).toHaveURL(/\/dashboard\//);
   });
 
-  test('CUS-SEC-02 — sales user edits any customer', async ({ page, request }) => {
-    // CONFIRMED BUG: docs/qa/findings-confirmed.md F3
+  test('CUS-SEC-02 — sales user cannot edit any customer', async ({ page, request }) => {
+    // FIXED (F3): customer_edit_view is @management_or_above (core/views.py:721), so a
+    // sales user never reaches the form — they are bounced to the dashboard and the
+    // victim's phone is untouched.
     const token = await loginViaApi(request, 'admin');
     const victim = await createCustomerViaApi(request, token);
     createdCustomers.push(victim.id);
     const originalPhone = victim.phone;
-    const tampered = makePhone();
 
     await page.goto(`/customers/${victim.id}/edit/`);
-    await page.getByLabel('Phone Number').fill(tampered);
-    await page.getByRole('button', { name: 'Update Customer' }).click();
+    await expect(page).toHaveURL(/\/dashboard\//);
+    await expect(page.getByLabel('Phone Number')).toHaveCount(0);
 
-    // Correct behaviour: the edit is denied and the victim's phone is unchanged.
     const res = await request.get(`/api/customers/${victim.id}/`);
     expect((await res.json()).phone).toBe(originalPhone);
   });
@@ -665,15 +676,20 @@ test.describe('CUS — browser security (IDOR, portal customer)', () => {
     await expect(page).toHaveURL(/\/portal\//);
   });
 
-  test('CUS-SEC-04 — portal customer downloads any customer PDF', async ({ page, request }) => {
-    // CONFIRMED BUG: docs/qa/findings-confirmed.md F3
+  test('CUS-SEC-04 — portal customer cannot download any customer PDF', async ({
+    page,
+    request,
+  }) => {
+    // FIXED (F3): customer_profile_pdf_view is @management_or_above (core/views.py:2156).
+    // `maxRedirects: 0` is required — otherwise Playwright follows the deny redirect
+    // all the way to /portal/ and the assertion sees that page's 200, not the 302.
     const token = await loginViaApi(request, 'admin');
     const victim = await createCustomerViaApi(request, token);
     createdCustomers.push(victim.id);
 
-    const res = await page.request.get(`/customers/${victim.id}/pdf/`);
-    // Correct behaviour: denied for a non-staff portal customer (not a 200 PDF).
-    expect(res.status()).not.toBe(200);
+    const res = await page.request.get(`/customers/${victim.id}/pdf/`, { maxRedirects: 0 });
+    expect(res.status()).toBe(302);
+    expect(res.headers()['location'] ?? '').toContain('/dashboard/');
     expect(res.headers()['content-type']).not.toContain('application/pdf');
   });
 });

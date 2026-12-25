@@ -1,0 +1,107 @@
+{% extends 'base.html' %}
+{% load static %}
+
+{% block title %}{{ title }} - Samana Builders ERP{% endblock %}
+
+{% block content %}
+<div class="app-layout">
+    <div class="sidebar-overlay" onclick="closeSidebar()"></div>
+    {% include 'includes/sidebar.html' %}
+    <main class="main-content">
+        <div class="page-header">
+            <h1>{{ title }}</h1>
+            <div class="page-actions">
+                <a href="{% url 'installment_plan_detail' plan.pk %}" class="btn btn-secondary">Cancel</a>
+            </div>
+        </div>
+
+        <div class="alert alert-warning" style="margin-bottom:16px;">
+            <span>↻</span>
+            <span>
+                Restructuring replaces the <strong>unpaid</strong> installments with a
+                new schedule covering exactly the remaining
+                <strong>Rs. {{ remaining_balance|floatformat:2 }}</strong>.
+                <strong>No money moves</strong> — installments are a plan for payment,
+                not a record of it, so nothing is posted to or removed from the ledger
+                and the booking's paid total is unchanged.
+            </span>
+        </div>
+
+        <div class="detail-grid" style="margin-bottom:24px;">
+            <div class="card">
+                <div class="detail-item"><div class="detail-label">Booking</div><div class="detail-value">{{ booking.booking_id }} — {{ booking.customer.full_name }}</div></div>
+                <div class="detail-item"><div class="detail-label">Booking Total</div><div class="detail-value">Rs. {{ booking.total_amount|floatformat:0 }}</div></div>
+            </div>
+            <div class="card">
+                <div class="detail-item"><div class="detail-label">Paid So Far</div><div class="detail-value" style="color:var(--accent-green);">Rs. {{ booking.advance_paid|floatformat:0 }}</div></div>
+                <div class="detail-item"><div class="detail-label">To Reschedule</div><div class="detail-value">Rs. {{ remaining_balance|floatformat:0 }}</div></div>
+            </div>
+            <div class="card">
+                <div class="detail-item"><div class="detail-label">Installments Replaced</div><div class="detail-value">{{ replaceable_count }}</div></div>
+                <div class="detail-item"><div class="detail-label">Installments Kept</div><div class="detail-value">{{ settled|length }}</div></div>
+            </div>
+        </div>
+
+        {% if settled %}
+        <div class="card animate-fade-up" style="margin-bottom:24px;">
+            <div class="card-header">
+                <h3>Settled installments — kept</h3>
+                <span class="badge badge-success">{{ settled|length }}</span>
+            </div>
+            <div class="table-container">
+                <table>
+                    <thead><tr><th>#</th><th>Due Date</th><th>Amount</th><th>Verified Paid</th><th>Treatment</th></tr></thead>
+                    <tbody>
+                        {% for inst in settled %}
+                        <tr>
+                            <td>{{ inst.installment_number }}</td>
+                            <td>{{ inst.due_date|date:"d M Y" }}</td>
+                            <td>Rs. {{ inst.amount|floatformat:0 }}</td>
+                            <td>Rs. {{ inst.verified_paid_total|floatformat:0 }}</td>
+                            <td>
+                                {% if inst.status == 'paid' %}
+                                <span class="badge badge-success">Frozen unchanged</span>
+                                {% else %}
+                                <span class="badge badge-warning"
+                                      title="Its unpaid part moves into the new schedule, so the amounts still add up to the booking total.">
+                                    Reduced to Rs. {{ inst.verified_paid_total|floatformat:0 }}
+                                </span>
+                                {% endif %}
+                            </td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+        {% endif %}
+
+        {% include 'includes/form_errors_summary.html' with form=form %}
+
+        <div class="card animate-fade-up">
+            <div class="card-header">
+                <h3>New schedule for the remaining balance</h3>
+                <span class="badge badge-info">Rs. {{ remaining_balance|floatformat:0 }}</span>
+            </div>
+            <form method="post" novalidate class="form-grid" style="padding:20px;">
+                {% csrf_token %}
+                {% for field in form %}
+                <div class="form-group{% if field.name == 'notes' %} form-grid-full{% endif %}">
+                    <label for="{{ field.id_for_label }}">{{ field.label }}</label>
+                    {{ field }}
+                    {% if field.help_text %}<small class="form-hint">{{ field.help_text }}</small>{% endif %}
+                    {% for error in field.errors %}<div class="form-error">{{ error }}</div>{% endfor %}
+                </div>
+                {% endfor %}
+                <div class="form-actions form-grid-full">
+                    <button type="submit" class="btn btn-primary"
+                            onclick="return confirm('Replace the {{ replaceable_count }} unpaid installment(s) with the new schedule? This is recorded permanently.');">
+                        Restructure Schedule
+                    </button>
+                    <a href="{% url 'installment_plan_detail' plan.pk %}" class="btn btn-secondary">Cancel</a>
+                </div>
+            </form>
+        </div>
+    </main>
+</div>
+{% endblock %}

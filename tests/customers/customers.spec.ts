@@ -129,18 +129,24 @@ async function createBookingViaApi(
 ): Promise<{ id: number; booking_id: string }> {
   const plotsRes = await request.get('/api/plots/');
   const plots = await plotsRes.json();
+  // Any available plot will do. This used to require `holding_deposit` of 0 so
+  // it could post `advance_paid: '0.00'`, but a zero deposit is no longer
+  // creatable (`properties/serializers.py` requires `0 < deposit <= price`) and
+  // no seeded plot has one — so the candidate list came back empty and every
+  // caller died on "No available plot could be booked". Pay the plot's actual
+  // deposit instead, which is the minimum `BookingCreateSerializer` accepts.
   const candidates = plots.filter(
-    (p: { status: string; holding_deposit: string | null }) =>
-      p.status === 'available' && (p.holding_deposit === '0.00' || p.holding_deposit == null),
+    (p: { status: string }) => p.status === 'available',
   );
   let lastStatus = 0;
+  let lastBody = '';
   for (const plot of candidates) {
     const res = await request.post('/api/bookings/', {
       data: {
         customer: customerId,
         plot: plot.id,
         total_amount: plot.price,
-        advance_paid: '0.00',
+        advance_paid: plot.holding_deposit ?? '0.00',
         source: 'walk_in',
       },
       headers: { 'X-CSRFToken': token },
@@ -155,8 +161,11 @@ async function createBookingViaApi(
       return booking;
     }
     lastStatus = res.status();
+    lastBody = await res.text();
   }
-  throw new Error(`No available plot could be booked (last status ${lastStatus})`);
+  throw new Error(
+    `No available plot could be booked out of ${candidates.length} candidate(s) ` +
+    `(last status ${lastStatus}: ${lastBody})`);
 }
 
 /**
@@ -411,7 +420,9 @@ test.describe('CUS — Edge cases', () => {
 
     // Form re-renders with a uniqueness error on cnic; no second row is created.
     await expect(page).toHaveURL(/\/customers\/create\/$/);
-    await expect(page.getByText(/already exists/i)).toBeVisible();
+    // Rendered twice: the base_form.html error summary <li> and the inline
+    // .form-error under the field. Both are the real message; assert the first.
+    await expect(page.getByText(/already exists/i).first()).toBeVisible();
 
     const list = await request.get('/api/customers/', { params: { search: existing.cnic } });
     const rows = await list.json();
@@ -434,7 +445,7 @@ test.describe('CUS — Edge cases', () => {
     await page.getByRole('button', { name: 'Create Customer' }).click();
 
     await expect(page).toHaveURL(/\/customers\/create\/$/);
-    await expect(page.getByText(/already exists/i)).toBeVisible();
+    await expect(page.getByText(/already exists/i).first()).toBeVisible();
 
     await deleteCustomerViaApi(request, token, existing.id);
   });
@@ -454,7 +465,7 @@ test.describe('CUS — Edge cases', () => {
     await page.getByLabel('Phone Number').fill(garbagePhone);
     await page.getByRole('button', { name: 'Create Customer' }).click();
     await expect(page).toHaveURL(/\/customers\/create\/$/);
-    await expect(page.getByText(/Phone must be in format/i)).toBeVisible();
+    await expect(page.getByText(/Phone must be in format/i).first()).toBeVisible();
 
     // API: loose serializer accepts it verbatim.
     const { dashed } = makeCnic();
@@ -602,7 +613,7 @@ test.describe('CUS — Edge cases', () => {
     await page.getByRole('button', { name: 'Create Customer' }).click();
 
     await expect(page).toHaveURL(/\/customers\/create\/$/);
-    await expect(page.getByText(/CNIC must be exactly 13 digits/i)).toBeVisible();
+    await expect(page.getByText(/CNIC must be exactly 13 digits/i).first()).toBeVisible();
   });
 });
 

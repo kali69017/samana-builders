@@ -44,6 +44,20 @@
 </head>
 <body>
     <div class="receipt">
+        {% if receipt.is_superseded %}
+        <div style="border:2px solid #b91c1c; background:#fee2e2; color:#7f1d1d;
+                    padding:8px 10px; margin-bottom:10px; font-size:11px; font-weight:bold;
+                    text-align:center;">
+            SUPERSEDED &mdash; this receipt has been withdrawn and replaced by
+            {% if receipt.superseded_by %}{{ receipt.superseded_by.receipt_number }}{% else %}a corrected receipt{% endif %}.
+            It is not valid.
+        </div>
+        {% elif receipt.supersedes %}
+        <div style="border:1px solid #1e40af; background:#dbeafe; color:#1e3a8a;
+                    padding:6px 10px; margin-bottom:10px; font-size:10px; text-align:center;">
+            Amended receipt &mdash; supersedes {{ receipt.supersedes.receipt_number }}.
+        </div>
+        {% endif %}
         <!-- Header: logo + company | OFFICIAL RECEIPT -->
         <table class="hdr-table">
             <tr>

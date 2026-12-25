@@ -126,10 +126,11 @@ check with `DJANGO_DEBUG=True` (else `SECURE_SSL_REDIRECT` 301s every request).
 - **Evidence on failure:** balloon not applied, or `TypeError` from a null `balloon_multiplier`.
 
 #### BOOK-HP-10 — Installment plan auto-generate: due_day clamp
-- **Preconditions:** plan form `due_day` clamp (1–28).
-- **Steps:** attempt `due_day=31` via the web form (expect form rejection), then generate a plan directly with `due_day=31` / `due_day=0` through `auto_generate`.
-- **Expected result:** web form rejects out-of-range `due_day`; `auto_generate` clamps every due date to day 28 (fallback `day=28`) without error.
-- **Evidence on failure:** `ValueError`; due dates with day 31/0.
+- **Preconditions:** `due_day` is bounded 1–28 on the model field, so the web form and the DRF serializer both inherit it.
+- **Steps:** attempt `due_day=31` and `due_day=0` via the web form and via `POST /api/installment-plans/`; then create a plan with `due_day=28`.
+- **Expected result:** every surface rejects out-of-range `due_day` (form error / 400 naming `due_day`); `due_day=28` is accepted and every generated due date falls on day 28.
+- **Evidence on failure:** `ValueError`; a plan stored with day 31/0; due dates that disagree with the stored `due_day`.
+- **Note — this scenario used to contradict `BOOK-EC-09`.** It expected `due_day=31` to be *accepted* and clamped to the 28th, while `BOOK-EC-09` expects **400** on the same request and calls the clamp "inconsistent validation surface". `BOOK-EC-09` is the deliberate ruling and wins: an out-of-range value that is accepted and then silently applied as a *different day* leaves the stored `due_day` disagreeing with the actual installment dates, with no error anywhere (finding F21). The `try/except ValueError` clamp inside `auto_generate` is retained as a fallback for rows written outside the validated surfaces.
 
 #### BOOK-HP-11 — Invoice PDF
 - **Preconditions:** an `accounts` (finance) user and a `sales` user.
@@ -230,6 +231,7 @@ check with `DJANGO_DEBUG=True` (else `SECURE_SSL_REDIRECT` 301s every request).
 - **Expected result (correct):** a fresh, never-reused id.
 - **Actual result (bug):** the suffix parser reads the last row → new booking is `BKG-00009` again (reused id).
 - **Evidence on failure:** new `booking_id` equals the deleted one; audit/history ambiguity.
+- **Status 2026-12-08 — FIXED (finding F26).** All five prefixed generators (`CUS-`, `BKG-`, `PAY-`, `GRP-`, `RCP-`) now allocate through `core.models.IdSequence`, a per-prefix high-water mark (migration `core/0013`), so an identifier is retired the moment it is issued. The counter seeds itself from the highest existing suffix on first use, so live data is honoured and **no data migration was needed**. It also closes a second hole in the old code, which read the *last row* rather than the *highest suffix* and so could duplicate an id with no deletion at all.
 
 #### BOOK-EC-13 — amount_paid understates when verified payments < advance_paid
 - **Preconditions:** a booking with `advance_paid=10000` and a single verified payment of `2000` (partial verification lag).
@@ -237,10 +239,12 @@ check with `DJANGO_DEBUG=True` (else `SECURE_SSL_REDIRECT` 301s every request).
 - **Expected result (correct):** `amount_paid` reflects the true collected total (>= advance).
 - **Actual result (bug):** the `if verified > 0` branch returns the verified sum (`2000`), understating the advance (`10000`).
 - **Evidence on failure:** `amount_paid == 2000` while `advance_paid == 10000`.
+- **Status 2026-12-08 — RESOLVED, and the direction above is wrong.** `amount_paid` does not understate; it **overstates**, because it summed verified payments and ignored refunds while `recalculate_advance_paid` subtracts them (finding **F25**). That matters because its only two readers are the web and API **delivery** gates, which compute `unpaid = total_amount - amount_paid` and require `confirm_unpaid` when positive — so a booking whose money had been refunded could be delivered with no confirmation. The scenario now runs through `POST /api/bookings/<pk>/deliver/` (which reports `unpaid` in its 400 body): collect 10,000, refund 6,000, and assert delivery is refused with a non-zero `unpaid`.
 
 ### SEC — negative & security (auth / authorization / IDOR)
 
 > All four web views below are guarded only by `@login_required` (list `core/views.py:1014`, create `1041`, detail `1176`, edit `1193`). The customer portal user is a real authenticated `User` with no `UserProfile`, so it passes `@login_required` and there is no staff-vs-customer check.
+- **Status 2026-12-07 — UNVERIFIABLE AS WRITTEN.** Same cause as `BOOK-EC-03`: the precondition depends on patching the read-only `advance_paid`. See `docs/qa/findings-confirmed.md`.
 
 #### BOOK-SEC-01 — IDOR: booking list reachable by portal customer (PRIORITY)
 - **Preconditions:** customer portal user (authenticated, role-less) logged in; multiple bookings exist.
@@ -351,6 +355,78 @@ check with `DJANGO_DEBUG=True` (else `SECURE_SSL_REDIRECT` 301s every request).
 - **Actual result (bug):** `payment_summary` casts each money value through `float(...)` (`api_views.py:258–292`) → precision loss on large PKR values.
 - **Evidence on failure:** a returned value differs from the exact Decimal (e.g. `100000.1` vs `100000.10`, or `0.30000000000000004`).
 
+### 2026-12 additions — closed projects are not bookable
+
+> `BOOK-HP-12`, `BOOK-EC-14..16`, `BOOK-SEC-09/10` and `BOOK-API-09` cover the project-status
+> filter shipped in the 2026-12 batch.
+>
+> `Project.BOOKABLE_STATUSES` is `['coming_soon', 'booking_open', 'under_construction']`;
+> `CLOSED_STATUSES` is `['completed', 'inactive']`. The filter is applied in eight places and a
+> scenario exists for each, because a gap in any one of them is independently exploitable:
+> `BookingForm.plot`, `ReservationForm.plot`, `InstallmentPlanTemplateForm.project`, the
+> `booking_create_view` context (projects + plan templates), `BookingCreateSerializer.validate`
+> (POST), `BookingSerializer.validate` (PATCH), `ReservationSerializer.validate`, and
+> `ReservationViewSet.convert`.
+>
+> **Corrected 2026-12-18.** This previously named only `BookingSerializer.validate`, which did
+> **not** carry the check — it was in `BookingCreateSerializer`. That wrong reference is exactly
+> why the PATCH hole went unnoticed: the spec described a test that nothing performed, and
+> `bookings/tests_project_filter.py` imported only the create serializer. The reservation API and
+> the convert action had no check at all. All three are now closed and covered by
+> `ApiClosedProjectHoleTests`.
+>
+> **Note on what is deliberately *not* filtered.** Several surfaces use
+> `Project.objects.exclude(status='inactive')`, which lets Completed through, and that is
+> correct for them: the dashboard project count and the financial-report project list are
+> *reporting* surfaces where completed projects still matter, and the payment form's project
+> dropdown is a client-side filter over the *booking* list — narrowing it would hide bookings in
+> completed projects and make it impossible to record an installment against one.
+>
+> Extra fixture `F-PROJ-CLOSED`: a project moved to `completed` that **still has `available`
+> plots** — the state that makes this filter necessary and that seed data does not produce.
+
+#### BOOK-HP-12 — The booking form offers only bookable projects' plots
+- **Preconditions:** `F-PROJ-CLOSED` plus at least one project in each bookable status; logged in as `qa_sales`.
+- **Steps:** GET `/bookings/create/`; enumerate the options in `select[name="plot"]` and in the project picker.
+- **Expected result:** every plot offered belongs to a project whose status is one of the three bookable ones; no plot of the `completed` or `inactive` project appears, **even though those plots are still `available`**. The plan-template picker is likewise limited to bookable projects.
+- **Evidence on failure:** a closed project's plot selectable — it would produce a booking against inventory that is no longer for sale, with no later check to catch it.
+
+#### BOOK-EC-14 — Closing a project removes its plots from the picker
+- **Preconditions:** a bookable project with an available plot; logged in as `admin` in one tab and `qa_sales` in another.
+- **Steps:** Confirm the plot is offered on `/bookings/create/`. Change the project's status to `completed`. Reload the booking form.
+- **Expected result:** the plot is gone from the picker on reload. No restart or cache clear is needed — the queryset is evaluated per request.
+- **Evidence on failure:** the option persisting, indicating a cached or module-level queryset.
+
+#### BOOK-EC-15 — Editing an existing booking keeps its own plot selectable
+- **Preconditions:** a booking on a project that has **since** become `completed`.
+- **Steps:** GET `/bookings/<pk>/edit/`; inspect `select[name="plot"]`; change an unrelated field (e.g. notes) and submit.
+- **Expected result:** the booking's **own** plot is still present and selected, and the save succeeds. `BookingForm.plot` deliberately re-admits the current booking's plot via a second `Q` branch; without it, a project closing would make every existing booking on it unsavable. No *other* closed-project plot is offered.
+- **Evidence on failure:** the form refusing to save with *"plot is not one of the available choices"* — a project reaching completion would then freeze its own bookings.
+
+#### BOOK-EC-16 — The reservation form and the template form apply the same rule
+- **Preconditions:** `F-PROJ-CLOSED`; an existing plan template on that closed project.
+- **Steps:** (a) Open the reservation form and enumerate `select[name="plot"]`. (b) Open `/installment-plan-templates/create/` and enumerate `select[name="project"]`. (c) Open the **edit** form of the template that belongs to the closed project.
+- **Expected result:** (a) and (b) exclude the closed project. (c) **includes** it — the edit form re-admits the instance's current project, so closing a project does not make its existing templates unsavable. Note the reservation form has **no** such re-admit branch, which is correct: a reservation is always new.
+- **Evidence on failure:** a reservation taken on closed inventory; or a template becoming permanently unsavable once its project completes.
+
+#### BOOK-SEC-09 — Posting a closed-project plot pk is refused
+- **Preconditions:** `F-PROJ-CLOSED`; note one of its available plots' pk; logged in as `qa_sales`.
+- **Steps:** On `/bookings/create/` inject that pk as the `plot` value (the picker no longer offers it) and submit an otherwise valid booking.
+- **Expected result:** the form re-renders with an error on `plot`; **no booking is created**; the plot's status is still `available` (it must not have been flipped to `booked` before validation ran).
+- **Evidence on failure:** the booking created. The picker alone is not a control — a pk is trivially guessable, and this is the path an out-of-date browser tab takes naturally.
+
+#### BOOK-SEC-10 — DISCREPANCY: `/bookings/create/` has no role gate
+- **Preconditions:** `qa_pm` (project_manager), `qa_contractor`, `qa_staff` and `qa_customer`.
+- **Steps:** For each identity GET `/bookings/create/`. Compare with `/bookings/<pk>/` (which is `management_or_above`) and with `/bookings/`.
+- **Expected result:** **record what happens.** `booking_create_view` carries only `@login_required` (plus `@transaction.atomic` and `@never_cache`) — no role decorator — so every authenticated account is expected to reach the form, including a portal customer and the two view-only roles, even though they cannot open a booking's detail page afterwards. Note for each identity whether the form merely renders or a **submission actually succeeds**; a portal customer creating a booking against any plot would be the serious case.
+- **Evidence on failure:** — this scenario *is* the finding. Record the roles that reach the form, whether a POST succeeds, and contrast with the sibling views' decorators.
+
+#### BOOK-API-09 — The serializer refuses a closed-project plot
+- **Preconditions:** `F-PROJ-CLOSED`; authenticated as `admin` with a CSRF token.
+- **Steps:** `POST /api/bookings/` with a valid payload whose `plot` is one of the closed project's available plots.
+- **Expected result:** **400**, with an error on `plot` reading *"Project <name> is <Status> and is closed for new bookings."* No booking row; the plot still `available`.
+- **Evidence on failure:** 201. The API is the path that bypasses the form queryset entirely, so this is the only guard on that route.
+
 ## 4. Data isolation rules
 
 - **Never assume IDs reset.** `booking_id`/`group_id`/`payment_id`/`receipt_number` are parsed from the last row's numeric suffix (not DB sequences). Use unique `plot_number` (unique per project), timestamped customer phone/cnic/email, and timestamped names; assert `booking_id` **format** (`^BKG-\d{5}$`), not exact values.
@@ -400,3 +476,15 @@ check with `DJANGO_DEBUG=True` (else `SECURE_SSL_REDIRECT` 301s every request).
 - BOOK-API-06 — GET /api/bookings/ read-open
 - BOOK-API-07 — PATCH /api/bookings/{id}/ guard gap
 - BOOK-API-08 — GET /api/bookings/{id}/payment_summary/ float precision
+- BOOK-HP-12 — The booking form offers only bookable projects' plots
+- BOOK-EC-14 — Closing a project removes its plots from the picker
+- BOOK-EC-15 — Editing an existing booking keeps its own plot selectable
+- BOOK-EC-16 — The reservation form and the template form apply the same rule
+- BOOK-SEC-09 — Posting a closed-project plot pk is refused
+- BOOK-SEC-10 — DISCREPANCY: /bookings/create/ has no role gate
+- BOOK-API-09 — The serializer refuses a closed-project plot
+
+47 scenarios: 12 HP, 16 EC, 10 SEC, 9 API. (40 original + 7 added 2026-12.)
+
+> The installment-plan picker on `/bookings/create/` is specced in `specs/installments.md`
+> (`INST-HP-06/07`, `INST-EC-06..08`, `INST-SEC-05..07`), not here.

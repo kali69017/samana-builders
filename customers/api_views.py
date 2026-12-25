@@ -14,14 +14,16 @@ from .serializers import (
 
 class IsAdminOrSuperAdmin(permissions.BasePermission):
     """Read + write: super_admin/admin only (PII-heavy master data, finding F3)."""
+
+    ROLES = ('super_admin', 'admin')
+
     def has_permission(self, request, view):
         if not request.user or not request.user.is_authenticated:
             return False
-        if request.user.is_superuser:
-            return True
-        if hasattr(request.user, 'profile'):
-            return request.user.profile.role in ['super_admin', 'admin']
-        return False
+        from core.permissions import api_write_allows, user_role_allows
+        if request.method in permissions.SAFE_METHODS:
+            return user_role_allows(request, self.ROLES)
+        return api_write_allows(request, view, self.ROLES)
 
 
 class CustomerViewSet(viewsets.ModelViewSet):

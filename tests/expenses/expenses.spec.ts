@@ -15,13 +15,28 @@
  *
  * The dev server must be running on http://127.0.0.1:8000 with DJANGO_DEBUG=True.
  */
-import { test, expect, Page, APIRequestContext } from '@playwright/test';
+import { test, expect, Page, APIRequestContext, Browser } from '@playwright/test';
 import { ledgerRowsFor } from '../helpers/ledger';
+import { loginViaApi, RoleName } from '../helpers/auth';
 
-const ADMIN_SS = 'tests/.auth/admin.json';
-const ACCOUNTS_SS = 'tests/.auth/accounts.json';
-const SALES_SS = 'tests/.auth/sales.json';
-const BASE_URL = 'http://127.0.0.1:8000';
+/**
+ * Auth: every describe logs its page in FRESH (HEALING.md Pattern 6) instead of
+ * `test.use({ storageState })`. The saved states live in one shared directory
+ * that each isolated Playwright instance overwrites with a session minted
+ * against ITS OWN server and database, so a storageState page is frequently
+ * logged out - which presents as a missing form control, not as an auth error.
+ *
+ * The hard-coded `127.0.0.1:8000` base URL was removed for the same reason: the
+ * three `newContext()` scenarios below drove the default port rather than the
+ * port this config points at, creating their fixtures in another database.
+ */
+
+/** A browser context with its own fresh login for `role`. */
+async function contextFor(browser: Browser, baseURL: string | undefined, role: RoleName) {
+  const ctx = await browser.newContext({ baseURL, storageState: { cookies: [], origins: [] } });
+  await loginViaApi(ctx.request, role);
+  return ctx;
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
@@ -54,6 +69,17 @@ async function createProject(
       location: 'QA',
       total_plots: 0,
       status: opts.status ?? 'booking_open',
+      // A project needs at least one phase unless its status is `coming_soon`
+      // (properties/serializers.py: "A project must have at least one phase
+      // unless its status is Coming Soon"). These fixtures predate that rule,
+      // which is why every one of them got a 400. The phase mirrors the
+      // project's status so a Completed/Inactive project never carries a
+      // Booking Open phase, which is separately refused. `total_plots` is
+      // derived from the phase sum, so the project-level value is ignored.
+      phases: [{
+        name: 'P1', phase_number: 1, total_plots: 200,
+        status: opts.status ?? 'booking_open', price_per_marla: '100',
+      }],
     },
     headers: { 'X-CSRFToken': token },
   });
@@ -74,13 +100,50 @@ type ExpenseOpts = {
 };
 
 /** Create an expense via the Django form (urlencoded or multipart), returning its pk. */
+/**
+ * Resolve the account heads `ExpenseForm` requires.
+ *
+ * The form's fields are `['project', 'expense_account', 'paid_from', ...,
+ * 'payment_method', ...]`, but this fixture only ever posted project /
+ * description / amount / type / paid_to / date. `finance.accounting`
+ * then refused it with "Select an expense account." — a **non-field** error, so
+ * the only visible symptom was a 200 where a 302 was expected. The fixture
+ * predates those fields; the app is right.
+ *
+ * Resolved from the live chart of accounts rather than hard-coded ids, which
+ * differ per database: the expense account must be a non-root head under `5`
+ * (`validate_expense_account`), and `paid_from` must be flagged `cash` or
+ * `bank` to match `payment_method` (`validate_cash_bank_account`).
+ */
+let cachedHeads: { expense: number; cash: number } | null = null;
+async function expenseAccountHeads(
+  ctx: APIRequestContext,
+): Promise<{ expense: number; cash: number }> {
+  if (cachedHeads) return cachedHeads;
+  const res = await ctx.get('/api/account-heads/');
+  const heads = (await res.json()) as Array<{
+    id: number; code: string; account_kind: string | null; is_active: boolean;
+  }>;
+  const expense = heads.find(
+    (h) => h.code.startsWith('5.') && h.code.split('.').length >= 3 && h.is_active);
+  const cash = heads.find((h) => h.account_kind === 'cash' && h.is_active);
+  expect(expense, 'an expense account head under 5 must exist').toBeTruthy();
+  expect(cash, 'a cash account head must exist').toBeTruthy();
+  cachedHeads = { expense: expense!.id, cash: cash!.id };
+  return cachedHeads;
+}
+
 async function createExpense(
   ctx: APIRequestContext,
   token: string,
   opts: ExpenseOpts,
 ): Promise<number> {
+  const heads = await expenseAccountHeads(ctx);
   const fields: Record<string, string> = {
     project: String(opts.projectId),
+    expense_account: String(heads.expense),
+    paid_from: String(heads.cash),
+    payment_method: 'cash',
     description: opts.description,
     amount: opts.amount,
     expense_type: opts.expenseType ?? 'internal',
@@ -99,7 +162,10 @@ async function createExpense(
         headers: { 'X-CSRFToken': token },
         maxRedirects: 0,
       });
-  expect(res.status(), `create expense ${opts.description}`).toBe(302);
+  expect(
+    res.status(),
+    `create expense ${opts.description}: ${(await res.text()).slice(0, 400)}`,
+  ).toBe(302);
   return findExpensePk(ctx, opts.description);
 }
 
@@ -168,7 +234,17 @@ test.afterEach(async ({ page }) => {
   for (const id of createdProjectIds.splice(0)) {
     try {
       const t = (await page.context().cookies()).find((c) => c.name === 'csrftoken')?.value;
-      await page.request.delete(`/api/projects/${id}/`, { headers: t ? { 'X-CSRFToken': t } : {} });
+      // Children first (PROP-SEC-07): a project with plots is now refused.
+      const h = t ? { 'X-CSRFToken': t } : {};
+      const plots = await (await page.request.get(`/api/plots/?project=${id}`)).json();
+      for (const plot of Array.isArray(plots) ? plots : []) {
+        const bks = await (await page.request.get(`/api/bookings/?plot=${plot.id}`)).json();
+        for (const bk of Array.isArray(bks) ? bks : []) {
+          await page.request.delete(`/api/bookings/${bk.id}/`, { headers: h });
+        }
+        await page.request.delete(`/api/plots/${plot.id}/`, { headers: h });
+      }
+      await page.request.delete(`/api/projects/${id}/`, { headers: h });
     } catch {
       /* already gone */
     }
@@ -180,7 +256,7 @@ test.afterEach(async ({ page }) => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 test.describe('EXP — happy path (HP)', () => {
-  test.use({ storageState: ADMIN_SS });
+  test.beforeEach(async ({ page }) => { await loginViaApi(page.request, 'admin'); });
 
   test('EXP-HP-01 — Create expense lands as pending', async ({ page }) => {
     const token = await csrf(page);
@@ -194,6 +270,13 @@ test.describe('EXP — happy path (HP)', () => {
     await page.getByLabel(/Expense Date/).fill(today());
     await page.getByLabel(/Description/).fill(description);
     await page.getByLabel(/Paid To/).fill('ACME');
+    // ExpenseForm also requires expense_account / paid_from / payment_method;
+    // without them the submit is refused with a non-field error and the page
+    // just re-renders. These selects have no `for` attribute (HEALING.md:27-31).
+    const heads = await expenseAccountHeads(page.request);
+    await page.locator('select[name="payment_method"]').selectOption('cash');
+    await page.locator('select[name="paid_from"]').selectOption(String(heads.cash));
+    await page.locator('select[name="expense_account"]').selectOption(String(heads.expense));
     await page.getByRole('button', { name: 'Add Expense' }).click();
 
     await expect(page).toHaveURL(/\/expenses\/$/);
@@ -256,6 +339,10 @@ test.describe('EXP — happy path (HP)', () => {
     const res = await page.request.post(`/expenses/${eid}/edit/`, {
       form: {
         project: String(pid),
+        // The edit form posts the same required set as create.
+        expense_account: String((await expenseAccountHeads(page.request)).expense),
+        paid_from: String((await expenseAccountHeads(page.request)).cash),
+        payment_method: 'cash',
         description: `EXP-HP-05 ${Date.now()}`,
         amount: '7500.00',
         expense_type: 'internal',
@@ -348,25 +435,25 @@ test.describe('EXP — happy path (HP)', () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 test.describe('EXP — edge cases (EC)', () => {
-  test.use({ storageState: ADMIN_SS });
+  test.beforeEach(async ({ page }) => { await loginViaApi(page.request, 'admin'); });
 
-  test('EXP-EC-01 — approve/reject/mark-paid mutate on GET (no method check)', async ({ page }) => {
-    // Documented defect (F4): the three views have no request.method guard, so a
-    // plain GET performs the mutation. Asserting the ACTUAL (buggy) behaviour.
+  test('EXP-EC-01 — approve/reject/mark-paid refuse GET (F4 fixed)', async ({ page }) => {
+    // STALE as written: F4 (mutation on GET) is FIXED — expenses/views.py:143
+    // stamps @require_POST on all three views, so a GET is 405 and nothing moves.
     const token = await csrf(page);
 
     const a = await newPendingExpense(page, token, 'EXP-EC-01');
-    await page.request.get(`/expenses/${a.eid}/approve/`);
-    expect(await getStatus(page.request, a.eid)).toBe('approved');
-    expect(await ledgerFor(page.request, a.eid)).toHaveLength(1);
+    expect((await page.request.get(`/expenses/${a.eid}/approve/`)).status()).toBe(405);
+    expect(await getStatus(page.request, a.eid)).toBe('pending');
+    expect(await ledgerFor(page.request, a.eid)).toHaveLength(0);
 
     const b = await newPendingExpense(page, token, 'EXP-EC-01');
-    await page.request.get(`/expenses/${b.eid}/reject/`);
-    expect(await getStatus(page.request, b.eid)).toBe('rejected');
+    expect((await page.request.get(`/expenses/${b.eid}/reject/`)).status()).toBe(405);
+    expect(await getStatus(page.request, b.eid)).toBe('pending');
 
     const c = await newPendingExpense(page, token, 'EXP-EC-01');
-    await page.request.get(`/expenses/${c.eid}/mark-paid/`);
-    expect(await getStatus(page.request, c.eid)).toBe('paid');
+    expect((await page.request.get(`/expenses/${c.eid}/mark-paid/`)).status()).toBe(405);
+    expect(await getStatus(page.request, c.eid)).toBe('pending');
   });
 
   test('EXP-EC-02 — approved → rejected is legal but the ledger row is never reversed', async ({ page }) => {
@@ -381,16 +468,23 @@ test.describe('EXP — edge cases (EC)', () => {
     expect(await ledgerFor(page.request, eid)).toHaveLength(1);
   });
 
-  test('EXP-EC-03 — Delete a paid/approved expense (no status guard; ledger survives)', async ({ page }) => {
+  test('EXP-EC-03 — Deleting a ledger-posted expense is refused', async ({ page }) => {
+    // STALE as written: the scenario expected an unguarded delete leaving an
+    // orphaned ledger row. `Expense.delete()` (expenses/models.py:78) now calls
+    // finance.accounting.block_source_delete, which raises; the view catches it,
+    // flashes the error and redirects to the detail page. Record and ledger both
+    // survive, which is the point of an append-only book.
     const token = await csrf(page);
     const { eid, description } = await newPendingExpense(page, token, 'EXP-EC-03', { amount: '5007.00' });
 
     await approve(page.request, token, eid);
-    expect((await deleteExpense(page.request, token, eid)).status()).toBe(302);
+    const res = await deleteExpense(page.request, token, eid);
+    expect(res.status()).toBe(302);
+    expect(res.headers()['location'] ?? '').toContain(`/expenses/${eid}/`);
 
-    // Expense gone, ledger row orphaned (reference_id has no FK).
     const listHtml = await (await page.request.get('/expenses/')).text();
-    expect(listHtml).not.toContain(description);
+    expect(listHtml).toContain(description);
+    expect(await getStatus(page.request, eid)).toBe('approved');
     expect(await ledgerFor(page.request, eid)).toHaveLength(1);
   });
 
@@ -477,9 +571,16 @@ test.describe('EXP — edge cases (EC)', () => {
 
     await reject(page.request, token, eid);
 
+    // ExpenseForm requires expense_account / paid_from / payment_method; without
+    // them the edit is refused with a non-field error and the page re-renders with
+    // a 200 — the same trap the create fixture documents above.
+    const heads = await expenseAccountHeads(page.request);
     const res = await page.request.post(`/expenses/${eid}/edit/`, {
       form: {
         project: String(pid),
+        expense_account: String(heads.expense),
+        paid_from: String(heads.cash),
+        payment_method: 'cash',
         description: `EXP-EC-08 ${Date.now()}`,
         amount: '9000.00',
         expense_type: 'internal',
@@ -588,7 +689,7 @@ test.describe('EXP — edge cases (EC)', () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 test.describe('EXP — security (SEC)', () => {
-  test.use({ storageState: ADMIN_SS });
+  test.beforeEach(async ({ page }) => { await loginViaApi(page.request, 'admin'); });
 
   test('EXP-SEC-01 — CSRF via GET on approve (HIGH)', async ({ page }) => {
     const token = await csrf(page);
@@ -670,7 +771,7 @@ test.describe('EXP — security (SEC)', () => {
     expect(res.status()).toBe(200);
   });
 
-  test('EXP-SEC-06 — Unauthenticated media serving of vendor invoices', async ({ page, playwright }) => {
+  test('EXP-SEC-06 — Unauthenticated media serving of vendor invoices', async ({ page, playwright, baseURL }) => {
     const token = await csrf(page);
     const { id: pid } = await createProject(page.request, token);
     const eid = await createExpense(page.request, token, {
@@ -685,7 +786,7 @@ test.describe('EXP — security (SEC)', () => {
     const mediaUrl = m?.[1];
     expect(mediaUrl).toBeTruthy();
 
-    const anon = await playwright.request.newContext({ baseURL: BASE_URL });
+    const anon = await playwright.request.newContext({ baseURL });
     const res = await anon.get(mediaUrl!, { maxRedirects: 0 });
     await anon.dispose();
 
@@ -736,11 +837,10 @@ test.describe('EXP — security (SEC)', () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 test.describe('EXP — IDOR / maker-checker (SEC-07)', () => {
-  test('EXP-SEC-07 — any finance user can approve another user\'s expense', async ({ browser }) => {
-    // Two pre-authenticated finance users via saved storageState. (Avoiding API
-    // login here — Django's auth.login() rotates sessions, which would invalidate
-    // the storageState sessions of tests running in parallel.)
-    const ctxA = await browser.newContext({ storageState: ADMIN_SS, baseURL: BASE_URL });
+  test('EXP-SEC-07 — any finance user can approve another user\'s expense', async ({ browser, baseURL }) => {
+    // Two finance users, each in its own context with its own fresh login, so
+    // neither can rotate the other's session.
+    const ctxA = await contextFor(browser, baseURL, 'admin');
     const pageA = await ctxA.newPage();
     const tokenA = await csrf(pageA);
     const pid = (await createProject(pageA.request, tokenA)).id;
@@ -751,7 +851,7 @@ test.describe('EXP — IDOR / maker-checker (SEC-07)', () => {
     });
 
     // user B = accounts approves A's expense (no ownership / maker-checker guard).
-    const ctxB = await browser.newContext({ storageState: ACCOUNTS_SS, baseURL: BASE_URL });
+    const ctxB = await contextFor(browser, baseURL, 'accounts');
     const pageB = await ctxB.newPage();
     const tokenB = await csrf(pageB);
     const res = await pageB.request.post(`/expenses/${eid}/approve/`, { headers: { 'X-CSRFToken': tokenB }, maxRedirects: 0 });
@@ -770,9 +870,9 @@ test.describe('EXP — IDOR / maker-checker (SEC-07)', () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 test.describe('EXP — authorization denials (SEC-08)', () => {
-  test.use({ storageState: SALES_SS });
+  test.beforeEach(async ({ page }) => { await loginViaApi(page.request, 'sales'); });
 
-  test('EXP-SEC-08 — non-finance roles and anonymous are denied', async ({ page, browser }) => {
+  test('EXP-SEC-08 — non-finance roles and anonymous are denied', async ({ page, browser, baseURL }) => {
     // The login_required / finance_or_above decorators fire before get_object_or_404,
     // so a non-existent pk exercises the denial without needing a fixture.
     const pk = 999999999;
@@ -795,7 +895,7 @@ test.describe('EXP — authorization denials (SEC-08)', () => {
     }
 
     // anonymous → 302 to /login/ (explicitly clear the inherited storageState).
-    const anonCtx = await browser.newContext({ baseURL: BASE_URL, storageState: { cookies: [], origins: [] } });
+    const anonCtx = await browser.newContext({ baseURL, storageState: { cookies: [], origins: [] } });
     const anonPage = await anonCtx.newPage();
     for (const r of routes) {
       const res = await anonPage.request.get(r, { maxRedirects: 0 });
@@ -811,7 +911,7 @@ test.describe('EXP — authorization denials (SEC-08)', () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 test.describe('EXP — API contract (API)', () => {
-  test.use({ storageState: ADMIN_SS });
+  test.beforeEach(async ({ page }) => { await loginViaApi(page.request, 'admin'); });
 
   test('EXP-API-01 — No DRF endpoint for Expense', async ({ page }) => {
     for (const path of ['/api/expenses/', '/api/expense/', '/api/expenses/1/']) {
@@ -829,17 +929,17 @@ test.describe('EXP — API contract (API)', () => {
       newPendingExpense(page, token, 'EXP-API-02'),
     ]);
 
-    // Route table (name, path, expected status). The three ⚠ routes mutate on GET
-    // (documented defect F4 — see EXP-EC-01 / EXP-SEC-01..03).
+    // Route table (name, path, expected status). The three state-changing routes
+    // are @require_POST, so a GET is 405 — F4 is fixed (see EXP-EC-01 / SEC-01..03).
     const table: Array<{ path: string; status: number }> = [
       { path: '/expenses/', status: 200 },                              // expenses (GET)
       { path: '/expenses/create/', status: 200 },                       // expense_create (GET)
       { path: `/expenses/${fixtures[3].eid}/edit/`, status: 200 },      // expense_edit (GET)
       { path: `/expenses/${fixtures[3].eid}/`, status: 200 },           // expense_detail (GET)
       { path: `/expenses/${fixtures[3].eid}/delete/`, status: 200 },    // expense_delete (GET → confirm)
-      { path: `/expenses/${fixtures[0].eid}/approve/`, status: 302 },   // ⚠ mutates on GET
-      { path: `/expenses/${fixtures[1].eid}/reject/`, status: 302 },    // ⚠ mutates on GET
-      { path: `/expenses/${fixtures[2].eid}/mark-paid/`, status: 302 }, // ⚠ mutates on GET
+      { path: `/expenses/${fixtures[0].eid}/approve/`, status: 405 },   // POST-only
+      { path: `/expenses/${fixtures[1].eid}/reject/`, status: 405 },    // POST-only
+      { path: `/expenses/${fixtures[2].eid}/mark-paid/`, status: 405 }, // POST-only
     ];
 
     for (const { path, status } of table) {

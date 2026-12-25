@@ -1,0 +1,74 @@
+{% extends 'base.html' %}
+{% load static %}
+
+{% block title %}{{ title }} - Samana Builders ERP{% endblock %}
+
+{% block content %}
+<div class="app-layout">
+    <div class="sidebar-overlay" onclick="closeSidebar()"></div>
+    {% include 'includes/sidebar.html' %}
+    <main class="main-content">
+        <div class="page-header">
+            <h1>{{ title }}</h1>
+            <div class="page-actions">
+                {% if plan %}
+                <a href="{% url 'installment_plan_detail' plan.pk %}" class="btn btn-secondary">Cancel</a>
+                {% else %}
+                <a href="{% url 'booking_detail' booking.pk %}" class="btn btn-secondary">Cancel</a>
+                {% endif %}
+            </div>
+        </div>
+
+        <div class="alert alert-info" style="margin-bottom:16px;">
+            <span>ℹ️</span>
+            <span>
+                These are the plan's <strong>terms</strong>.
+                {% if plan %}
+                    Saving them does not rewrite the installments that already exist —
+                    use <strong>Regenerate</strong> on the plan page to rebuild the
+                    schedule from these terms, or edit individual rows directly.
+                {% else %}
+                    Tick <em>Generate installments immediately</em> to build the schedule
+                    from them now; otherwise add the rows by hand afterwards.
+                {% endif %}
+                A hand-edited plan is left alone by automatic recalculation, so your
+                amounts survive subsequent payments.
+            </span>
+        </div>
+
+        {% include 'includes/form_errors_summary.html' with form=form %}
+
+        <div class="card animate-fade-up">
+            <div class="card-header">
+                <h3>{% if booking %}Booking {{ booking.booking_id }}{% else %}Plan terms{% endif %}</h3>
+                {% if booking %}<span class="badge badge-info">Rs. {{ booking.total_amount|floatformat:0 }} total</span>{% endif %}
+            </div>
+            <form method="post" novalidate class="form-grid" style="padding:20px;">
+                {% csrf_token %}
+                {% for field in form %}
+                    {% if field.field.widget.input_type == 'checkbox' %}
+                    <div class="form-group form-grid-full">
+                        <label style="display:flex; align-items:center; gap:8px;">
+                            {{ field }}
+                            <span>{{ field.label }}</span>
+                        </label>
+                        {% if field.help_text %}<small class="form-hint">{{ field.help_text }}</small>{% endif %}
+                        {% for error in field.errors %}<div class="form-error">{{ error }}</div>{% endfor %}
+                    </div>
+                    {% else %}
+                    <div class="form-group">
+                        <label for="{{ field.id_for_label }}">{{ field.label }}</label>
+                        {{ field }}
+                        {% if field.help_text %}<small class="form-hint">{{ field.help_text }}</small>{% endif %}
+                        {% for error in field.errors %}<div class="form-error">{{ error }}</div>{% endfor %}
+                    </div>
+                    {% endif %}
+                {% endfor %}
+                <div class="form-actions form-grid-full">
+                    <button type="submit" class="btn btn-primary">{% if plan %}Update Plan{% else %}Create Plan{% endif %}</button>
+                </div>
+            </form>
+        </div>
+    </main>
+</div>
+{% endblock %}

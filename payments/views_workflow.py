@@ -16,12 +16,24 @@ from datetime import timedelta
 logger = logging.getLogger(__name__)
 
 from core.models import AuditLog
+from decimal import Decimal, InvalidOperation
+
+from django.core.exceptions import ValidationError
+
 from core.permissions import (
     finance_or_above, management_or_above, admin_or_above, role_required,
-    PAYMENT_VERIFIER_ROLES,
+    super_admin_required, PAYMENT_VERIFIER_ROLES,
 )
-from .models import Payment, Refund
-from .forms import RefundForm
+from .amendments import amend_payment
+from .models import Payment, PaymentAmendment, Refund
+from .forms import (
+    PaymentAmendmentForm, PaymentBouncedEditForm, PaymentForm, RefundForm,
+)
+
+
+def _is_super_admin(request):
+    from core.permissions import SUPER_ADMIN, get_user_role
+    return request.user.is_superuser or get_user_role(request) == SUPER_ADMIN
 
 
 def _log(request, action, model, object_id, description):
@@ -44,11 +56,19 @@ def payment_verify_view(request, pk):
             f'Only pending payments can be verified (current status: {payment.get_status_display()}).',
         )
         return redirect('payment_detail', pk=pk)
+    # Maker-checker. The self-verification escape hatch is deliberately
+    # narrower than ``_is_super_admin()``: it needs ``is_superuser`` on the
+    # Django user, NOT merely ``profile.role == 'super_admin'``. Widening it to
+    # the role would let anyone holding that role sign off their own money, and
+    # that is a decision for the business, not a consistency tidy-up. The
+    # message below therefore says exactly what the gate tests — the previous
+    # wording implied any super_admin could self-verify, which is false.
     if payment.created_by_id == request.user.id and not request.user.is_superuser:
         messages.error(
             request,
             'You cannot verify a payment you created. '
-            'Another accounts, admin or super_admin user must verify it.',
+            'Another accounts, admin or super_admin user must verify it. '
+            'Self-verification is reserved for a Django superuser account.',
         )
         return redirect('payment_detail', pk=pk)
 
@@ -110,7 +130,17 @@ def payment_bounce_view(request, pk):
     if request.method == 'POST':
         payment.status = 'bounced'
         payment.bounce_reason = request.POST.get('bounce_reason', '')
-        payment.bounce_fee = request.POST.get('bounce_fee', 0)
+        # Coerce: the raw POST value is a string, and an empty input would
+        # otherwise be assigned straight onto a DecimalField.
+        raw_fee = (request.POST.get('bounce_fee') or '').strip()
+        try:
+            payment.bounce_fee = Decimal(raw_fee) if raw_fee else Decimal('0')
+        except (InvalidOperation, ValueError):
+            messages.error(request, f'"{raw_fee}" is not a valid bounce fee.')
+            return redirect('payment_detail', pk=pk)
+        if payment.bounce_fee < 0:
+            messages.error(request, 'Bounce fee cannot be negative.')
+            return redirect('payment_detail', pk=pk)
         payment.save()
         _log(request, 'reject', 'Payment', payment.payment_id, f'Marked payment {payment.payment_id} as bounced')
         messages.success(request, f'Payment {payment.payment_id} marked as bounced.')
@@ -153,10 +183,21 @@ def refunds_view(request):
     status_filter = request.GET.get('status', '')
     if status_filter:
         refunds = refunds.filter(status=status_filter)
+    search = request.GET.get('search', '')
+    if search:
+        from django.db.models import Q
+        refunds = refunds.filter(
+            Q(booking__booking_id__icontains=search)
+            | Q(booking__customer__first_name__icontains=search)
+            | Q(booking__customer__last_name__icontains=search)
+            | Q(reason__icontains=search)
+            | Q(notes__icontains=search)
+        )
 
     context = {
         'refunds': refunds,
         'status_filter': status_filter,
+        'search': search,
         'status_choices': Refund.STATUS_CHOICES,
         'total_count': Refund.objects.count(),
         'pending_count': Refund.objects.filter(status='pending').count(),
@@ -266,3 +307,105 @@ def refund_process_view(request, pk):
              f'Processed refund of {refund.amount} for booking {refund.booking.booking_id}')
         messages.success(request, 'Refund processed and posted to the ledger.')
     return redirect('refunds')
+
+
+# ─── SUPER-ADMIN PAYMENT AMENDMENT ───────────────────────────────────────────
+@login_required
+@admin_or_above
+@never_cache
+def payment_edit_view(request, pk):
+    """Correct a payment. Two different operations behind one route.
+
+    **Live posting → amendment, super-admin only.** The ledger is reversed and
+    reposted, the receipt superseded and reissued, and the change recorded on a
+    ``PaymentAmendment`` row. Correcting money that is currently on the books is
+    the narrowest privilege in the system.
+
+    **Everything else → an ordinary edit, admin or above.** That covers a
+    payment never verified, and one that was verified and then bounced,
+    rejected or reversed: its receipt voucher and its reversal cancel out, so
+    the ledger is unaffected by the correction. The gate matches the one that
+    can bounce or reject a payment in the first place — whoever can bounce it
+    can correct it.
+    """
+    payment = get_object_or_404(
+        Payment.objects.select_related('booking', 'installment', 'received_into'), pk=pk)
+    live = payment._has_live_ledger_exposure()
+
+    if live and not _is_super_admin(request):
+        messages.error(
+            request,
+            'Amending a payment that is currently posted to the ledger is '
+            'restricted to Super Admin.')
+        return redirect('payment_detail', pk=payment.pk)
+
+    posted = live
+    form_class = PaymentAmendmentForm if posted else PaymentBouncedEditForm
+
+    if request.method == 'POST':
+        form = form_class(request.POST, instance=payment)
+        if form.is_valid():
+            try:
+                if posted:
+                    amendment = amend_payment(
+                        payment_pk=payment.pk,
+                        changes=form.amendment_changes(),
+                        reason=form.cleaned_data['amendment_reason'],
+                        user=request.user,
+                        notify_customer=form.cleaned_data.get('notify_customer', False),
+                    )
+                    _log(request, 'update', 'Payment', payment.payment_id,
+                         f'Amended payment {payment.payment_id} '
+                         f'(amendment #{amendment.sequence}, fields: '
+                         f'{", ".join(amendment.changed_fields)}): {amendment.reason}')
+                    if amendment.ledger_effect:
+                        messages.success(
+                            request,
+                            f'Payment amended. Reversal '
+                            f'{amendment.reversal_voucher.voucher_number} and corrected '
+                            f'posting {amendment.repost_voucher.voucher_number} posted; '
+                            f'receipt reissued as '
+                            f'{amendment.new_receipt.receipt_number}.')
+                    else:
+                        messages.success(
+                            request,
+                            'Payment details updated. No financial field changed, '
+                            'so the ledger was not touched.')
+                else:
+                    reopen = form.cleaned_data.get('return_to_pending')
+                    form.save()
+                    note = ''
+                    if reopen:
+                        # Only offered when the payment never posted — see
+                        # PaymentBouncedEditForm for why.
+                        payment.refresh_from_db()
+                        payment.status = 'pending'
+                        payment.verified_by = None
+                        payment.verified_at = None
+                        payment.save(update_fields=[
+                            'status', 'verified_by', 'verified_at', 'updated_at'])
+                        note = ' Returned to Pending Verification.'
+                    _log(request, 'update', 'Payment', payment.payment_id,
+                         f'Edited {payment.get_status_display().lower()} payment '
+                         f'{payment.payment_id}.{note}')
+                    messages.success(request, f'Payment updated.{note}')
+                return redirect('payment_detail', pk=payment.pk)
+            except ValidationError as exc:
+                for message in getattr(exc, 'messages', [str(exc)]):
+                    form.add_error(None, message)
+    else:
+        form = form_class(instance=payment)
+
+    return render(request, 'payment_edit.html', {
+        'form': form,
+        'payment': payment,
+        'is_amendment': posted,
+        'can_return_to_pending': not payment._posted_receipt_exists(),
+        'was_posted_and_reversed': (
+            payment._posted_receipt_exists() and not live),
+        'booking_delivered': bool(payment.booking.delivery_date),
+        'amendments': payment.amendments.select_related(
+            'reversal_voucher', 'repost_voucher', 'amended_by',
+            'superseded_receipt', 'new_receipt').all(),
+        'ledger_fields': PaymentAmendment.LEDGER_FIELDS,
+    })

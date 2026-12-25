@@ -203,7 +203,12 @@ test.describe('AGT — Edge cases', () => {
     await page.getByRole('button', { name: 'Create' }).click();
 
     await expect(page).toHaveURL(/\/agents\/create\/$/);
-    await expect(page.getByText('Commission rate must be between 0 and 100.')).toBeVisible();
+    // `exact` is required: base_form.html now also renders an error summary
+    // item ("Commission rate: Commission rate must be between 0 and 100."),
+    // so the bare substring matches two elements and trips strict mode.
+    await expect(
+      page.getByText('Commission rate must be between 0 and 100.', { exact: true }),
+    ).toBeVisible();
   });
 
   test('AGT-EC-02 — Negative commission rate rejected', async ({ page }) => {
@@ -213,7 +218,12 @@ test.describe('AGT — Edge cases', () => {
     await page.getByRole('button', { name: 'Create' }).click();
 
     await expect(page).toHaveURL(/\/agents\/create\/$/);
-    await expect(page.getByText('Commission rate must be between 0 and 100.')).toBeVisible();
+    // `exact` is required: base_form.html now also renders an error summary
+    // item ("Commission rate: Commission rate must be between 0 and 100."),
+    // so the bare substring matches two elements and trips strict mode.
+    await expect(
+      page.getByText('Commission rate must be between 0 and 100.', { exact: true }),
+    ).toBeVisible();
   });
 
   test('AGT-EC-03 — Duplicate phone (HTML form diverges from API serializer)', async ({

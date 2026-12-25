@@ -106,11 +106,34 @@ def get_milestone(argv):
     }))
 
 
+def set_plot_status(argv):
+    """Force a plot into a status the API will no longer assign by hand.
+
+    `booked` and `sold` are flow-managed: the booking and payment flows set
+    them, and `change_status` refuses them outright, because being able to
+    assign them manually is exactly what let a sold plot be re-listed as
+    available (PROP-SEC-09).
+
+    Specs that need a plot ALREADY in one of those states — to prove it cannot
+    be dragged back out — therefore cannot use the API to get there. Reaching
+    past it with the ORM is the honest way to build that fixture; driving a full
+    booking-and-payment flow would test the flow, not the guard.
+
+    Deliberately NOT a backdoor the app shares: this lives in `tests/fixtures/`
+    and runs as a separate process against the test database.
+    """
+    plot = Plot.objects.get(pk=int(argv[0]))
+    plot.status = argv[1]
+    plot.save(update_fields=['status'])
+    print(json.dumps({'id': plot.pk, 'status': plot.status}))
+
+
 COMMANDS = {
     'set_charges': set_charges,
     'get_plot': get_plot,
     'plot_financials': plot_financials,
     'get_milestone': get_milestone,
+    'set_plot_status': set_plot_status,
 }
 
 

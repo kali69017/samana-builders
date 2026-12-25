@@ -1,0 +1,63 @@
+{% extends 'base.html' %}
+{% load static %}
+
+{% block title %}{{ title }} - Samana Builders ERP{% endblock %}
+
+{% block content %}
+<div class="app-layout">
+    <div class="sidebar-overlay" onclick="closeSidebar()"></div>
+    {% include 'includes/sidebar.html' %}
+    <main class="main-content">
+        <div class="page-header">
+            <h1>{{ title }}</h1>
+            <div class="page-actions">
+                <a href="{% url 'installment_plan_detail' plan.pk %}" class="btn btn-secondary">Cancel</a>
+            </div>
+        </div>
+
+        {% if installment and installment.verified_paid_total %}
+        <div class="alert alert-warning" style="margin-bottom:16px;">
+            <span>⚠️</span>
+            <span>
+                Rs. {{ installment.verified_paid_total|floatformat:2 }} has already been
+                verified against this installment, so the amount cannot be set below
+                that — the excess would otherwise be stranded.
+            </span>
+        </div>
+        {% endif %}
+
+        <div class="alert alert-info" style="margin-bottom:16px;">
+            <span>ℹ️</span>
+            <span>
+                Installments are not posted to the ledger, so changing the schedule has
+                no accounting effect — the booking's paid total always comes from the
+                payments themselves. Saving marks the plan as hand-edited, after which
+                automatic recalculation leaves your amounts alone.
+            </span>
+        </div>
+
+        {% include 'includes/form_errors_summary.html' with form=form %}
+
+        <div class="card animate-fade-up">
+            <div class="card-header">
+                <h3>Plan for {{ plan.booking.booking_id }}</h3>
+                <span class="badge badge-info">{{ plan.installments.count }} installment{{ plan.installments.count|pluralize }}</span>
+            </div>
+            <form method="post" novalidate class="form-grid" style="padding:20px;">
+                {% csrf_token %}
+                {% for field in form %}
+                <div class="form-group">
+                    <label for="{{ field.id_for_label }}">{{ field.label }}</label>
+                    {{ field }}
+                    {% if field.help_text %}<small class="form-hint">{{ field.help_text }}</small>{% endif %}
+                    {% for error in field.errors %}<div class="form-error">{{ error }}</div>{% endfor %}
+                </div>
+                {% endfor %}
+                <div class="form-actions form-grid-full">
+                    <button type="submit" class="btn btn-primary">{% if installment %}Update Installment{% else %}Add Installment{% endif %}</button>
+                </div>
+            </form>
+        </div>
+    </main>
+</div>
+{% endblock %}

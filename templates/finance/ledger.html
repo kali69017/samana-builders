@@ -13,6 +13,7 @@
             <div class="page-actions">
                 <a href="{% url 'finance_ledger_export_excel' %}{% if request.GET.urlencode %}?{{ request.GET.urlencode }}{% endif %}" class="btn btn-secondary">Export Excel</a>
                 <a href="{% url 'finance_ledger_export_pdf' %}{% if request.GET.urlencode %}?{{ request.GET.urlencode }}{% endif %}" class="btn btn-secondary">Export PDF</a>
+                <button onclick="window.print()" class="btn btn-secondary no-print">🖨️ Print</button>
             </div>
         </div>
 
@@ -28,6 +29,35 @@
                     <input type="date" name="date_from" value="{{ date_from }}" class="form-control">
                     <input type="date" name="date_to" value="{{ date_to }}" class="form-control">
                     <button type="submit" class="btn btn-primary btn-sm" style="height:42px; padding:0 20px; white-space:nowrap;">Filter</button>
+                </div>
+
+                {% comment %}
+                   Column selection sits in the filter form, not behind a modal
+                   on the export button, so the screen shows exactly what the
+                   PDF and Excel downloads will contain — the export links
+                   re-serialise request.GET, so `cols` rides along for free.
+                {% endcomment %}
+                <div style="margin-top:14px; padding-top:14px; border-top:1px solid var(--border);">
+                    <div style="font-size:13px; font-weight:600; margin-bottom:8px;">
+                        Columns
+                        <span style="font-weight:400; color:var(--text-secondary);">
+                            — applies to this page and to both downloads
+                        </span>
+                    </div>
+                    <div style="display:flex; gap:16px; flex-wrap:wrap;">
+                        {% for column in columns %}
+                        <label style="display:flex; align-items:center; gap:6px; font-size:13px;{% if column.required %} color:var(--text-secondary);{% endif %}">
+                            <input type="checkbox" name="cols" value="{{ column.key }}"
+                                   {% if column.selected %}checked{% endif %}
+                                   {% if column.required %}checked disabled{% endif %}>
+                            {{ column.label }}{% if column.required %} <span title="Always included">*</span>{% endif %}
+                        </label>
+                        {% endfor %}
+                    </div>
+                    {% comment %}
+                       Disabled checkboxes are not submitted, so the required
+                       keys are re-added server-side in _selected_ledger_columns.
+                    {% endcomment %}
                 </div>
             </form>
         </div>
@@ -69,22 +99,29 @@
                 <table class="sortable">
                     <thead>
                         <tr>
-                            <th>Date</th><th>Voucher</th><th>Type</th><th>Account</th><th>Contra Account</th><th>Narration</th><th>Debit</th><th>Credit</th>
-                            {% if report.head %}<th>Ledger balance</th>{% endif %}
+                            {% if show.date %}<th>Date</th>{% endif %}
+                            {% if show.voucher_number %}<th>Voucher</th>{% endif %}
+                            {% if show.voucher_type %}<th>Type</th>{% endif %}
+                            {% if show.account %}<th>Account</th>{% endif %}
+                            {% if show.contra_accounts %}<th>Contra Account</th>{% endif %}
+                            {% if show.narration %}<th>Narration</th>{% endif %}
+                            {% if show.debit %}<th>Debit</th>{% endif %}
+                            {% if show.credit %}<th>Credit</th>{% endif %}
+                            {% if report.head and show.balance %}<th>Ledger balance</th>{% endif %}
                         </tr>
                     </thead>
                     <tbody>
                         {% for row in report.rows %}
                         <tr>
-                            <td>{{ row.date|date:"d M Y" }}</td>
-                            <td>{{ row.voucher_number }}</td>
-                            <td>{{ row.voucher_type }}</td>
-                            <td>{{ row.account.code }} - {{ row.account.name }}</td>
-                            <td>{% for contra in row.contra_accounts %}{{ contra.code }} - {{ contra.name }}{% if not forloop.last %}, {% endif %}{% empty %}-{% endfor %}</td>
-                            <td>{{ row.narration|default:"-" }}</td>
-                            <td>Rs. {{ row.debit|floatformat:2 }}</td>
-                            <td>Rs. {{ row.credit|floatformat:2 }}</td>
-                            {% if report.head %}<td style="font-weight:600;">Rs. {{ row.balance|floatformat:2 }}</td>{% endif %}
+                            {% if show.date %}<td>{{ row.date|date:"d M Y" }}</td>{% endif %}
+                            {% if show.voucher_number %}<td>{{ row.voucher_number }}</td>{% endif %}
+                            {% if show.voucher_type %}<td>{{ row.voucher_type }}</td>{% endif %}
+                            {% if show.account %}<td>{{ row.account.code }} - {{ row.account.name }}</td>{% endif %}
+                            {% if show.contra_accounts %}<td>{% for contra in row.contra_accounts %}{{ contra.code }} - {{ contra.name }}{% if not forloop.last %}, {% endif %}{% empty %}-{% endfor %}</td>{% endif %}
+                            {% if show.narration %}<td>{{ row.narration|default:"-" }}</td>{% endif %}
+                            {% if show.debit %}<td>Rs. {{ row.debit|floatformat:2 }}</td>{% endif %}
+                            {% if show.credit %}<td>Rs. {{ row.credit|floatformat:2 }}</td>{% endif %}
+                            {% if report.head and show.balance %}<td style="font-weight:600;">Rs. {{ row.balance|floatformat:2 }}</td>{% endif %}
                         </tr>
                         {% endfor %}
                     </tbody>
