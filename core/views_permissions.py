@@ -179,7 +179,14 @@ def user_permissions_view(request, pk):
         if not group_rows:
             continue
         # Weakest level first, so each area reads as a ladder down the column.
-        group_rows.sort(key=lambda r: (r['rank'], r['name']))
+        #
+        # Within a level, a row that others depend on comes first. Two rows can
+        # share a level and still depend on one another: "See everyone's
+        # notifications" needs "See their own notifications" and both are View,
+        # so plain alphabetical order put the dependent above its prerequisite.
+        prerequisites = {view for view, _ in VIEW_DEPENDENCY.values()}
+        group_rows.sort(key=lambda r: (
+            r['rank'], 0 if r['code'] in prerequisites else 1, r['name']))
         groups.append({
             'name': group,
             'rows': group_rows,

@@ -304,3 +304,18 @@ class RenderedScreenTests(TestCase):
             user=self.target, capability='payments.view', effect=UserPermission.GRANT)
         self.client.post(self.url, {'reset': '1'})
         self.assertFalse(UserPermission.objects.filter(user=self.target).exists())
+
+    def test_a_prerequisite_sorts_above_the_rows_that_need_it(self):
+        """Two rows can share a level and still depend on one another.
+
+        "See everyone's notifications" needs "See their own notifications" and
+        both are View, so alphabetical order alone put the dependent first —
+        which made "turn everything off" impossible from the top down, because
+        the guard kept re-checking the prerequisite.
+        """
+        html = self.body()
+        order = re.findall(r'<tr data-code="([^"]+)"', html)
+        for code, (view_code, _) in VIEW_DEPENDENCY.items():
+            self.assertLess(
+                order.index(view_code), order.index(code),
+                f'{view_code} must be listed above {code}, which depends on it')
