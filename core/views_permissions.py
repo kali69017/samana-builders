@@ -6,6 +6,8 @@ them for one person without inventing a new role. The grid is diffed against
 creates **no row** — the user keeps following the template, and a later role
 change re-inherits everything that was never deviated from.
 """
+import json
+
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.models import User
 from django.contrib import messages
@@ -125,45 +127,89 @@ def user_permissions_view(request, pk):
 
     rows = capability_rows_for(target)
 
-    # Presented module-by-module, each module showing its access levels as
-    # labelled rows (Read / Create / edit / Authorise / Delete). That is what
-    # "module-wise permissions" means to the person using this screen — the
-    # flat list of 60-odd codes it replaced was accurate but unreadable.
-    from .capabilities import LEVEL_ORDER, level_of, module_label, module_of
+    # ── Presentation ────────────────────────────────────────────────────────
+    # The people using this screen are sales staff, accountants and HR staff,
+    # so it speaks their language: plain row names, one access ladder, and no
+    # permission codes. All of that comes from the display tables in
+    # `core.capabilities`; nothing here decides access. The codes still travel
+    # as the checkbox values, because that is what `request.POST` must contain
+    # for the (untouched) save branch above.
+    from .capabilities import (
+        ADMIN_SECTION_NOTE, CAUTIONS, DELETIONS_ARE_AUDIT_LOGGED, DISPLAY,
+        DISPLAY_GROUP_ORDER, LADDER, MAKER_CHECKER_AREAS,
+        PAYMENT_MAKER_CHECKER_NOTE, VIEW_DEPENDENCY, display_for,
+    )
+
+    by_code = {row['code']: row for row in rows}
+    ladder_rank = {level: i for i, level in enumerate(LADDER)}
+
+    prepared = []
+    for row in rows:
+        label, group, level = display_for(row['code'])
+        dependency = VIEW_DEPENDENCY.get(row['code'])
+        caution = CAUTIONS.get(row['code'])
+        view_code = dependency[0] if dependency else ''
+        area = dependency[1] if dependency else ''
+        prepared.append({
+            **row,
+            'name': label,
+            'display_group': group,
+            'level': level,
+            'rank': ladder_rank.get(level, 0),
+            # True when the person could act on an area they cannot see. The
+            # browser keeps this live as switches are toggled; this is the
+            # value for the first paint, which matters for data saved before
+            # the dependency rule existed.
+            'needs_view': bool(
+                view_code and row['effective']
+                and not by_code.get(view_code, {}).get('effective')),
+            'view_code': view_code,
+            'area': area,
+            'caution_kind': caution[0] if caution else '',
+            'caution_text': caution[1] if caution else '',
+            # Only say deletions are logged while they actually are.
+            'caution_logged': bool(
+                caution and caution[0] == 'delete' and DELETIONS_ARE_AUDIT_LOGGED),
+            'changed': bool(row['override']),
+        })
 
     groups = []
-    for group in GROUP_ORDER:
-        group_rows = [row for row in rows if row['group'] == group]
+    for group in DISPLAY_GROUP_ORDER:
+        group_rows = [r for r in prepared if r['display_group'] == group]
         if not group_rows:
             continue
-        modules = {}
-        for row in group_rows:
-            row['level'] = level_of(row['code'])
-            modules.setdefault(module_of(row['code']), []).append(row)
-        module_list = []
-        for module, module_rows in modules.items():
-            module_rows.sort(
-                key=lambda r: (LEVEL_ORDER.index(r['level'])
-                               if r['level'] in LEVEL_ORDER else 99, r['code']))
-            writes = [r for r in module_rows if r['level'] != 'Read']
-            module_list.append({
-                'key': module,
-                'label': module_label(module),
-                'rows': module_rows,
-                # Shown as a badge: "read-only" is derived from the absence of
-                # effective write levels, never granted as a thing in itself.
-                'read_only': (any(r['effective'] for r in module_rows)
-                              and not any(r['effective'] for r in writes)),
-                'has_access': any(r['effective'] for r in module_rows),
-            })
-        module_list.sort(key=lambda m: m['label'])
-        groups.append({'name': group, 'modules': module_list,
-                       'rows': group_rows})
+        # Weakest level first, so each area reads as a ladder down the column.
+        group_rows.sort(key=lambda r: (r['rank'], r['name']))
+        groups.append({
+            'name': group,
+            'rows': group_rows,
+            'is_admin': group == 'Administrator',
+            'note': ADMIN_SECTION_NOTE if group == 'Administrator' else '',
+            'on_count': sum(1 for r in group_rows if r['effective']),
+        })
+
+    # Separation-of-duties pairs the browser must confirm before saving.
+    # Payments are absent on purpose and get a reassurance note instead:
+    # `payment_verify_view` already refuses to let the recorder verify their
+    # own payment, so the usual warning would be untrue there.
+    maker_checker = [
+        {'area': area, 'makers': list(makers), 'checkers': list(checkers)}
+        for area, makers, checkers in MAKER_CHECKER_AREAS
+    ]
 
     return render(request, 'user_permissions.html', {
         'target': target,
+        'target_name': target.get_full_name() or target.username,
         'role_display': target.profile.get_role_display(),
         'groups': groups,
+        'maker_checker_json': json.dumps(maker_checker),
+        'dependency_json': json.dumps(
+            {code: {'view': view, 'area': area}
+             for code, (view, area) in VIEW_DEPENDENCY.items()}),
+        'payment_pair_json': json.dumps({
+            'codes': ['payments.create', 'payments.verify'],
+            'note': PAYMENT_MAKER_CHECKER_NOTE,
+        }),
         'override_count': sum(1 for row in rows if row['override']),
         'granted_count': sum(1 for row in rows if row['override'] == 'grant'),
         'revoked_count': sum(1 for row in rows if row['override'] == 'revoke'),

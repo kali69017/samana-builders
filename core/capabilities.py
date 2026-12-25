@@ -808,3 +808,232 @@ def module_label(module):
         if cap:
             return cap.label
     return module.replace('_', ' ').title()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Presentation layer for the permissions screen.
+#
+# Everything below is for DISPLAY ONLY. It changes no code, no role tuple and
+# no enforcement — `effective_capabilities`, `request_allows` and
+# `api_write_allows` never read any of it. The screen's users are sales staff,
+# accountants and HR staff, so the words they see are theirs; the codes stay
+# the system's.
+#
+# Three deliberate choices:
+#
+# * **The ladder is per-code, not derived from the suffix.** `expenses.manage`
+#   really does delete as well as edit, and `bookings.manage` approves rather
+#   than edits, so deriving the level from `.manage` would understate both.
+# * **Defaults are never hard-coded here.** They come from
+#   `ROLE_DEFAULTS[role of the person being edited]`, so the screen says the
+#   same thing for an accountant as for a sales agent.
+# * **Codes are absent from the screen.** They remain in the audit-log
+#   descriptions, which is the one other place they already surfaced.
+# ─────────────────────────────────────────────────────────────────────────────
+
+#: The single access ladder, weakest first. "Run" is only for backup/restore.
+LADDER = ('None', 'View', 'Create', 'Edit', 'Approve', 'Delete', 'Run')
+
+#: Groups in the order the screen shows them. The old single "Finance" block
+#: was too long to scan, so it is split by what the reader is looking for.
+#: "Administrator" is rendered apart, under its own warning.
+DISPLAY_GROUP_ORDER = (
+    'General',
+    'CRM',
+    'Projects',
+    'Sales',
+    'Finance: Accounts',
+    'Finance: Payments and refunds',
+    'Finance: Expenses and project costs',
+    'Finance: Vouchers',
+    'HR',
+    'AI',
+    'Administrator',
+)
+
+#: Shown at the top of the Administrator section.
+ADMIN_SECTION_NOTE = 'Only the company owner or administrator should have these.'
+
+#: ``code -> (plain label, group, ladder level)``.
+DISPLAY = {
+    # General
+    'dashboard.view': ('See the home dashboard', 'General', 'View'),
+    'profile.view': ('See their own profile', 'General', 'View'),
+    'records.delete': ('Delete records', 'General', 'Delete'),
+
+    # CRM
+    'agents.view': ('See agents', 'CRM', 'View'),
+    'customers.view': ('See customers', 'CRM', 'View'),
+    'customers.manage': ('Add and edit customers', 'CRM', 'Edit'),
+    'leads.view': ('See leads', 'CRM', 'View'),
+    'leads.manage': ('Add, edit and convert leads', 'CRM', 'Edit'),
+
+    # Projects
+    'milestones.view': ('See milestones', 'Projects', 'View'),
+    'properties.view': ('See projects and plots', 'Projects', 'View'),
+    'properties.manage': ('Add, edit and delete projects and plots', 'Projects', 'Edit'),
+
+    # Sales
+    'bookings.view': ('See bookings', 'Sales', 'View'),
+    'bookings.create': ('Open a new booking', 'Sales', 'Create'),
+    'bookings.manage': ('Confirm, cancel, mark as delivered or transfer bookings', 'Sales', 'Approve'),
+    'installments.view': ('See installment plans', 'Sales', 'View'),
+    'installments.manage': ('Add and edit installment plans and their rows', 'Sales', 'Edit'),
+
+    # Finance: Accounts
+    'account_heads.view': ('See the chart of accounts', 'Finance: Accounts', 'View'),
+    'account_heads.manage': ('Add and edit account heads', 'Finance: Accounts', 'Edit'),
+    'ledger.view': ('See the ledger and trial balance', 'Finance: Accounts', 'View'),
+    'reports.view': ('See financial reports', 'Finance: Accounts', 'View'),
+    'project_finance.view': ('See project finance', 'Finance: Accounts', 'View'),
+    'offices.view': ('See offices', 'Finance: Accounts', 'View'),
+    'offices.manage': ('Add and edit offices', 'Finance: Accounts', 'Edit'),
+
+    # Finance: Payments and refunds
+    'payments.view': ('See payments', 'Finance: Payments and refunds', 'View'),
+    'payments.create': ('Record a payment', 'Finance: Payments and refunds', 'Create'),
+    'payments.reject': ('Reject, bounce or reverse a payment', 'Finance: Payments and refunds', 'Approve'),
+    'payments.verify': ('Verify a payment', 'Finance: Payments and refunds', 'Approve'),
+    'receipts.view': ('See receipts and invoices', 'Finance: Payments and refunds', 'View'),
+    'refunds.view': ('See refunds', 'Finance: Payments and refunds', 'View'),
+    'refunds.manage': ('Raise a refund request', 'Finance: Payments and refunds', 'Create'),
+    'refunds.approve': ('Approve a refund', 'Finance: Payments and refunds', 'Approve'),
+    'refunds.process': ('Process (pay out) a refund', 'Finance: Payments and refunds', 'Approve'),
+
+    # Finance: Expenses and project costs
+    'office_expenses.view': ('See company expenses', 'Finance: Expenses and project costs', 'View'),
+    'office_expenses.manage': ('Add and edit company expenses', 'Finance: Expenses and project costs', 'Edit'),
+    'office_expenses.approve': ('Approve and pay company expenses', 'Finance: Expenses and project costs', 'Approve'),
+    'expense_categories.view': ('See expense categories', 'Finance: Expenses and project costs', 'View'),
+    'expense_categories.manage': ('Add, edit and delete expense categories', 'Finance: Expenses and project costs', 'Delete'),
+    'expenses.view': ('See expenses', 'Finance: Expenses and project costs', 'View'),
+    'expenses.manage': ('Add, edit and delete expenses', 'Finance: Expenses and project costs', 'Delete'),
+    'expenses.approve': ('Approve, reject or pay expenses', 'Finance: Expenses and project costs', 'Approve'),
+    'project_costs.view': ('See project costs', 'Finance: Expenses and project costs', 'View'),
+    'project_costs.manage': ('Add and edit project costs', 'Finance: Expenses and project costs', 'Edit'),
+    'project_costs.approve': ('Approve and pay project costs', 'Finance: Expenses and project costs', 'Approve'),
+
+    # Finance: Vouchers
+    'vouchers.view': ('See vouchers', 'Finance: Vouchers', 'View'),
+    'vouchers.manage': ('Create vouchers', 'Finance: Vouchers', 'Create'),
+    'vouchers.post': ('Post or unlock vouchers', 'Finance: Vouchers', 'Approve'),
+    'vouchers.delete': ('Delete vouchers', 'Finance: Vouchers', 'Delete'),
+
+    # HR
+    'employees.view': ('See employees', 'HR', 'View'),
+    'hr.view': ('See HR overview and payroll', 'HR', 'View'),
+    'hr.manage': ('Add and edit HR records', 'HR', 'Edit'),
+    'hr.payroll_pay': ('Pay a payroll run', 'HR', 'Approve'),
+
+    # AI
+    'ai.view': ('Use the AI assistant', 'AI', 'View'),
+    'ai.insights': ('See AI-generated insights', 'AI', 'View'),
+    'ai.hr': ('Use AI tools that read HR data', 'AI', 'View'),
+
+    # Administrator
+    'audit.view': ('See the audit log', 'Administrator', 'View'),
+    'settings.manage': ('Change company settings', 'Administrator', 'Edit'),
+    'backup.run': ('Run a backup or restore', 'Administrator', 'Run'),
+    'notifications.view': ('See their own notifications', 'Administrator', 'View'),
+    'notifications.view_all': ("See everyone's notifications", 'Administrator', 'View'),
+    'users.view': ('See the user list', 'Administrator', 'View'),
+    'users.manage': ('Add, edit and deactivate users', 'Administrator', 'Edit'),
+}
+
+#: ``code -> (the View capability it depends on, the area's plain name)``.
+#: A higher level implies the lower ones for the same area, so ticking any of
+#: these ticks its View partner too.
+#:
+#: `records.delete` is deliberately absent: it spans customers, bookings, plots
+#: and projects, so there is no single area to pair it with.
+VIEW_DEPENDENCY = {
+    'customers.manage': ('customers.view', 'customers'),
+    'leads.manage': ('leads.view', 'leads'),
+    'properties.manage': ('properties.view', 'projects and plots'),
+    'bookings.create': ('bookings.view', 'bookings'),
+    'bookings.manage': ('bookings.view', 'bookings'),
+    'installments.manage': ('installments.view', 'installment plans'),
+    'account_heads.manage': ('account_heads.view', 'the chart of accounts'),
+    'offices.manage': ('offices.view', 'offices'),
+    'payments.create': ('payments.view', 'payments'),
+    'payments.reject': ('payments.view', 'payments'),
+    'payments.verify': ('payments.view', 'payments'),
+    'refunds.manage': ('refunds.view', 'refunds'),
+    'refunds.approve': ('refunds.view', 'refunds'),
+    'refunds.process': ('refunds.view', 'refunds'),
+    'office_expenses.manage': ('office_expenses.view', 'company expenses'),
+    'office_expenses.approve': ('office_expenses.view', 'company expenses'),
+    'expense_categories.manage': ('expense_categories.view', 'expense categories'),
+    'expenses.manage': ('expenses.view', 'expenses'),
+    'expenses.approve': ('expenses.view', 'expenses'),
+    'project_costs.manage': ('project_costs.view', 'project costs'),
+    'project_costs.approve': ('project_costs.view', 'project costs'),
+    'vouchers.manage': ('vouchers.view', 'vouchers'),
+    'vouchers.post': ('vouchers.view', 'vouchers'),
+    'vouchers.delete': ('vouchers.view', 'vouchers'),
+    'hr.manage': ('hr.view', 'HR records'),
+    'hr.payroll_pay': ('hr.view', 'HR records'),
+    'users.manage': ('users.view', 'the user list'),
+    'notifications.view_all': ('notifications.view', 'notifications'),
+}
+
+#: Areas where ONE person holding both the maker and the checker switch is a
+#: real separation-of-duties problem, because nothing in the code prevents it.
+#: ``(area label, maker codes, checker codes)``.
+#:
+#: Payments are deliberately NOT here. `payment_verify_view` already refuses
+#: when ``payment.created_by_id == request.user.id``, so for payments the same
+#: person genuinely cannot do both to the same record — see
+#: ``PAYMENT_MAKER_CHECKER_NOTE``.
+MAKER_CHECKER_AREAS = (
+    ('expenses', ('expenses.manage',), ('expenses.approve',)),
+    ('company expenses', ('office_expenses.manage',), ('office_expenses.approve',)),
+    ('project costs', ('project_costs.manage',), ('project_costs.approve',)),
+    ('refunds', ('refunds.manage',), ('refunds.approve', 'refunds.process')),
+    ('vouchers', ('vouchers.manage',), ('vouchers.post',)),
+)
+
+#: Shown when someone holds both payment switches: reassurance, not a warning.
+PAYMENT_MAKER_CHECKER_NOTE = (
+    'The system already stops someone verifying a payment they recorded '
+    'themselves, so these two together are safe.'
+)
+
+#: Per-switch cautions, keyed by code, rendered beside the switch as
+#: ``(kind, message)``.
+CAUTIONS = {
+    'records.delete': ('delete', 'Deleted items cannot be recovered.'),
+    'expenses.manage': ('delete', 'Deleted items cannot be recovered.'),
+    'expense_categories.manage': ('delete', 'Deleted items cannot be recovered.'),
+    'vouchers.delete': ('delete', 'Deleted items cannot be recovered.'),
+    'refunds.process': ('money', 'This allows moving company money. Only give this to people who handle payments.'),
+    'hr.payroll_pay': ('money', 'This allows moving company money. Only give this to people who handle payments.'),
+    'expenses.approve': ('money', 'This allows moving company money. Only give this to people who handle payments.'),
+    'project_costs.approve': ('money', 'This allows moving company money. Only give this to people who handle payments.'),
+    'office_expenses.approve': ('money', 'This allows moving company money. Only give this to people who handle payments.'),
+    'payments.reject': ('reverse', 'This can undo recorded payments and change balances.'),
+    'ai.hr': ('hr', 'This lets the AI read employee and salary information. Only turn this on for HR staff.'),
+}
+
+#: True only because it was checked: the delete views call
+#: ``AuditLog.objects.create`` (or ``_log(..., 'delete', ...)``) right after
+#: ``.delete()`` for customers, bookings, plots, projects, expenses, leads,
+#: agents, milestones, offices, categories, project costs, vouchers and account
+#: heads. If that ever stops being true, flip this and the delete caution drops
+#: its second line rather than telling users something false.
+DELETIONS_ARE_AUDIT_LOGGED = True
+
+
+def display_for(code):
+    """``(label, group, level)`` for the screen, or a safe fallback.
+
+    A capability added to the registry without a display entry still renders —
+    falling back to its registry label under General at View — rather than
+    vanishing from the screen, which would silently hide a permission.
+    ``core.tests_permission_display`` fails the build in that case, so this is
+    a safety net, not a licence to skip the table.
+    """
+    if code in DISPLAY:
+        return DISPLAY[code]
+    spec = BY_CODE.get(code)
+    return ((spec.label if spec else code), 'General', 'View')

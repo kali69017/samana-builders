@@ -1,7 +1,21 @@
 {% extends 'base.html' %}
 {% load static %}
 
-{% block title %}Permissions — {{ target.username }} - Samana Builders ERP{% endblock %}
+{% comment %}
+Permissions screen, written for sales staff, accountants and HR staff rather
+than for developers.
+
+Three rules this template keeps:
+
+1. No permission codes on screen. They are still the checkbox VALUES, because
+   that is what the save branch reads from request.POST, but they are never
+   rendered as text.
+2. One access ladder everywhere — None, View, Create, Edit, Approve, Delete,
+   Run — supplied per row by core.capabilities.DISPLAY.
+3. Defaults come from the role being edited. Nothing says "Sales".
+{% endcomment %}
+
+{% block title %}Permissions — {{ target_name }} - Samana Builders ERP{% endblock %}
 
 {% block content %}
 <div class="app-layout">
@@ -9,124 +23,378 @@
     {% include 'includes/sidebar.html' %}
     <main class="main-content">
         <div class="page-header">
-            <h1>Permissions — {{ target.get_full_name|default:target.username }}</h1>
+            <h1>Editing permissions for {{ target_name }}, {{ role_display }} role.</h1>
             <div class="page-actions">
                 <a href="{% url 'user_edit' target.pk %}" class="btn btn-secondary">Edit User</a>
-                <a href="{% url 'users' %}" class="btn btn-secondary">Back to Users</a>
             </div>
         </div>
 
         <div class="stats-grid">
-            <div class="stat-card"><div class="stat-icon">👤</div><div class="stat-meta"><div class="stat-value">{{ role_display }}</div><div class="stat-label">Role (supplies the defaults)</div></div></div>
-            <div class="stat-card"><div class="stat-icon">✅</div><div class="stat-meta"><div class="stat-value">{{ effective_count }} / {{ total_count }}</div><div class="stat-label">Capabilities in effect</div></div></div>
-            <div class="stat-card"><div class="stat-icon green">＋</div><div class="stat-meta"><div class="stat-value">{{ granted_count }}</div><div class="stat-label">Extra grants</div></div></div>
-            <div class="stat-card"><div class="stat-icon red">－</div><div class="stat-meta"><div class="stat-value">{{ revoked_count }}</div><div class="stat-label">Revoked from role</div></div></div>
+            <div class="stat-card"><div class="stat-icon">👤</div><div class="stat-meta"><div class="stat-value">{{ role_display }}</div><div class="stat-label">Role</div></div></div>
+            <div class="stat-card"><div class="stat-icon">✅</div><div class="stat-meta"><div class="stat-value" id="onCount">{{ effective_count }}</div><div class="stat-label">Permissions turned on</div></div></div>
+            <div class="stat-card"><div class="stat-icon green">＋</div><div class="stat-meta"><div class="stat-value">{{ granted_count }}</div><div class="stat-label">Added for this person</div></div></div>
+            <div class="stat-card"><div class="stat-icon red">－</div><div class="stat-meta"><div class="stat-value">{{ revoked_count }}</div><div class="stat-label">Removed for this person</div></div></div>
         </div>
 
         <div class="alert alert-info" style="margin-bottom:16px;">
             <span>ℹ️</span>
             <span>
-                Boxes are pre-ticked from the <strong>{{ role_display }}</strong> role.
-                Leave a box as it is and this user keeps inheriting it from their role —
-                including after a role change. Tick or untick one and it becomes an
-                explicit override, shown as <em>Granted</em> or <em>Revoked</em> below.
-                Super Admin accounts are not editable here: the role already grants
-                everything.
+                These switches start from the standard setup for the
+                <strong>{{ role_display }}</strong> role. Leave one alone and this person
+                keeps following the role — including if their role changes later. Change
+                one and it is marked <em>Changed from default</em>.
             </span>
         </div>
 
-        <form method="post">
+        {# Filled in by the browser when a higher level switches View on for the user. #}
+        <div id="autoOnNotice" class="alert alert-info" style="display:none; margin-bottom:16px;" role="status">
+            <span>🔁</span>
+            <span id="autoOnText"></span>
+        </div>
+
+        <form method="post" id="permForm">
             {% csrf_token %}
 
             {% for group in groups %}
+            {% if not group.is_admin %}
             <div class="card animate-fade-up">
                 <div class="card-header">
                     <h3>{{ group.name }}</h3>
-                    <span class="badge badge-info">{{ group.modules|length }} module{{ group.modules|pluralize }}</span>
+                    <span class="badge badge-info"><span class="group-on" data-group="{{ forloop.counter }}">{{ group.on_count }}</span> of {{ group.rows|length }} on</span>
                 </div>
                 <div class="table-container">
                     <table>
                         <thead>
                             <tr>
-                                <th>Module</th>
-                                <th style="width:60px;">Allow</th>
-                                <th>Access level</th>
-                                <th>Code</th>
-                                <th>Status</th>
+                                <th style="width:70px;">Allow</th>
+                                <th>What this lets them do</th>
+                                <th style="width:110px;">Access level</th>
+                                <th style="width:190px;">Status</th>
                             </tr>
                         </thead>
                         <tbody>
-                            {% for module in group.modules %}
-                            {% for row in module.rows %}
-                            <tr{% if forloop.first %} style="border-top:2px solid var(--border);"{% endif %}>
+                            {% for row in group.rows %}
+                            <tr data-code="{{ row.code }}" data-group="{{ forloop.parentloop.counter }}">
                                 <td>
-                                    {% if forloop.first %}
-                                    <strong>{{ module.label }}</strong>
-                                    {% if module.read_only %}
-                                    {# Derived, never granted — see LEVEL_BY_SUFFIX in core/capabilities.py #}
-                                    <div><span class="badge badge-secondary">Read-only</span></div>
-                                    {% elif not module.has_access %}
-                                    <div><span class="badge badge-danger">No access</span></div>
-                                    {% endif %}
-                                    {% endif %}
-                                </td>
-                                <td>
-                                    <input type="checkbox" class="form-check-input"
+                                    <input type="checkbox" class="form-check-input perm-switch"
                                            name="capabilities" value="{{ row.code }}"
                                            id="cap_{{ row.code }}"
+                                           data-default="{{ row.default|yesno:"1,0" }}"
+                                           data-level="{{ row.level }}"
+                                           data-name="{{ row.name }}"
+                                           data-view-code="{{ row.view_code }}"
+                                           data-area="{{ row.area }}"
                                            {% if row.effective %}checked{% endif %}>
                                 </td>
                                 <td>
-                                    <label for="cap_{{ row.code }}">
-                                        <strong>{{ row.level }}</strong>
-                                        <div style="font-size:12px; color:var(--text-secondary);">{{ row.label }}</div>
-                                    </label>
-                                </td>
-                                <td><code style="font-size:12px;">{{ row.code }}</code></td>
-                                <td>
-                                    {% if row.override == 'grant' %}
-                                    <span class="badge badge-success">Granted (not a {{ role_display }} default)</span>
-                                    {% elif row.override == 'revoke' %}
-                                    <span class="badge badge-danger">Revoked (is a {{ role_display }} default)</span>
-                                    {% else %}
-                                    <span class="badge badge-secondary">Role default: {{ row.default|yesno:"on,off" }}</span>
+                                    <label for="cap_{{ row.code }}">{{ row.name }}</label>
+                                    {% if row.caution_text %}
+                                    <div class="perm-caution" style="font-size:12px; color:var(--text-secondary); margin-top:4px;">
+                                        {% if row.caution_kind == 'delete' %}🗑{% elif row.caution_kind == 'money' %}💸{% elif row.caution_kind == 'reverse' %}↩{% else %}🤖{% endif %}
+                                        {{ row.caution_text }}{% if row.caution_logged %} Deletions are logged in the audit log.{% endif %}
+                                    </div>
                                     {% endif %}
+                                    <div class="perm-needs-view" style="font-size:12px; margin-top:4px; color:var(--accent-orange, #b45309); {% if not row.needs_view %}display:none;{% endif %}">
+                                        ⚠️ This person can {{ row.name|lower }} but can&rsquo;t see {{ row.area }}.
+                                        <button type="button" class="btn btn-secondary btn-sm fix-view" style="margin-left:6px;">Turn on viewing too</button>
+                                    </div>
+                                </td>
+                                <td><span class="badge badge-secondary level-badge">{{ row.level }}</span></td>
+                                <td>
+                                    <span class="badge state-badge {% if row.effective %}badge-success{% else %}badge-secondary{% endif %}">{% if row.effective %}On{% else %}Off{% endif %}</span>
+                                    <span class="badge badge-warning changed-badge" {% if not row.changed %}style="display:none;"{% endif %}>Changed from default</span>
                                 </td>
                             </tr>
-                            {% endfor %}
                             {% endfor %}
                         </tbody>
                     </table>
                 </div>
             </div>
+            {% endif %}
             {% endfor %}
+
+            {% for group in groups %}
+            {% if group.is_admin %}
+            <div class="card animate-fade-up" style="border:2px solid var(--accent-orange, #f59e0b);">
+                <div class="card-header">
+                    <h3>🔐 {{ group.name }}</h3>
+                    <span class="badge badge-warning">Restricted</span>
+                </div>
+                <div style="padding:14px 20px 0;">
+                    <div class="alert alert-warning" style="margin-bottom:12px;">
+                        <span>⚠️</span><span>{{ group.note }}</span>
+                    </div>
+                </div>
+                <div class="table-container">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th style="width:70px;">Allow</th>
+                                <th>What this lets them do</th>
+                                <th style="width:110px;">Access level</th>
+                                <th style="width:190px;">Status</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {% for row in group.rows %}
+                            <tr data-code="{{ row.code }}" data-group="admin">
+                                <td>
+                                    <input type="checkbox" class="form-check-input perm-switch"
+                                           name="capabilities" value="{{ row.code }}"
+                                           id="cap_{{ row.code }}"
+                                           data-default="{{ row.default|yesno:"1,0" }}"
+                                           data-level="{{ row.level }}"
+                                           data-name="{{ row.name }}"
+                                           data-view-code="{{ row.view_code }}"
+                                           data-area="{{ row.area }}"
+                                           {% if row.effective %}checked{% endif %}>
+                                </td>
+                                <td>
+                                    <label for="cap_{{ row.code }}">{{ row.name }}</label>
+                                    {% if row.caution_text %}
+                                    <div class="perm-caution" style="font-size:12px; color:var(--text-secondary); margin-top:4px;">
+                                        {% if row.caution_kind == 'delete' %}🗑{% else %}💸{% endif %}
+                                        {{ row.caution_text }}{% if row.caution_logged %} Deletions are logged in the audit log.{% endif %}
+                                    </div>
+                                    {% endif %}
+                                    <div class="perm-needs-view" style="font-size:12px; margin-top:4px; color:var(--accent-orange, #b45309); {% if not row.needs_view %}display:none;{% endif %}">
+                                        ⚠️ This person can {{ row.name|lower }} but can&rsquo;t see {{ row.area }}.
+                                        <button type="button" class="btn btn-secondary btn-sm fix-view" style="margin-left:6px;">Turn on viewing too</button>
+                                    </div>
+                                </td>
+                                <td><span class="badge badge-secondary level-badge">{{ row.level }}</span></td>
+                                <td>
+                                    <span class="badge state-badge {% if row.effective %}badge-success{% else %}badge-secondary{% endif %}">{% if row.effective %}On{% else %}Off{% endif %}</span>
+                                    <span class="badge badge-warning changed-badge" {% if not row.changed %}style="display:none;"{% endif %}>Changed from default</span>
+                                </td>
+                            </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+            {% endif %}
+            {% endfor %}
+
+            {# Reassurance, not a warning: the code already prevents self-verifying. #}
+            <div id="paymentPairNote" class="alert alert-info" style="display:none;" role="status">
+                <span>✅</span><span id="paymentPairText"></span>
+            </div>
 
             <div class="card animate-fade-up">
                 <div style="padding:20px; display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
-                    <button type="submit" class="btn btn-primary">Save Permissions</button>
-                    <button type="submit" name="reset" value="1" class="btn btn-secondary"
-                            onclick="return confirm('Clear all {{ override_count }} override(s) and return {{ target.username }} to the {{ role_display }} defaults?');">
-                        Reset to {{ role_display }} defaults
+                    <button type="submit" class="btn btn-primary" id="saveBtn">Save permissions</button>
+                    <button type="submit" name="reset" value="1" class="btn btn-secondary" id="resetBtn">
+                        Reset to default
                     </button>
-                    <a href="{% url 'users' %}" class="btn btn-secondary">Cancel</a>
-                    {% if override_count %}
-                    <span class="badge badge-warning">{{ override_count }} override{{ override_count|pluralize }} active</span>
-                    {% endif %}
+                    <button type="button" class="btn btn-secondary" id="cancelBtn">Cancel</button>
+                    <span class="badge badge-warning" id="unsavedBadge" style="display:none;">Unsaved changes</span>
                 </div>
             </div>
         </form>
-
-        <div class="alert alert-warning" style="margin-bottom:16px;">
-            <span>⚠️</span>
-            <span>
-                Two things a grant cannot do. It cannot defeat the
-                <strong>maker-checker rule</strong> — whoever recorded a payment still
-                cannot verify it, even with <code>payments.verify</code>. And the
-                sidebar still hides some entries from Project Manager and Contractor by
-                role, so a granted module may be reachable by URL before it appears in
-                their menu.
-            </span>
-        </div>
     </main>
 </div>
+
+<script id="permDependencies" type="application/json">{{ dependency_json|safe }}</script>
+<script id="permMakerChecker" type="application/json">{{ maker_checker_json|safe }}</script>
+<script id="permPaymentPair" type="application/json">{{ payment_pair_json|safe }}</script>
+<script>
+(function () {
+  'use strict';
+  var form = document.getElementById('permForm');
+  if (!form) { return; }
+
+  var json = function (id) { return JSON.parse(document.getElementById(id).textContent); };
+  var DEPS = json('permDependencies');
+  var MAKER_CHECKER = json('permMakerChecker');
+  var PAYMENT_PAIR = json('permPaymentPair');
+
+  var switches = Array.prototype.slice.call(form.querySelectorAll('.perm-switch'));
+  var byCode = {};
+  switches.forEach(function (box) { byCode[box.value] = box; });
+
+  var dirty = false;
+  var autoOn = [];
+
+  function rowOf(box) { return box.closest('tr'); }
+
+  function markDirty() {
+    dirty = true;
+    document.getElementById('unsavedBadge').style.display = '';
+  }
+
+  /* Status column: the actual state, plus a marker when it differs from the
+     role's default. The old screen printed "Role default: on/off", which told
+     the reader about the role rather than about this person. */
+  function paintRow(box) {
+    var row = rowOf(box);
+    if (!row) { return; }
+    var state = row.querySelector('.state-badge');
+    if (state) {
+      state.textContent = box.checked ? 'On' : 'Off';
+      state.classList.toggle('badge-success', box.checked);
+      state.classList.toggle('badge-secondary', !box.checked);
+    }
+    var changed = row.querySelector('.changed-badge');
+    if (changed) {
+      var isDefault = box.dataset.default === '1';
+      changed.style.display = (box.checked === isDefault) ? 'none' : '';
+    }
+  }
+
+  /* A higher level implies View for the same area. Ticking Edit therefore
+     ticks View, and View cannot be unticked while a higher level is on. */
+  function dependentsOf(viewCode) {
+    return switches.filter(function (box) {
+      return box.dataset.viewCode === viewCode;
+    });
+  }
+
+  function applyDependency(box) {
+    var viewCode = box.dataset.viewCode;
+    if (!viewCode) { return; }
+    var viewBox = byCode[viewCode];
+    if (!viewBox) { return; }
+
+    if (box.checked && !viewBox.checked) {
+      viewBox.checked = true;
+      paintRow(viewBox);
+      var area = box.dataset.area || DEPS[box.value].area;
+      if (autoOn.indexOf(area) === -1) { autoOn.push(area); }
+    }
+    refreshNeedsView();
+    refreshAutoOnNotice();
+  }
+
+  function guardViewOff(viewBox) {
+    var higher = dependentsOf(viewBox.value).filter(function (b) { return b.checked; });
+    if (!viewBox.checked && higher.length) {
+      /* Refuse silently-wrong state: something above it is still on. */
+      viewBox.checked = true;
+      paintRow(viewBox);
+      var names = higher.map(function (b) { return '“' + b.dataset.name + '”'; }).join(', ');
+      window.alert('Viewing has to stay on while ' + names +
+                   ' is on — they cannot act on something they cannot see.');
+      return true;
+    }
+    return false;
+  }
+
+  function refreshNeedsView() {
+    switches.forEach(function (box) {
+      var row = rowOf(box);
+      if (!row) { return; }
+      var note = row.querySelector('.perm-needs-view');
+      if (!note) { return; }
+      var viewCode = box.dataset.viewCode;
+      var viewBox = viewCode ? byCode[viewCode] : null;
+      var bad = Boolean(viewBox) && box.checked && !viewBox.checked;
+      note.style.display = bad ? '' : 'none';
+    });
+  }
+
+  function refreshAutoOnNotice() {
+    var box = document.getElementById('autoOnNotice');
+    var text = document.getElementById('autoOnText');
+    if (!autoOn.length) { box.style.display = 'none'; return; }
+    text.textContent = 'Viewing was turned on automatically for ' + autoOn.join(', ') +
+      ', because this person needs to see what they are allowed to act on. ' +
+      'This will be saved along with your other changes.';
+    box.style.display = '';
+  }
+
+  function refreshCounts() {
+    document.getElementById('onCount').textContent =
+      switches.filter(function (b) { return b.checked; }).length;
+    form.querySelectorAll('.group-on').forEach(function (span) {
+      var group = span.dataset.group;
+      var on = switches.filter(function (b) {
+        var row = rowOf(b);
+        return row && row.dataset.group === group && b.checked;
+      }).length;
+      span.textContent = on;
+    });
+  }
+
+  function refreshPaymentNote() {
+    var all = PAYMENT_PAIR.codes.every(function (code) {
+      return byCode[code] && byCode[code].checked;
+    });
+    var note = document.getElementById('paymentPairNote');
+    document.getElementById('paymentPairText').textContent = PAYMENT_PAIR.note;
+    note.style.display = all ? '' : 'none';
+  }
+
+  switches.forEach(function (box) {
+    box.addEventListener('change', function () {
+      if (dependentsOf(box.value).length && guardViewOff(box)) { return; }
+      markDirty();
+      paintRow(box);
+      applyDependency(box);
+      refreshCounts();
+      refreshPaymentNote();
+    });
+  });
+
+  form.querySelectorAll('.fix-view').forEach(function (button) {
+    button.addEventListener('click', function () {
+      var row = button.closest('tr');
+      var box = row.querySelector('.perm-switch');
+      applyDependency(box);
+      markDirty();
+      refreshCounts();
+    });
+  });
+
+  /* Separation of duties. Blocking confirmation, not a hard block — the owner
+     may genuinely want one person doing both in a small office. */
+  function makerCheckerConflicts() {
+    return MAKER_CHECKER.filter(function (pair) {
+      var makes = pair.makers.some(function (c) { return byCode[c] && byCode[c].checked; });
+      var checks = pair.checkers.some(function (c) { return byCode[c] && byCode[c].checked; });
+      return makes && checks;
+    }).map(function (pair) { return pair.area; });
+  }
+
+  document.getElementById('saveBtn').addEventListener('click', function (event) {
+    var conflicts = makerCheckerConflicts();
+    if (conflicts.length) {
+      var message = 'The same person can create and approve ' + conflicts.join(', ') +
+        '. Most companies keep these separate. Continue anyway?';
+      if (!window.confirm(message)) { event.preventDefault(); return; }
+    }
+    dirty = false;
+  });
+
+  document.getElementById('resetBtn').addEventListener('click', function (event) {
+    if (!window.confirm('This will change this person’s permissions back to the ' +
+        'standard setup for their role. Unsaved changes will be lost.')) {
+      event.preventDefault();
+      return;
+    }
+    dirty = false;
+  });
+
+  document.getElementById('cancelBtn').addEventListener('click', function () {
+    if (dirty && !window.confirm('You have unsaved permission changes. ' +
+        'Save before leaving?\n\nOK stays on this page so you can save. ' +
+        'Cancel leaves and loses them.')) {
+      dirty = false;
+      window.location.href = '{% url "users" %}';
+    }
+  });
+
+  window.addEventListener('beforeunload', function (event) {
+    if (!dirty) { return undefined; }
+    event.preventDefault();
+    event.returnValue = '';
+    return '';
+  });
+
+  switches.forEach(paintRow);
+  refreshNeedsView();
+  refreshCounts();
+  refreshPaymentNote();
+})();
+</script>
 {% endblock %}
