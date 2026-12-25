@@ -7,34 +7,45 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Real Estate Management ERP + corporate website for Samana Builders & Developers. Django 6.0 + Django REST Framework backend serving two frontends: a server-rendered ERP (Django templates) and a corporate marketing site (also Django templates, with a compiled React build artifact in `frontend/dist/`). SQLite for dev, PostgreSQL for production.
 
 > Current operating guide: `AGENTS.md`.
-> Current production release: `c569aa2`, on branch `release/2026-12-25-erp-batch` (deployed
-> 2026-12-25). `main` is still at `f6243b5` — the branch has **not** been merged.
+> Current production release: `3841e3c` on **`main`** (merged and deployed 2026-12-25). The
+> old rollback hazard is gone — `git pull origin main` on the server is now correct.
 > Production was wiped on 2026-11-22 and has since received live business data.
 > `AGENTS.md` remains the authoritative current operating guide.
 
-> **Shipped 2026-12-25.** Everything that had accumulated uncommitted — the client-meeting
-> batch, the security sweep, the API permission parity fix — is now commit `c569aa2` on
-> `release/2026-12-25-erp-batch`, deployed to production. All **12 migrations applied** (104 →
-> 116) and business data is unchanged (5 users / 4 customers / 4 bookings / 13 payments /
-> 18 vouchers, identical before and after).
+> **Shipped, tested and reset for handover (2026-12-25).** The whole uncommitted backlog — the
+> client-meeting batch, the security sweep, the API permission parity fix — shipped, was then
+> exercised by a headed Playwright pass over live production (59 tests, 13 specs), and the
+> database was afterwards **wiped back to the pre-release baseline** so no test data reaches
+> the client.
 >
-> **`main` is still `f6243b5`.** The branch was deployed directly and has not been merged or
-> PR'd. Production therefore runs a non-`main` branch — `git pull origin main` on the server
-> would **roll back the entire release**. Use `git pull origin release/2026-12-25-erp-batch`
-> until the branch is merged.
+> Final production state: **5 users / 4 customers / 4 bookings / 13 payments / 18 vouchers**,
+> 116 migrations, `finance_integrity_check` passing, all five containers up, zero errors.
 >
-> **Both one-time deploy steps were handled** (see `DEPLOY.md`):
-> 1. `move_protected_uploads` ran: `moved 0; 0 already in place; 0 missing` — production had no
->    employee documents or expense receipts yet, as both features are new in this release. It
->    will matter on any environment that already holds such files.
-> 2. `protected_media` is mounted on `web` only; `caddy` mounts `media` alone. Verified live:
->    `GET /protected_media/` returns **404** through Caddy, so its `file_server` cannot answer
->    ahead of Django and bypass the permission check.
+> **Outbound providers are OFF** (`EMAIL_ENABLED` / `SENDPK_ENABLED` / `WHATSAPP_ENABLED` all
+> False), by the owner's instruction, pending their go-ahead. Until they are switched back on
+> the client receives no welcome emails, payment confirmations, installment reminders or
+> overdue alerts. `.env` backups are in `/root/pre-deploy-backup/`.
 >
-> **Pre-deploy backups** are on the server at `/root/pre-deploy-backup/`:
-> `samana-20261224-202129.sql` (389K, 82 tables) and `media-20261224-202129.tar.gz` (1.9M,
-> 11 files). The 12 migrations were rehearsed against a restored copy of that dump on the
-> production PostgreSQL before being applied to the live database.
+> **Two bugs the production run found, both now fixed and both one root cause** — someone had
+> created `5.1.3.1 Hamza Sharif` under `5.1.3 Salaries Expenses`, which carries
+> `system_role='salaries'`:
+> 1. The trial balance listed leaf accounts only, so 5.1.3's 1,300,000 of posted debits
+>    vanished from the report and it declared itself out of balance — which also blocked the
+>    PDF/Excel exports the client asked for (`f213352`).
+> 2. `VoucherLine.clean` posts to leaves only, so paying a payroll run raised inside
+>    `Voucher.post` and surfaced as a bare **500** (`317608f`).
+>
+> **The empty `5.1.3.1` account was deleted on production, and the delete must be repeated
+> after any restore of a dump taken before 2026-12-25 13:45** — the pre-deploy dump still
+> contains it, and restoring brings the payroll 500 back with it. `AccountHead.clean` now
+> refuses to create such a child, so this cannot recur going forward.
+>
+> **Backups** in `/root/pre-deploy-backup/`: `samana-20261224-202129.sql` (the baseline that
+> was restored), `pre-wipe-20261225-134517.sql` (the test-data state, 597K), and
+> `media-20261224-202129.tar.gz`.
+>
+> The headed suite lives in `prod-test/` and its artefacts (128 screenshots, 17 PDFs,
+> `FINDINGS.md`) in the gitignored `prod-test-artifacts/`.
 
 ## Security + full browser sweep — local only, NOT pushed (2026-12-22)
 
