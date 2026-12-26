@@ -250,3 +250,77 @@ class SidebarTests(PayslipTestCase):
         self.client.force_login(staff)
         html = self.client.get(reverse('dashboard')).content.decode('utf-8', 'replace')
         self.assertNotIn('/hr/my-payslips/', html)
+
+
+class AmountInWordsTests(PayslipTestCase):
+    """The words line must read once, not twice.
+
+    `payments.utils.amount_in_words` returns the complete phrase — "Rupees
+    Seventy Five Thousand Only" — so the payslip template adding its own
+    "Rupees" prefix and "only." suffix printed
+
+        Rupees Rupees Seventy Five Thousand Only only.
+
+    on every payslip PDF, which is what a staff member sees when they download
+    their own payslip. Found by looking at a real PDF from production, not by a
+    test: the page rendered, the status was 200, and nothing raised.
+
+    `receipt_pdf.html` and `receipt_detail.html` render the helper's output
+    bare and were always correct; this pins all three to that convention.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.slip = self.make_slip()
+        self.client.force_login(self.user)
+
+    def pdf_text(self):
+        """The payslip PDF's HTML source, before xhtml2pdf renders it.
+
+        Asserting on the generated PDF bytes would test the PDF library; what
+        matters here is the text the template produces.
+        """
+        from django.template.loader import render_to_string
+
+        from payments.utils import amount_in_words
+        return render_to_string('hr/payslip_pdf.html', {
+            'slip': self.slip,
+            'employee': self.employee,
+            'earnings': [],
+            'deductions': [],
+            'net_words': amount_in_words(self.slip.net),
+            'pdf_logo_uri': '',
+        })
+
+    def test_the_words_line_says_rupees_once(self):
+        html = self.pdf_text()
+        self.assertNotIn('Rupees Rupees', html)
+        self.assertEqual(html.count('Rupees'), 1,
+                         'the amount in words should name Rupees exactly once')
+
+    def test_the_words_line_says_only_once(self):
+        html = self.pdf_text()
+        self.assertNotIn('Only only', html)
+        self.assertNotIn('only only', html.lower().replace('Only only', 'X'))
+
+    def test_the_words_line_matches_the_helper(self):
+        from payments.utils import amount_in_words
+
+        expected = amount_in_words(self.slip.net)
+        self.assertIn(expected, self.pdf_text())
+        # And the helper itself already carries both words.
+        self.assertTrue(expected.startswith('Rupees'))
+        self.assertTrue(expected.endswith('Only'))
+
+    def test_the_pdf_route_still_renders(self):
+        response = self.client.get(
+            reverse('hr_my_payslip_pdf', args=[self.slip.pk]))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response['Content-Type'], 'application/pdf')
+
+    def test_receipts_render_the_helper_bare(self):
+        """The convention this fix aligns to — guard it against drift."""
+        import pathlib
+        for name in ('templates/receipt_pdf.html', 'templates/receipt_detail.html'):
+            source = pathlib.Path(name).read_text(encoding='utf-8', errors='replace')
+            self.assertNotIn('Rupees {{', source, f'{name} double-wraps the words')

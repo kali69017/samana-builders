@@ -98,7 +98,14 @@
                 <td class="num amount">Rs. {{ slip.net|floatformat:2 }}</td>
             </tr>
         </table>
-        <div class="words">Rupees {{ net_words }} only.</div>
+        {% comment %}
+           `amount_in_words` already returns the complete phrase — "Rupees One
+           Lakh Only" — so adding "Rupees" and "only." around it printed
+           "Rupees Rupees One Lakh Only only." on every payslip PDF.
+           `receipt_pdf.html` and `receipt_detail.html` render it bare, which
+           is the convention; this now matches them.
+        {% endcomment %}
+        <div class="words">{{ net_words }}.</div>
     </div>
 
     {% if payment %}
