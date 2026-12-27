@@ -2,13 +2,14 @@ from decimal import Decimal
 
 from django import forms
 from django.forms import formset_factory, inlineformset_factory
+from core.forms_base import BlankNumericModelForm
 from .models import (
     Office, ExpenseCategory, OfficeExpense, ProjectCost, ProjectBudget,
     ProjectInvestment, AccountHead, Voucher, VoucherLine,
 )
 
 
-class OfficeForm(forms.ModelForm):
+class OfficeForm(BlankNumericModelForm):
     class Meta:
         model = Office
         fields = ['name', 'office_type', 'address', 'is_active']
@@ -20,7 +21,7 @@ class OfficeForm(forms.ModelForm):
         }
 
 
-class ExpenseCategoryForm(forms.ModelForm):
+class ExpenseCategoryForm(BlankNumericModelForm):
     class Meta:
         model = ExpenseCategory
         fields = ['name', 'category_type', 'is_active']
@@ -40,7 +41,7 @@ class ExpenseCategoryForm(forms.ModelForm):
         return name
 
 
-class OfficeExpenseForm(forms.ModelForm):
+class OfficeExpenseForm(BlankNumericModelForm):
     class Meta:
         model = OfficeExpense
         fields = ['office', 'category', 'expense_account', 'paid_from', 'amount',
@@ -92,7 +93,7 @@ class OfficeExpenseForm(forms.ModelForm):
         return amount
 
 
-class ProjectCostForm(forms.ModelForm):
+class ProjectCostForm(BlankNumericModelForm):
     class Meta:
         model = ProjectCost
         fields = ['project', 'cost_category', 'expense_account', 'paid_from', 'amount',
@@ -146,7 +147,7 @@ class ProjectCostForm(forms.ModelForm):
         return amount
 
 
-class ProjectBudgetForm(forms.ModelForm):
+class ProjectBudgetForm(BlankNumericModelForm):
     class Meta:
         model = ProjectBudget
         fields = ['total_budget', 'material_budget', 'labor_budget',
@@ -161,7 +162,7 @@ class ProjectBudgetForm(forms.ModelForm):
         }
 
 
-class ProjectInvestmentForm(forms.ModelForm):
+class ProjectInvestmentForm(BlankNumericModelForm):
     class Meta:
         model = ProjectInvestment
         fields = ['total_investment', 'notes']
@@ -176,7 +177,7 @@ class ProjectInvestmentForm(forms.ModelForm):
 
 
 # ─── DOUBLE-ENTRY ACCOUNTING ─────────────────────────────────────────────────
-class AccountHeadForm(forms.ModelForm):
+class AccountHeadForm(BlankNumericModelForm):
     class Meta:
         model = AccountHead
         fields = ['name', 'parent', 'account_kind', 'is_active']
@@ -207,7 +208,7 @@ class AccountHeadForm(forms.ModelForm):
         return cleaned
 
 
-class VoucherForm(forms.ModelForm):
+class VoucherForm(BlankNumericModelForm):
     class Meta:
         model = Voucher
         fields = ['voucher_type', 'date', 'narration']
@@ -230,7 +231,7 @@ CASH_BANK_VOUCHER_KINDS = {
 }
 
 
-class CashBankVoucherForm(forms.ModelForm):
+class CashBankVoucherForm(BlankNumericModelForm):
     class Meta:
         model = Voucher
         fields = ['voucher_type', 'date', 'narration', 'cash_bank_account']
@@ -294,7 +295,7 @@ ContraLineFormSet = formset_factory(
 )
 
 
-class VoucherLineForm(forms.ModelForm):
+class VoucherLineForm(BlankNumericModelForm):
     class Meta:
         model = VoucherLine
         fields = ['account_head', 'debit', 'credit', 'narration']

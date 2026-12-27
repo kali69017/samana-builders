@@ -4,9 +4,10 @@ from django import forms
 from django.db.models import Sum
 from .models import Payment, Refund
 from bookings.models import Booking, Installment
+from core.forms_base import BlankNumericModelForm
 
 
-class PaymentForm(forms.ModelForm):
+class PaymentForm(BlankNumericModelForm):
     #: Opt-out used only by PaymentAmendmentForm. Keeps the posted-payment
     #: guard in force for every other caller.
     allow_posted_amendment = False
@@ -255,7 +256,7 @@ class PaymentAmendmentForm(PaymentForm):
             'reversed and reposted.')
 
 
-class RefundForm(forms.ModelForm):
+class RefundForm(BlankNumericModelForm):
     idempotency_key = forms.CharField(widget=forms.HiddenInput, required=False)
 
     class Meta:

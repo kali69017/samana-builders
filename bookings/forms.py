@@ -9,6 +9,7 @@ from .models import (
 )
 from customers.models import Customer
 from properties.models import Plot, Project
+from core.forms_base import BlankNumericModelForm
 
 
 class GroupedPlotChoiceField(forms.ModelChoiceField):
@@ -71,7 +72,7 @@ class GroupedPlotIterator(forms.models.ModelChoiceIterator):
 GroupedPlotChoiceField.iterator = GroupedPlotIterator
 
 
-class BookingForm(forms.ModelForm):
+class BookingForm(BlankNumericModelForm):
     idempotency_key = forms.CharField(widget=forms.HiddenInput, required=False)
     # Declared so the picker groups plots under their project. The queryset is
     # still assigned in __init__ below — this only changes how it is rendered.
@@ -166,7 +167,7 @@ class BookingForm(forms.ModelForm):
         return cleaned
 
 
-class ReservationForm(forms.ModelForm):
+class ReservationForm(BlankNumericModelForm):
     # Same grouped picker as BookingForm — reserving a plot is the same choice
     # as booking one, made from the same list.
     plot = GroupedPlotChoiceField(
@@ -201,7 +202,7 @@ class ReservationForm(forms.ModelForm):
         return amount
 
 
-class InstallmentPlanForm(forms.ModelForm):
+class InstallmentPlanForm(BlankNumericModelForm):
     generate_now = forms.BooleanField(
         required=False, initial=True,
         widget=forms.CheckboxInput(attrs={'class': 'form-check-input'}),
@@ -251,7 +252,7 @@ class InstallmentPlanForm(forms.ModelForm):
         return down or 0
 
 
-class InstallmentForm(forms.ModelForm):
+class InstallmentForm(BlankNumericModelForm):
     """Add or edit a single installment by hand.
 
     ``installment_number`` is deliberately absent: the plan assigns it, so the
@@ -300,7 +301,7 @@ class InstallmentForm(forms.ModelForm):
         return cleaned
 
 
-class InstallmentPlanTemplateForm(forms.ModelForm):
+class InstallmentPlanTemplateForm(BlankNumericModelForm):
     """A reusable, project-scoped preset schedule."""
 
     class Meta:
@@ -458,7 +459,7 @@ class BookingCancelForm(forms.Form):
     )
 
 
-class BookingTransferForm(forms.ModelForm):
+class BookingTransferForm(BlankNumericModelForm):
     """Transfer a booking to another customer.
 
     `booking_transfer.html` has always iterated `{% for field in form %}`, but

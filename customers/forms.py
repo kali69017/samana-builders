@@ -4,6 +4,7 @@ from django.core.exceptions import ValidationError
 from django.contrib.auth.models import User
 from django.db import transaction
 from .models import Customer, CustomerLedgerEntry, CustomerNominee, format_cnic, format_phone
+from core.forms_base import BlankNumericModelForm
 
 
 def validate_cnic(value):
@@ -18,7 +19,7 @@ def validate_phone(value):
         raise ValidationError('Phone must be in format +92-300-1234567')
 
 
-class CustomerForm(forms.ModelForm):
+class CustomerForm(BlankNumericModelForm):
     class Meta:
         model = Customer
         fields = ['first_name', 'last_name', 'email', 'phone', 'alternate_phone',
@@ -191,7 +192,7 @@ class CustomerProfileForm(forms.Form):
         return user
 
 
-class CustomerLedgerEntryForm(forms.ModelForm):
+class CustomerLedgerEntryForm(BlankNumericModelForm):
     class Meta:
         model = CustomerLedgerEntry
         fields = ['customer', 'booking', 'transaction_type', 'reference_id',
@@ -216,7 +217,7 @@ class CustomerLedgerEntryForm(forms.ModelForm):
         return cleaned
 
 
-class CustomerNomineeForm(forms.ModelForm):
+class CustomerNomineeForm(BlankNumericModelForm):
     class Meta:
         model = CustomerNominee
         fields = ['nominee_name', 'nominee_cnic', 'nominee_phone', 'relationship']

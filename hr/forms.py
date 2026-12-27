@@ -5,6 +5,7 @@ from django.contrib.auth.models import User
 from django.core.exceptions import ValidationError
 from django.core.validators import FileExtensionValidator
 from core.models import UserProfile
+from core.forms_base import BlankNumericModelForm
 from .models import (
     Department, Designation, SalaryComponent, Employee, EmployeeSalary,
     PayrollRun, Attendance, Leave,
@@ -59,7 +60,7 @@ class MultiFileField(forms.FileField):
         return cleaned
 
 
-class DepartmentForm(forms.ModelForm):
+class DepartmentForm(BlankNumericModelForm):
     class Meta:
         model = Department
         fields = ['name', 'description', 'is_active']
@@ -70,7 +71,7 @@ class DepartmentForm(forms.ModelForm):
         }
 
 
-class DesignationForm(forms.ModelForm):
+class DesignationForm(BlankNumericModelForm):
     class Meta:
         model = Designation
         fields = ['title', 'is_active']
@@ -80,7 +81,7 @@ class DesignationForm(forms.ModelForm):
         }
 
 
-class SalaryComponentForm(forms.ModelForm):
+class SalaryComponentForm(BlankNumericModelForm):
     class Meta:
         model = SalaryComponent
         fields = ['name', 'component_type', 'is_active']
@@ -102,7 +103,7 @@ class EmployeeDocumentForm(forms.Form):
     documents = MultiFileField(required=True, label='File(s)')
 
 
-class EmployeeForm(forms.ModelForm):
+class EmployeeForm(BlankNumericModelForm):
     documents = MultiFileField(
         required=False,
         label='Documents',
@@ -174,7 +175,7 @@ class EmployeeForm(forms.ModelForm):
         return cnic
 
 
-class EmployeeSalaryForm(forms.ModelForm):
+class EmployeeSalaryForm(BlankNumericModelForm):
     class Meta:
         model = EmployeeSalary
         fields = ['component', 'amount']
@@ -211,7 +212,7 @@ class EmployeeSalaryForm(forms.ModelForm):
         return amount
 
 
-class PayrollRunForm(forms.ModelForm):
+class PayrollRunForm(BlankNumericModelForm):
     class Meta:
         model = PayrollRun
         fields = ['month', 'year', 'notes']
@@ -222,7 +223,7 @@ class PayrollRunForm(forms.ModelForm):
         }
 
 
-class AttendanceForm(forms.ModelForm):
+class AttendanceForm(BlankNumericModelForm):
     class Meta:
         model = Attendance
         fields = ['employee', 'date', 'status', 'notes']
@@ -234,7 +235,7 @@ class AttendanceForm(forms.ModelForm):
         }
 
 
-class LeaveForm(forms.ModelForm):
+class LeaveForm(BlankNumericModelForm):
     class Meta:
         model = Leave
         fields = ['employee', 'leave_type', 'start_date', 'end_date', 'days', 'reason']

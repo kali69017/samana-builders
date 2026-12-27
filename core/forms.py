@@ -3,6 +3,7 @@ from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.validators import FileExtensionValidator
 from .models import UserProfile, Lead, LeadNote, Agent, AgentCommissionPayment, CompanySettings
+from core.forms_base import BlankNumericModelForm
 
 LIMITED_USER_ROLES = {'project_manager', 'contractor'}
 
@@ -20,7 +21,7 @@ def available_role_choices():
     return choices
 
 
-class UserForm(forms.ModelForm):
+class UserForm(BlankNumericModelForm):
     """Form for editing User fields."""
     class Meta:
         model = User
@@ -33,7 +34,7 @@ class UserForm(forms.ModelForm):
         }
 
 
-class UserProfileForm(forms.ModelForm):
+class UserProfileForm(BlankNumericModelForm):
     """Form for editing UserProfile fields (self-service: role/is_active are not user-editable)."""
     class Meta:
         model = UserProfile
@@ -128,7 +129,7 @@ class RestoreBackupForm(forms.Form):
         return uploaded
 
 
-class UserEditForm(forms.ModelForm):
+class UserEditForm(BlankNumericModelForm):
     """Form for editing an existing user, profile and password together."""
     role = forms.ChoiceField(
         choices=[(k, v) for k, v in UserProfile.ROLE_CHOICES if k != 'super_admin'],
@@ -204,7 +205,7 @@ class UserEditForm(forms.ModelForm):
             user.profile.save()
         return user
 
-class LeadForm(forms.ModelForm):
+class LeadForm(BlankNumericModelForm):
     class Meta:
         model = Lead
         fields = ['name', 'email', 'phone', 'source', 'status', 'assigned_to',
@@ -235,7 +236,7 @@ class LeadForm(forms.ModelForm):
         return cleaned
 
 
-class LeadNoteForm(forms.ModelForm):
+class LeadNoteForm(BlankNumericModelForm):
     class Meta:
         model = LeadNote
         fields = ['note']
@@ -244,7 +245,7 @@ class LeadNoteForm(forms.ModelForm):
         }
 
 
-class AgentForm(forms.ModelForm):
+class AgentForm(BlankNumericModelForm):
     class Meta:
         model = Agent
         fields = ['name', 'phone', 'email', 'cnic', 'commission_rate', 'is_active', 'notes']
@@ -265,7 +266,7 @@ class AgentForm(forms.ModelForm):
         return rate
 
 
-class AgentCommissionPaymentForm(forms.ModelForm):
+class AgentCommissionPaymentForm(BlankNumericModelForm):
     class Meta:
         model = AgentCommissionPayment
         fields = ['amount', 'payment_date', 'method', 'reference']
@@ -283,7 +284,7 @@ class AgentCommissionPaymentForm(forms.ModelForm):
         return amount
 
 
-class CompanySettingsForm(forms.ModelForm):
+class CompanySettingsForm(BlankNumericModelForm):
     class Meta:
         model = CompanySettings
         fields = ['company_name', 'tagline', 'phone', 'email', 'address', 'website',

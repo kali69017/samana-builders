@@ -1,6 +1,7 @@
 from django import forms
 from django.core.validators import FileExtensionValidator
 from decimal import Decimal as _Decimal
+from core.forms_base import BlankNumericModelForm
 from .models import (
     Project, ProjectPhase, Plot, PlotFeature, ProjectMilestone,
     MARLA_TO_SQFT, SQYARD_TO_SQFT,
@@ -62,7 +63,7 @@ def get_project_phase_errors(status, total_plots, phase_forms):
     return errors
 
 
-class ProjectForm(forms.ModelForm):
+class ProjectForm(BlankNumericModelForm):
     class Meta:
         model = Project
         fields = ['name', 'description', 'location', 'total_plots', 'status']
@@ -86,7 +87,7 @@ class ProjectForm(forms.ModelForm):
             self.fields['total_plots'].help_text = 'Editable only while the project has no phases.'
 
 
-class ProjectPhaseForm(forms.ModelForm):
+class ProjectPhaseForm(BlankNumericModelForm):
     class Meta:
         model = ProjectPhase
         fields = ['project', 'phase_number', 'name', 'description', 'launch_date',
@@ -176,7 +177,7 @@ ProjectPhaseFormSet = forms.inlineformset_factory(
 )
 
 
-class PlotForm(forms.ModelForm):
+class PlotForm(BlankNumericModelForm):
     SIZE_UNITS = [('marla', 'Size in Marla'), ('sqyards', 'Size in Square Yards')]
     size_unit = forms.ChoiceField(
         choices=SIZE_UNITS, initial='marla', label='Size Unit',
@@ -407,7 +408,7 @@ class PlotBulkCreateForm(forms.Form):
         return cleaned
 
 
-class ProjectMilestoneForm(forms.ModelForm):
+class ProjectMilestoneForm(BlankNumericModelForm):
     class Meta:
         model = ProjectMilestone
         fields = ['project', 'title', 'description', 'start_date', 'target_date',

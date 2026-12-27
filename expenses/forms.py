@@ -1,9 +1,10 @@
 from django import forms
 from properties.models import Project
 from .models import Expense
+from core.forms_base import BlankNumericModelForm
 
 
-class ExpenseForm(forms.ModelForm):
+class ExpenseForm(BlankNumericModelForm):
     class Meta:
         model = Expense
         fields = ['project', 'expense_account', 'paid_from', 'description', 'amount',
