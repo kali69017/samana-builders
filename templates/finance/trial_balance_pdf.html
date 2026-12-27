@@ -58,13 +58,32 @@
         <div><span class="muted">Accounts listed:</span> {{ report.account_count }}</div>
     </div>
 
-    <table>
+    <table class="tb">
         <thead>
+            {% comment %}
+               Every column is sized here, and the empty cell in the footer is
+               sized too — see the note down there. That blank cell is what
+               broke this table in production: it collapsed the account-number
+               column to 9pt, so the debit figures were drawn on top of the
+               account numbers and "1.1.1.1" and "4481833.11" printed as
+               "1.1.4481833.11", with the heading squeezed to "A #".
+
+               Widths are in px and xhtml2pdf converts at 0.75pt per px, so
+               these four must sum to no more than the printable width — A4
+               portrait less the 15mm side margins is 180mm, i.e. 510pt or
+               680px. 243 + 76 + 140 + 140 = 599, which leaves some slack.
+               Percentages do not work: xhtml2pdf ignores a <colgroup>
+               outright, and `white-space: nowrap` with it.
+
+               The money columns need ~105pt because xhtml2pdf neither wraps
+               nor shrinks a long number — it draws it where it does not fit —
+               and a full crore with decimals ("123456789.99") is about 55pt.
+            {% endcomment %}
             <tr>
-                <th>Account</th>
-                <th style="width:70px;">Account #</th>
-                <th class="num" style="width:80px;">Debit Amount</th>
-                <th class="num" style="width:80px;">Credit Amount</th>
+                <th style="width:243px;">Account</th>
+                <th style="width:76px;">Account #</th>
+                <th class="num" style="width:140px;">Debit Amount</th>
+                <th class="num" style="width:140px;">Credit Amount</th>
             </tr>
         </thead>
         <tbody>
@@ -81,10 +100,21 @@
         </tbody>
         <tfoot>
             <tr class="totals-row">
-                <th>Totals</th>
-                <th></th>
-                <th class="num">{{ report.total_debit|floatformat:2 }}</th>
-                <th class="num">{{ report.total_credit|floatformat:2 }}</th>
+                <th style="width:243px;">Totals</th>
+                {% comment %}
+                   This blank cell needs its width spelled out. xhtml2pdf sets a
+                   column's width from *every* cell in it, last one wins, and a
+                   cell with no child nodes collapses the column to the sum of
+                   its padding — `tables.py`, "If there are no child nodes,
+                   nothing within the column can change the width". So this one
+                   empty footer cell was overriding the heading's width and
+                   squeezing the account-number column to 9pt, which is the
+                   whole reason the debit figures printed on top of the account
+                   numbers.
+                {% endcomment %}
+                <th style="width:76px;"></th>
+                <th class="num" style="width:140px;">{{ report.total_debit|floatformat:2 }}</th>
+                <th class="num" style="width:140px;">{{ report.total_credit|floatformat:2 }}</th>
             </tr>
         </tfoot>
     </table>

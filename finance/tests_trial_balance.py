@@ -6,6 +6,7 @@ ledger (``Voucher.post`` refuses an unbalanced voucher), and because the net
 for each account is split into columns by its own sign rather than by the
 account's nature.
 """
+import re
 from datetime import date
 from decimal import Decimal
 from io import BytesIO
@@ -435,3 +436,163 @@ class SystemAccountMustStayPostableTest(TrialBalanceBase):
             code=f'{parent.code}.99', name='Ordinary Child',
             parent=parent, nature=parent.nature)
         child.full_clean()  # must not raise
+
+
+class TrialBalancePdfLayoutTest(TrialBalanceBase):
+    """The PDF must not print a debit amount on top of an account number.
+
+    This was live. The table's columns carried fixed pixel widths — `70px` for
+    the account number, `80px` for each amount — inside a 180mm frame, and
+    xhtml2pdf neither wraps nor shrinks a long numeric token: it draws it where
+    it does not fit. So `1.1.1.1` and `4481833.11` printed over one another as
+    `1.1.4481833.11`, and the heading came out as `A #`.
+
+    **This has to be measured, not read.** Extracting the text finds both
+    strings present and in the right order even while they are drawn on top of
+    each other, because they remain separate text runs — an earlier version of
+    this test did exactly that and passed against the broken template. What
+    gives it away is where the runs sit: the amount begins to the *left* of
+    where the account number ends. So the check walks the page's text
+    operators, takes each run's absolute x, and compares it against the width
+    of the run before it.
+    """
+
+    #: Wide enough to overflow a too-narrow column, as the live figures did.
+    BIG_DEBIT = Decimal('4481833.11')
+
+    def setUp(self):
+        super().setUp()
+        self.client.force_login(self.user)
+        self._voucher(date(2026, 1, 1), [(self.cash, self.BIG_DEBIT, '0'),
+                                         (self.capital, '0', self.BIG_DEBIT)])
+
+    def _runs(self):
+        """Every drawn string on page 1 as (x, y, size, text), top row first."""
+        from pypdf import PdfReader
+
+        response = self.client.get(
+            reverse('finance_trial_balance_export_pdf'), {'as_of': '2026-01-31'})
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.content.startswith(b'%PDF-'))
+
+        found = []
+
+        def visit(text, cm, tm, font, size):
+            stripped = text.strip()
+            if stripped:
+                # xhtml2pdf positions each cell with the CTM and the text
+                # matrix together, so neither alone gives the page coordinate.
+                found.append((cm[4] + tm[4], cm[5] + tm[5], size, stripped))
+
+        PdfReader(BytesIO(response.content)).pages[0].extract_text(
+            visitor_text=visit)
+        return sorted(found, key=lambda run: (-run[1], run[0]))
+
+    @staticmethod
+    def _width(text, size):
+        from reportlab.pdfbase.pdfmetrics import stringWidth
+        # The table is Helvetica throughout (`body { font-family: Helvetica … }`).
+        return stringWidth(text, 'Helvetica', size)
+
+    def _run_for(self, runs, text, row_y):
+        for x, y, size, drawn in runs:
+            if drawn == text and abs(y - row_y) < 1:
+                return x, size
+        self.fail(f'{text!r} was not drawn on the row at y={row_y}.')
+
+    def _cash_row_y(self, runs):
+        for x, y, size, drawn in runs:
+            if drawn == self.cash.code:
+                return y
+        self.fail(f'The account number {self.cash.code!r} is missing from the PDF.')
+
+    def test_the_debit_amount_starts_after_the_account_number_ends(self):
+        runs = self._runs()
+        row_y = self._cash_row_y(runs)
+        code_x, code_size = self._run_for(runs, self.cash.code, row_y)
+        amount = f'{self.BIG_DEBIT:.2f}'
+        amount_x, _ = self._run_for(runs, amount, row_y)
+
+        code_ends = code_x + self._width(self.cash.code, code_size)
+        self.assertGreaterEqual(
+            amount_x, code_ends,
+            f'The debit amount is drawn at x={amount_x:.1f}, but the account '
+            f'number {self.cash.code} runs to x={code_ends:.1f} — they overlap '
+            f'on the page. Widen the columns in '
+            f'templates/finance/trial_balance_pdf.html.')
+
+    def test_each_column_heading_fits_on_one_line(self):
+        """A heading that wrapped was the visible half of the same bug.
+
+        `Account #` broke to `A` / `#` and `Debit Amount` to `Debit` / `Amount`,
+        which is how a too-narrow column announces itself before any data does.
+        """
+        runs = self._runs()
+        drawn = {text for _, _, _, text in runs}
+        for heading in ('Account #', 'Debit Amount', 'Credit Amount'):
+            self.assertIn(
+                heading, drawn,
+                f'{heading!r} was not drawn as one run, so it wrapped — its '
+                f'column is too narrow. Drawn runs: '
+                f'{sorted(t for t in drawn if len(t) < 20)}')
+
+    def test_the_blank_footer_cell_still_declares_its_width(self):
+        """The one-line cause, guarded where it is easy to undo.
+
+        `xhtml2pdf/tables.py` sets a column's width from every cell in it, last
+        writer wins, and for a cell with no child nodes it uses the sum of the
+        left and right padding — "nothing within the column can change the
+        width". The footer's empty `<th>` therefore overrode the heading's
+        width and squeezed the account-number column to 9pt. Deleting the width
+        from that cell, which looks like tidying, brings the whole bug back.
+        """
+        table = self._table_markup()
+        footer = table[table.index('<tfoot>'):]
+        blank = [cell for cell in re.findall(r'<th[^>]*>\s*</th>', footer)]
+        self.assertTrue(blank, 'The footer no longer has a blank cell — if the '
+                               'layout changed, this guard needs revisiting.')
+        for cell in blank:
+            self.assertIn(
+                'width', cell,
+                f'The blank footer cell {cell!r} has no width. xhtml2pdf will '
+                f'collapse its column to the padding and the amounts will '
+                f'print on top of the account numbers again.')
+
+    def test_the_declared_widths_fit_inside_the_page_frame(self):
+        """Overshooting the frame starves a column just as the blank cell did.
+
+        A4 portrait less the 15mm side margins is 180mm, and xhtml2pdf reads
+        px at 0.75pt, so the four columns have 680px between them. Past that,
+        xhtml2pdf has to take the difference out of some column, and a starved
+        column is what put the debit figures on top of the account numbers.
+        """
+        table = self._table_markup()
+        header = table[:table.index('</thead>')]
+        widths = [int(value) for value in
+                  re.findall(r'width:\s*(\d+)px', header)]
+        self.assertEqual(
+            len(widths), 4,
+            f'Expected a width on each of the four columns, found {widths}.')
+        frame_px = round(180 / 25.4 * 72 / 0.75)      # 180mm in px at 0.75pt/px
+        self.assertLessEqual(
+            sum(widths), frame_px,
+            f'The columns declare {sum(widths)}px inside a {frame_px}px frame. '
+            f'xhtml2pdf will starve one of them.')
+
+    def _table_markup(self):
+        import os
+
+        from django.conf import settings
+
+        path = os.path.join(settings.BASE_DIR, 'templates', 'finance',
+                            'trial_balance_pdf.html')
+        with open(path, encoding='utf-8') as handle:
+            source = handle.read()
+        start = source.index('<table class="tb">')
+        # Search from `start`: the letterhead above is a table too, and its
+        # closing tag is the first one in the file.
+        table = source[start:source.index('</table>', start)]
+        # The comments quote old widths while explaining them; the markup is
+        # what these checks are about.
+        return re.sub(r'\{%\s*comment\s*%\}.*?\{%\s*endcomment\s*%\}',
+                      '', table, flags=re.S)
