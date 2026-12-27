@@ -12,6 +12,36 @@ Real Estate Management ERP + corporate website for Samana Builders & Developers.
 > Production was wiped on 2026-11-22 and has since received live business data.
 > `AGENTS.md` remains the authoritative current operating guide.
 
+## Outbound providers switched ON (2026-12-27) — and SMS cannot deliver
+
+`EMAIL_ENABLED` / `SENDPK_ENABLED` / `WHATSAPP_ENABLED` are all True on production. Verified
+before flipping that nothing would flush: the 02:15 `retry_failed_notifications --days=2` cron
+selects `status='failed'` only, never `skipped`, and no failed row fell inside its window — the
+7 failures date from 1 and 4 December and the 2 skipped rows from 26 December, so none of them
+can be resent. Zero notifications were created during the switch.
+
+| Channel | State | Evidence |
+|---|---|---|
+| Email | **working** | SMTP to `smtp-relay.brevo.com:587` connected and authenticated |
+| WhatsApp | **working** | all six templates `APPROVED` on the WABA and wired to `.env` |
+| SMS | **cannot send** | SendPK: *"API Disabled! Your API key has expired."* |
+
+**The SendPK key must be regenerated** at `https://sendpk.com/dashboard/profile.php` and written
+to `SENDPK_API_KEY` in `/opt/samana/.env`, then `docker compose up -d web worker scheduler`. No
+code change and no redeploy. Until then every automated SMS logs a failure and the 02:15 cron
+retries it twice more; nothing wrong is delivered, and the channel starts working the moment the
+key is replaced, which is why it was left enabled rather than switched back off.
+
+Two things found while checking, neither harmful:
+
+- **`.env` carries a stale `DJANGO_DEBUG=True`.** It has no effect — `docker-compose.yml` sets
+  `DJANGO_DEBUG: "False"` and that wins, confirmed as `settings.DEBUG = False` in the running
+  container. It matters because `settings._provider_enabled` refuses to send when DEBUG is on,
+  so a reader checking `.env` alone would wrongly conclude the providers are still blocked.
+- **The four `SENDPK_TEMPLATE_*` lines in `.env` are empty**, but the IDs resolve anyway
+  (10901-10904) from the defaults in `settings.py`. The account is fixed-sms and rejects free
+  text, so those templates are what the automated sends use.
+
 ## Deployed 2026-12-27 — `a9d854a`, four fixes, no migration
 
 Four commits on `main`, built and deployed to production, then verified against it. Backup
@@ -69,10 +99,12 @@ PostgreSQL for this batch.
 > Final production state: **5 users / 4 customers / 4 bookings / 13 payments / 18 vouchers**,
 > 116 migrations, `finance_integrity_check` passing, all five containers up, zero errors.
 >
-> **Outbound providers are OFF** (`EMAIL_ENABLED` / `SENDPK_ENABLED` / `WHATSAPP_ENABLED` all
-> False), by the owner's instruction, pending their go-ahead. Until they are switched back on
-> the client receives no welcome emails, payment confirmations, installment reminders or
-> overdue alerts. `.env` backups are in `/root/pre-deploy-backup/`.
+> **Outbound providers were switched ON on 2026-12-27** at the owner's instruction — all three
+> of `EMAIL_ENABLED` / `SENDPK_ENABLED` / `WHATSAPP_ENABLED` are now True, so the client does
+> receive welcome emails, payment confirmations, installment reminders and overdue alerts.
+> `.env` backups are in `/root/pre-deploy-backup/`; the state before the switch is
+> `env-before-enabling-providers-20261227-172414`. See the section below for what each channel
+> can actually deliver — **SMS cannot**, its API key has expired.
 >
 > **Two bugs the production run found, both now fixed and both one root cause** — someone had
 > created `5.1.3.1 Hamza Sharif` under `5.1.3 Salaries Expenses`, which carries
