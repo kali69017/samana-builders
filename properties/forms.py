@@ -313,24 +313,50 @@ class PlotForm(forms.ModelForm):
         # price is a snapshot and must not be recalculated when the phase changes.
         price = cleaned.get('price')
         overridden = cleaned.get('price_overridden', False)
+
+        # What the phase rate would make this plot worth, if there is a rate.
+        phase_price = None
+        if phase and phase.price_per_marla and marla not in (None, 0):
+            phase_price = round(phase.price_per_marla * marla, 2)
+
         if self.instance.pk:
             price_changed = price is not None and price != self.instance.price
             cleaned['price_overridden'] = bool(overridden) or price_changed
             if price is None or price <= 0:
                 self.add_error('price', 'Price must be greater than 0.')
-        elif not overridden and phase and phase.price_per_marla and marla not in (None, 0):
-            cleaned['price'] = round(phase.price_per_marla * marla, 2)
+        elif price is None and phase_price is not None:
+            # Blank on create: derive it, which is what the import screen
+            # promises — "auto-calculated from the phase rate when left blank".
+            cleaned['price'] = phase_price
             cleaned['price_overridden'] = False
+        elif price is not None and price > 0:
+            # A price WAS supplied, so honour it.
+            #
+            # This branch used to be unreachable: the auto-fill tested only
+            # `price_overridden` and never whether a price had been given, so on
+            # create it overwrote whatever the user or the spreadsheet supplied.
+            # An import of a real price list came back priced at the phase rate
+            # — 3,000,000 saved as 10,000 (5 marla x 2,000) — and the booking
+            # price floor reads `Plot.total_cost`, so every booking on those
+            # plots would have been priced off the wrong figure.
+            cleaned['price'] = price
+            cleaned['price_overridden'] = bool(overridden) or (
+                phase_price is not None and price != phase_price)
         else:
             cleaned['price_overridden'] = bool(price)
             if price is None or price <= 0:
                 self.add_error('price', 'Price must be greater than 0. It is auto-calculated from the '
                                         'phase price per marla, or set a manual price.')
 
+        # Judge the deposit against the price that will actually be SAVED.
+        # Reading the pre-override local let a 300,000 deposit through against a
+        # saved price of 10,000 — a deposit thirty times the price, in the one
+        # rule written to stop exactly that.
+        final_price = cleaned.get('price')
         deposit = cleaned.get('holding_deposit')
         if deposit is None or deposit <= 0:
             self.add_error('holding_deposit', 'Holding deposit must be greater than 0.')
-        elif price and deposit > price:
+        elif final_price and deposit > final_price:
             self.add_error('holding_deposit', 'Holding deposit cannot exceed the price.')
 
         return cleaned

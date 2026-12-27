@@ -447,3 +447,133 @@ class PlotImportExcelTest(TestCase):
             allowed.extend(getattr(validator, 'allowed_extensions', []))
         self.assertIn('xlsx', allowed)
         self.assertIn('csv', allowed)
+
+
+class SuppliedPriceIsHonouredTest(TestCase):
+    """A price in the file or the form must not be replaced by the phase rate.
+
+    `PlotForm.clean` auto-filled the price from `phase.price_per_marla` on
+    create whenever `price_overridden` was false — without ever checking
+    whether a price had been supplied. So an import of a real price list came
+    back priced at the phase rate.
+
+    Observed on production: a row priced 3,000,000 (5 marla, phase rate 2,000)
+    saved as **10,000**. `Plot.total_cost` is the floor the booking form
+    enforces, so every booking on such a plot would be priced off that figure.
+
+    The existing tests in this module could not catch it: their fixture uses a
+    phase rate of 500,000 against a 5-marla row priced 2,500,000 — exactly
+    5 x 500,000 — so the overwritten value equalled the supplied one. These use
+    a rate that differs.
+    """
+
+    def setUp(self):
+        self.project = Project.objects.create(name='Rate Mismatch', location='Lahore')
+        # 2,000/marla, so a 5-marla plot derives to 10,000 — nothing like the
+        # prices a real sheet would carry.
+        self.phase = ProjectPhase.objects.create(
+            project=self.project, phase_number=1, name='Phase 1',
+            total_plots=10, price_per_marla=Decimal('2000'))
+
+    def commit(self, *rows):
+        parsed = parse_plot_csv(BytesIO(csv_bytes(*rows)), self.project)
+        return commit_plot_rows(parsed, self.project)
+
+    def test_a_supplied_price_survives_the_import(self):
+        created, failed, _ = self.commit(
+            row('P-1', size='5', price='3000000', deposit='300000'))
+        self.assertEqual((created, failed), (1, 0))
+        plot = Plot.objects.get()
+        self.assertEqual(
+            plot.price, Decimal('3000000'),
+            'the phase rate overwrote the price supplied in the file')
+
+    def test_a_supplied_price_is_marked_as_an_override(self):
+        self.commit(row('P-2', size='5', price='3000000', deposit='300000'))
+        self.assertTrue(Plot.objects.get().price_overridden)
+
+    def test_a_supplied_price_equal_to_the_rate_is_not_an_override(self):
+        """10,000 is exactly 5 x 2,000, so nothing was overridden."""
+        self.commit(row('P-3', size='5', price='10000', deposit='5000'))
+        plot = Plot.objects.get()
+        self.assertEqual(plot.price, Decimal('10000'))
+        self.assertFalse(plot.price_overridden)
+
+    def test_a_blank_price_still_derives_from_the_phase_rate(self):
+        """The documented behaviour — auto-calculate only when left blank."""
+        created, failed, _ = self.commit(
+            row('P-4', size='5', price='', deposit='5000'))
+        self.assertEqual((created, failed), (1, 0))
+        plot = Plot.objects.get()
+        self.assertEqual(plot.price, Decimal('10000'))
+        self.assertFalse(plot.price_overridden)
+
+    def test_total_cost_uses_the_supplied_price(self):
+        """`total_cost` is the booking price floor — it must reflect the sheet."""
+        self.commit(row('P-5', size='5', price='3000000', deposit='300000',
+                        dev='50000', lease='25000', other='10000'))
+        plot = Plot.objects.get()
+        self.assertEqual(plot.total_cost, Decimal('3085000'))
+
+
+class DepositIsCheckedAgainstTheSavedPriceTest(TestCase):
+    """The deposit rule must judge the price that is actually stored.
+
+    The check read the price captured *before* the auto-fill replaced it, so a
+    300,000 deposit passed against a saved price of 10,000 — a deposit thirty
+    times the price, slipping through the one rule written to prevent it.
+    """
+
+    def setUp(self):
+        self.project = Project.objects.create(name='Deposit Guard', location='Lahore')
+        self.phase = ProjectPhase.objects.create(
+            project=self.project, phase_number=1, name='Phase 1',
+            total_plots=10, price_per_marla=Decimal('2000'))
+
+    def test_a_deposit_above_the_derived_price_is_rejected(self):
+        """Blank price derives 10,000, so a 300,000 deposit must not pass."""
+        parsed = parse_plot_csv(BytesIO(csv_bytes(
+            row('D-1', size='5', price='', deposit='300000'))), self.project)
+        created, failed, _ = commit_plot_rows(parsed, self.project)
+        self.assertEqual((created, failed), (0, 1))
+        self.assertEqual(Plot.objects.count(), 0)
+
+    def test_no_saved_plot_ever_has_a_deposit_above_its_price(self):
+        """The invariant, stated plainly."""
+        for number, price, deposit in [('D-2', '3000000', '300000'),
+                                       ('D-3', '10000', '5000'),
+                                       ('D-4', '', '5000')]:
+            parsed = parse_plot_csv(BytesIO(csv_bytes(
+                row(number, size='5', price=price, deposit=deposit))), self.project)
+            commit_plot_rows(parsed, self.project)
+        for plot in Plot.objects.all():
+            self.assertLessEqual(
+                plot.holding_deposit, plot.price,
+                f'{plot.plot_number}: deposit {plot.holding_deposit} '
+                f'exceeds price {plot.price}')
+
+
+class WebPlotFormHonoursTypedPriceTest(TestCase):
+    """The same `clean` serves the web form, so check that path too."""
+
+    def setUp(self):
+        self.project = Project.objects.create(name='Web Form', location='Lahore')
+        self.phase = ProjectPhase.objects.create(
+            project=self.project, phase_number=1, name='Phase 1',
+            total_plots=10, price_per_marla=Decimal('2000'))
+
+    def test_a_typed_price_is_kept(self):
+        from .forms import PlotForm
+
+        form = PlotForm(data={
+            'plot_number': 'W-1', 'project': self.project.pk,
+            'phase': self.phase.pk, 'block': 'A', 'plot_type': 'residential',
+            'size_unit': 'marla', 'size_value': '5',
+            'price': '3000000', 'holding_deposit': '300000',
+            'status': 'available',
+        })
+        self.assertTrue(form.is_valid(), form.errors.as_json())
+        plot = form.save()
+        self.assertEqual(
+            plot.price, Decimal('3000000'),
+            'the web form let the phase rate overwrite a typed price')
