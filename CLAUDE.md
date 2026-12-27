@@ -7,10 +7,58 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Real Estate Management ERP + corporate website for Samana Builders & Developers. Django 6.0 + Django REST Framework backend serving two frontends: a server-rendered ERP (Django templates) and a corporate marketing site (also Django templates, with a compiled React build artifact in `frontend/dist/`). SQLite for dev, PostgreSQL for production.
 
 > Current operating guide: `AGENTS.md`.
-> Current production release: `3841e3c` on **`main`** (merged and deployed 2026-12-25). The
+> Current production release: `a9d854a` on **`main`** (deployed 2026-12-27). The
 > old rollback hazard is gone — `git pull origin main` on the server is now correct.
 > Production was wiped on 2026-11-22 and has since received live business data.
 > `AGENTS.md` remains the authoritative current operating guide.
+
+## Deployed 2026-12-27 — `a9d854a`, four fixes, no migration
+
+Four commits on `main`, built and deployed to production, then verified against it. Backup
+before the deploy: `/root/pre-deploy-backup/samana-20261227-115620.sql`.
+
+| Commit | What |
+|---|---|
+| `9a098c8` | Trial Balance PDF drew debit amounts on top of account numbers |
+| `cbfd3c3` | Plot create/import replaced every supplied price with the phase rate |
+| `5770597` | Permissions screen listed a dependent row above its prerequisite |
+| `a9d854a` | Numeric inputs start empty instead of showing a `0` to type over |
+
+**The PDF bug is not about column widths, which is where anyone will look first.**
+`xhtml2pdf/tables.py` sets a column's width from *every* cell in it, last writer wins, and for
+a cell with no child nodes it uses only the padding — *"If there are no child nodes, nothing
+within the column can change the width."* The totals row's blank `<th>` was therefore
+overriding the heading's declared width and pinning the account-number column to **9pt**. No
+width on the heading could ever survive it; percentages, a `<colgroup>` and `white-space:
+nowrap` were all tried and xhtml2pdf ignores the last two outright. The blank footer cell now
+declares a width of its own, and there is a test that fails if someone tidies it away.
+
+**`TrialBalancePdfLayoutTest` compares x positions, not extracted text.** Extraction finds both
+strings present and in the right order even while they are drawn on top of each other — the
+first version of that test passed against the broken template for exactly that reason. It now
+walks the page's text operators and checks each run starts after the previous one ends.
+
+**The blank-numeric change is two halves and the second is what makes it safe.** 58 numeric
+columns across 9 apps carry `default=0` so the column can stay NOT NULL. `BlankNumericModelForm`
+(`core/forms_base.py`) blanks the *initial* on a create form, and then restores the model
+default when the box comes back empty — Django's `construct_instance` skips a field only when
+it is **absent** from the POST data, and an empty input arrives as `''`, cleans to `None`, and
+would hit the NOT NULL column. Editing an existing row is untouched: a stored `0` is a fact,
+not a placeholder. Checked that no zero-defaulted numeric field carries a `MinValueValidator`
+above zero, so restoring a default can never fail its own validation.
+
+Verified **on production**, against PostgreSQL, with no rows left behind — a `PlotForm` create
+with the three charge columns blank was saved inside a transaction and rolled back:
+`dev=0.00 lease=0.00 other=0.00`, and `price=3000000.00 overridden=True`, which proves the
+price fix in the same run. 44 forms on the new base, 30 inputs rendered blank and optional.
+22 ERP pages and every create form returned 200, both exports and the public site returned 200,
+`finance_integrity_check` passed, no errors in the web log, and
+`EMAIL_ENABLED` / `SENDPK_ENABLED` / `WHATSAPP_ENABLED` all remain **False** per the owner's
+instruction.
+
+Tests: full suite **2,492 OK** before the commits; `finance` 383 OK; the eight apps whose forms
+changed 1,690 OK. Suite still runs on SQLite — the production checks above are what cover
+PostgreSQL for this batch.
 
 > **Shipped, tested and reset for handover (2026-12-25).** The whole uncommitted backlog — the
 > client-meeting batch, the security sweep, the API permission parity fix — shipped, was then
