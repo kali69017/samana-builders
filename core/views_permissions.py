@@ -6,7 +6,6 @@ them for one person without inventing a new role. The grid is diffed against
 creates **no row** — the user keeps following the template, and a later role
 change re-inherits everything that was never deviated from.
 """
-import json
 
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.models import User
@@ -209,14 +208,18 @@ def user_permissions_view(request, pk):
         'target_name': target.get_full_name() or target.username,
         'role_display': target.profile.get_role_display(),
         'groups': groups,
-        'maker_checker_json': json.dumps(maker_checker),
-        'dependency_json': json.dumps(
-            {code: {'view': view, 'area': area}
-             for code, (view, area) in VIEW_DEPENDENCY.items()}),
-        'payment_pair_json': json.dumps({
+        # Passed as plain Python so the template can use `json_script`, which
+        # serialises and escapes in one step. The previous `json.dumps` + `|safe`
+        # was correct in fact — the data is built from module constants, never
+        # user input — but `properties.tests_stage1_xss` bans `|safe` outright
+        # in templates, and that blanket rule is worth more than this exception.
+        'maker_checker_data': maker_checker,
+        'dependency_data': {code: {'view': view, 'area': area}
+                            for code, (view, area) in VIEW_DEPENDENCY.items()},
+        'payment_pair_data': {
             'codes': ['payments.create', 'payments.verify'],
             'note': PAYMENT_MAKER_CHECKER_NOTE,
-        }),
+        },
         'override_count': sum(1 for row in rows if row['override']),
         'granted_count': sum(1 for row in rows if row['override'] == 'grant'),
         'revoked_count': sum(1 for row in rows if row['override'] == 'revoke'),

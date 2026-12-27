@@ -195,9 +195,10 @@ Three rules this template keeps:
     </main>
 </div>
 
-<script id="permDependencies" type="application/json">{{ dependency_json|safe }}</script>
-<script id="permMakerChecker" type="application/json">{{ maker_checker_json|safe }}</script>
-<script id="permPaymentPair" type="application/json">{{ payment_pair_json|safe }}</script>
+{# `json_script` serialises and escapes in one step, so no escaping bypass. #}
+{{ dependency_data|json_script:"permDependencies" }}
+{{ maker_checker_data|json_script:"permMakerChecker" }}
+{{ payment_pair_data|json_script:"permPaymentPair" }}
 <script>
 (function () {
   'use strict';
