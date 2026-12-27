@@ -311,7 +311,21 @@ class SMSService:
 
     @staticmethod
     def check_balance():
-        """Return the remaining SendPK credit, or None on failure."""
+        """Return the remaining SendPK credit, or None on failure.
+
+        SendPK capitalises the field — the live reply is
+        ``{"Package": "1", "Balance": "4900.00 PKR", "Expiry": "2027-04-18"}``
+        — so reading ``'balance'`` returned None on a *successful* call and the
+        channel looked dead while the account was funded and working. The lookup
+        is case-insensitive rather than renamed to `Balance`, because the error
+        shape uses lowercase keys and there is no guarantee the provider is
+        consistent between them.
+
+        A failure is logged with the provider's own words: the difference
+        between "Invalid Username Or Password Or API KEY" and "API Disabled!
+        Your API key has expired" is the difference between a wrong key and a
+        lapsed account, and swallowing it costs an afternoon.
+        """
         if not getattr(settings, 'SENDPK_ENABLED', False):
             return None
         try:
@@ -322,10 +336,16 @@ class SMSService:
             )
             resp.raise_for_status()
             data = resp.json()
+            results = data.get('results') or []
             if str(data.get('success', '')).lower() == 'true':
-                results = data.get('results', [])
                 if results:
-                    return results[0].get('balance')
+                    row = {str(key).lower(): value for key, value in results[0].items()}
+                    return row.get('balance')
+                return None
+            detail = ''
+            if results and isinstance(results[0], dict):
+                detail = results[0].get('error') or ''
+            logger.error(f"Balance check refused by SendPK: {detail or data}")
             return None
         except Exception as e:
             logger.error(f"Balance check failed: {e}")
