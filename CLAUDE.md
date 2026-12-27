@@ -12,7 +12,7 @@ Real Estate Management ERP + corporate website for Samana Builders & Developers.
 > Production was wiped on 2026-11-22 and has since received live business data.
 > `AGENTS.md` remains the authoritative current operating guide.
 
-## Outbound providers switched ON (2026-12-27) — and SMS cannot deliver
+## Outbound providers switched ON (2026-12-27) — all three delivering
 
 `EMAIL_ENABLED` / `SENDPK_ENABLED` / `WHATSAPP_ENABLED` are all True on production. Verified
 before flipping that nothing would flush: the 02:15 `retry_failed_notifications --days=2` cron
@@ -24,13 +24,25 @@ can be resent. Zero notifications were created during the switch.
 |---|---|---|
 | Email | **working** | SMTP to `smtp-relay.brevo.com:587` connected and authenticated |
 | WhatsApp | **working** | all six templates `APPROVED` on the WABA and wired to `.env` |
-| SMS | **cannot send** | SendPK: *"API Disabled! Your API key has expired."* |
+| SMS | **working** | SendPK balance **4,900.00 PKR**, account expiry **2027-04-18** |
 
-**The SendPK key must be regenerated** at `https://sendpk.com/dashboard/profile.php` and written
-to `SENDPK_API_KEY` in `/opt/samana/.env`, then `docker compose up -d web worker scheduler`. No
-code change and no redeploy. Until then every automated SMS logs a failure and the 02:15 cron
-retries it twice more; nothing wrong is delivered, and the channel starts working the moment the
-key is replaced, which is why it was left enabled rather than switched back off.
+**The SendPK key was replaced the same day.** The one originally in `.env` was refused with
+*"API Disabled! Your API key has expired"*; the owner regenerated it and the new key reads the
+balance cleanly. `.env` backup before the swap:
+`/root/pre-deploy-backup/env-before-sendpk-key-20261227-180143`.
+
+**Two keys were offered and the first was the one already installed** — byte-identical. That was
+only diagnosable because SendPK answers a *recognised* key on a lapsed account differently from
+one it has never seen:
+
+| Key | SendPK says |
+|---|---|
+| unrecognised | `Invalid Username Or Password Or API KEY` |
+| real key, lapsed account | `API Disabled! Your API key has expired` |
+
+Keep that distinction in mind before pasting another key: the first error is fixed by the right
+key, the second is not fixed by any key. `check_balance` now logs the provider's own wording
+for exactly this reason.
 
 Two things found while checking, neither harmful:
 
@@ -41,6 +53,15 @@ Two things found while checking, neither harmful:
 - **The four `SENDPK_TEMPLATE_*` lines in `.env` are empty**, but the IDs resolve anyway
   (10901-10904) from the defaults in `settings.py`. The account is fixed-sms and rejects free
   text, so those templates are what the automated sends use.
+
+**`SMSService.check_balance` was broken the whole time** (`e73a099`). SendPK capitalises the
+field — `{"Package": "1", "Balance": "4900.00 PKR", "Expiry": "2027-04-18"}` — and the code read
+`results[0].get('balance')`, so it returned None on a *successful* call. It was found only
+because the raw HTTP call succeeded against the same account in the same minute that
+`check_balance()` returned None; anyone trusting the helper would have concluded a funded,
+working account was dead. The lookup is now case-insensitive rather than renamed, since the
+error shape uses lowercase keys. `notifications/tests_sendpk_balance.py` pins all three live
+reply shapes.
 
 ## Deployed 2026-12-27 — `a9d854a`, four fixes, no migration
 
