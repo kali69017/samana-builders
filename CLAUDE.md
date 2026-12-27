@@ -12,6 +12,44 @@ Real Estate Management ERP + corporate website for Samana Builders & Developers.
 > Production was wiped on 2026-11-22 and has since received live business data.
 > `AGENTS.md` remains the authoritative current operating guide.
 
+## Handed over clean (2026-12-27) — empty database, one superadmin
+
+Production was rebuilt from scratch for client delivery. **Full backup taken first and
+verified** in `/root/pre-delivery-backup/` (stamp `20261227-192254`): custom-format dump (86
+tables), a plain-SQL fallback, both media volumes, and the `.env`. That directory is **not**
+touched by the nightly prune, unlike `/root/backups`, whose pre-wipe dumps age out after 14
+days — so it is the permanent copy of everything that existed before handover.
+
+**The database was dropped and rebuilt from migrations rather than emptied table by table.**
+Across 86 tables with foreign keys, selective deletion leaves orphans and leaves every ID
+sequence where it was; `DROP DATABASE` + `migrate` cannot. The client's first customer is
+`CUS-00001` again.
+
+What went: 6 users, 5 customers, 5 projects, 5 plots, 5 bookings, 15 payments, 5 receipts,
+2 refunds, 19 vouchers / 38 lines, 9 expenses, 3 employees, 12 leads, 274 audit entries, 54
+notification logs, and all 25 uploaded files from both media volumes.
+
+What stayed, because the ERP does not function without it:
+
+- **29 account heads**, seeded by `finance/0011`. All **10 system-role accounts** are present
+  and all are leaves — verified explicitly, because `VoucherLine.clean` posts to leaves only
+  and a non-leaf system account is what produced the payroll 500 in December.
+- One fewer head than before the wipe: the stray `Hamza Sharif` account someone had created
+  under a system account is gone, and `AccountHead.clean` now refuses to recreate it.
+- `CompanySettings` (singleton, recreated by `load()`).
+
+Login: **`superadmin`**, role `super_admin`, with an explicit `UserProfile` — a superuser is
+treated as super_admin regardless, but an account with no profile is what
+`audit_dashboard_access` exists to flag.
+
+Verified after: 116 migrations applied / 0 pending, 86 tables, every business table at 0,
+`finance_integrity_check` passes, 13 ERP pages return 200 including the create forms, all five
+containers up, no errors once the startup migrate race settled.
+
+**Outbound providers remain ON and the `.env` holds the client's own accounts and balances**
+(owner confirmed, 2026-12-27) — email, SendPK and WhatsApp all live, SendPK reading 4,884 PKR.
+The client's first real customer therefore gets a genuine welcome email and SMS.
+
 ## Outbound providers switched ON (2026-12-27) — all three delivering
 
 `EMAIL_ENABLED` / `SENDPK_ENABLED` / `WHATSAPP_ENABLED` are all True on production. Verified
