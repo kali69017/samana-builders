@@ -634,10 +634,19 @@ def salary_slip_add_item_view(request, pk):
         except (SalaryComponent.DoesNotExist, ValueError, TypeError):
             messages.error(request, 'Invalid component.')
             return redirect('hr_salary_slip_detail', pk=pk)
+        # Why this amount, this month. Kept on the line rather than in the
+        # slip's notes so it travels with the deduction it explains and
+        # reaches the employee on their payslip.
+        reason = (request.POST.get('reason') or '').strip()[:200]
         item, created = SalarySlipItem.objects.get_or_create(
-            slip=slip, component=component, defaults={'amount': amount})
+            slip=slip, component=component,
+            defaults={'amount': amount, 'reason': reason})
         if not created:
             item.amount = amount
+            # Re-submitting the row without a reason must not silently wipe
+            # one already recorded; clearing it is a deliberate act elsewhere.
+            if reason:
+                item.reason = reason
             item.save()
         slip.recalculate()
         messages.success(request, f'Item {component.name} added/updated.')

@@ -371,6 +371,16 @@ class SalarySlipItem(models.Model):
     slip = models.ForeignKey(SalarySlip, on_delete=models.CASCADE, related_name='items')
     component = models.ForeignKey(SalaryComponent, on_delete=models.CASCADE, related_name='slip_items')
     amount = models.DecimalField(max_digits=15, decimal_places=2, default=0)
+    reason = models.CharField(
+        max_length=200, blank=True,
+        help_text='Why this amount, this month — e.g. "3 late arrivals in '
+                  'December". Shown to the employee on their payslip.',
+    )
+
+    @property
+    def is_deduction(self):
+        return self.component.component_type == 'deduction'
+
 
     def __str__(self):
         return f"{self.slip.employee.full_name} - {self.component.name}: {self.amount}"

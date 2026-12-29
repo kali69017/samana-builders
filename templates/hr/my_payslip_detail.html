@@ -99,7 +99,14 @@ is read-only by construction.
                     <tbody>
                         {% for item in deductions %}
                         <tr>
-                            <td>{{ item.component.name }}</td>
+                            <td>
+                                {{ item.component.name }}
+                                {# The whole point of the field: the employee can #}
+                                {# see why, not just how much. #}
+                                {% if item.reason %}
+                                <div style="font-size:12px; color:var(--text-muted); margin-top:2px;">{{ item.reason }}</div>
+                                {% endif %}
+                            </td>
                             <td style="text-align:right;">Rs. {{ item.amount|floatformat:2 }}</td>
                         </tr>
                         {% empty %}

@@ -27,6 +27,7 @@
         .net { margin-top: 10px; border: 2px solid #111; padding: 9px 11px; }
         .net .amount { font-size: 15px; font-weight: bold; }
         .words { font-style: italic; color: #333; margin-top: 3px; }
+        .reason { font-size: 9px; color: #555; margin-top: 2px; }
         .provisional { border: 1.5px solid #b45309; background: #fffbeb; color: #92400e;
                        padding: 8px 10px; margin-bottom: 12px; font-weight: bold; }
         .footer { color: #777; font-size: 8.5px; text-align: center; }
@@ -83,7 +84,13 @@
         <thead><tr><th>Component</th><th class="num" style="width:28%;">Amount (Rs.)</th></tr></thead>
         <tbody>
             {% for item in deductions %}
-            <tr><td>{{ item.component.name }}</td><td class="num">{{ item.amount|floatformat:2 }}</td></tr>
+            <tr>
+                <td>
+                    {{ item.component.name }}
+                    {% if item.reason %}<div class="reason">{{ item.reason }}</div>{% endif %}
+                </td>
+                <td class="num">{{ item.amount|floatformat:2 }}</td>
+            </tr>
             {% empty %}
             <tr><td colspan="2" style="color:#777;">No deductions.</td></tr>
             {% endfor %}
