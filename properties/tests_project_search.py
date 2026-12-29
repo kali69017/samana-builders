@@ -108,3 +108,73 @@ class ProjectSearchScriptTest(TestCase):
         """blur fires before click and closes the list, eating the choice."""
         script = self._script()
         self.assertIn("addEventListener('mousedown'", script)
+
+
+class OneControlPerFieldTest(TestCase):
+    """Only one project control is visible, but the other is still there.
+
+    The search box and the <select> were both on screen, which is two inputs
+    for one value — the sort of thing that leaves a user wondering which one
+    counts. The select is now hidden *by the script*, after the combobox has
+    wired itself up.
+    """
+
+    def setUp(self):
+        self.user = User.objects.create_user('pm3', 'pm3@example.com', 'pass12345')
+        UserProfile.objects.update_or_create(
+            user=self.user, defaults={'role': 'management'})
+        self.client.force_login(self.user)
+
+    def _page(self):
+        return self.client.get(reverse('plot_create')).content.decode()
+
+    def test_the_select_ships_visible_and_is_hidden_by_script(self):
+        """Hiding it in the template or in CSS would strand a no-JS user.
+
+        They would see no project control at all: the combobox is only usable
+        with scripting, and the select would already be gone.
+        """
+        html = self._page()
+        self.assertIn('id="project-select-fallback"', html)
+        marker = html.index('id="project-select-fallback"')
+        tag_end = html.index('>', marker)
+        self.assertNotIn('hidden', html[marker:tag_end],
+                         'the fallback is hidden before any script runs')
+        self.assertIn("getElementById('project-select-fallback')", html)
+        self.assertIn('fallback.hidden = true', html)
+
+    def test_the_project_error_sits_outside_the_hidden_block(self):
+        """Or a required-project error would be invisible once JS hides it.
+
+        Posting without a project is the case that matters: the message
+        belongs to the `project` field, whose <select> is hidden by then.
+        """
+        response = self.client.post(reverse('plot_create'), {
+            'plot_number': 'A-8', 'plot_type': 'residential',
+            'size_unit': 'marla', 'size_value': '5',
+            'price': '100000', 'holding_deposit': '10000',
+            'status': 'available',
+        })
+        html = response.content.decode()
+        # Target the project error by id. Matching on the message text alone
+        # found the summary at the top of the page instead, which made an
+        # earlier version of this test pass against the broken layout.
+        error_at = html.index('id="project-error"')
+        fallback_at = html.index('id="project-select-fallback"')
+        self.assertLess(
+            error_at, fallback_at,
+            'the project error is rendered inside the block the script hides, '
+            'so the user would be bounced back with nothing explaining why')
+        self.assertIn('This field is required',
+                      html[error_at:fallback_at],
+                      'the project error element is empty')
+
+    def test_a_missing_project_still_reports_itself(self):
+        response = self.client.post(reverse('plot_create'), {
+            'plot_number': 'A-9', 'plot_type': 'residential',
+            'size_unit': 'marla', 'size_value': '5',
+            'price': '100000', 'holding_deposit': '10000',
+            'status': 'available',
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('project', response.context['form'].errors)

@@ -52,7 +52,7 @@
                                The <select> below is still the posted field and
                                still works on its own if scripting is off.
                             {% endcomment %}
-                            <label for="project-search">Search Project</label>
+                            <label for="project-search">Project *</label>
                             <div class="combo" id="project-combo">
                                 <input type="text" id="project-search" class="form-control"
                                        placeholder="Type a project name" autocomplete="off"
@@ -60,9 +60,20 @@
                                        aria-controls="project-suggestions">
                                 <ul class="combo-list" id="project-suggestions" role="listbox" hidden></ul>
                             </div>
-                            <label style="margin-top:8px;" for="{{ form.project.id_for_label }}">Project *</label>
-                            {{ form.project }}
-                            <div class="form-error">{{ form.project.errors }}</div>
+                            <div class="form-hint">Start typing, or click the box to see every project.</div>
+                            {# The error belongs to `project`, but it is kept out of the #}
+                            {# block below so it is still visible once that block is hidden. #}
+                            <div class="form-error" id="project-error">{{ form.project.errors }}</div>
+                            {% comment %}
+                               The <select> is the field that posts and the only
+                               control without JavaScript. Once the combobox has
+                               wired itself up it hides this, because two inputs
+                               for one value is just something else to get wrong.
+                            {% endcomment %}
+                            <div id="project-select-fallback">
+                                <label style="margin-top:8px;" for="{{ form.project.id_for_label }}">Project *</label>
+                                {{ form.project }}
+                            </div>
                         </div>
                         <div class="form-group">
                             <label for="{{ form.phase.id_for_label }}">Phase</label>
@@ -468,6 +479,12 @@ document.addEventListener('DOMContentLoaded', function () {
             return option.value && option.value === projectSel.value;
         })[0];
         if (current) projectSearch.value = current.text;
+
+        // Only now hide the duplicate. Doing it in CSS or in the template
+        // would leave anyone without JavaScript — or with it broken — unable
+        // to choose a project at all, since the combobox would never appear.
+        var fallback = document.getElementById('project-select-fallback');
+        if (fallback) fallback.hidden = true;
     }
 
     function updatePrice() {
