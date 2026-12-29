@@ -243,7 +243,16 @@ def office_expenses_view(request):
         # Unlike `expenses_view`, this page's total has always described the
         # *filtered* set — that is what its office/status dropdowns already do,
         # so the search follows the same rule rather than the other page's.
-        'total_amount': expenses.aggregate(t=Sum('amount'))['t'] or 0,
+        #
+        # `OfficeExpense` has no rejected state (draft/pending/approved/paid),
+        # so the rejected-expenses bug on the other page cannot happen here.
+        # The analogue is `draft`: not submitted, not approved, not spent. It
+        # is excluded from the headline unless the user has deliberately
+        # filtered to drafts, in which case a total of them is what they asked
+        # for and the filter is on screen saying so.
+        'total_amount': (
+            expenses if status_filter == 'draft' else expenses.exclude(status='draft')
+        ).aggregate(t=Sum('amount'))['t'] or 0,
     }
     return render(request, 'finance/office_expenses.html', context)
 

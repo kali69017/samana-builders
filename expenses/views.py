@@ -29,20 +29,31 @@ def _expense_log(request, action, expense, extra=''):
 def expenses_view(request):
     expenses = Expense.objects.select_related('project', 'created_by').all()
 
+    # Money that was asked for and refused is not money spent. A rejected
+    # expense keeps its row — it is the record of what was turned down, by
+    # whom and when — but it must not reach any of the figures below, and it
+    # used to reach all of them: reject a 5,000 expense and "Total Expenses"
+    # still read 5,000 higher, which is how this was reported.
+    #
+    # The ledger was never wrong. Rejecting posts no voucher, so Financial
+    # Reports and the Trial Balance already excluded it; only this page's own
+    # arithmetic disagreed with them.
+    counted = expenses.exclude(status='rejected')
+
     # The stat cards, the per-type breakdown and the per-project table all
     # describe the whole book and are deliberately computed off the *unfiltered*
     # queryset — searching for one vendor must not make "Total Expenses" read as
     # that vendor's total. Only the table below is filtered. Same split as
     # `core.views.customers_view`, which this search is modelled on.
-    total_expenses = expenses.aggregate(total=Sum('amount'))['total'] or 0
-    expense_count = expenses.count()
+    total_expenses = counted.aggregate(total=Sum('amount'))['total'] or 0
+    expense_count = counted.count()
 
     month_start = timezone.localdate().replace(day=1)
-    month_expenses = expenses.filter(expense_date__gte=month_start).aggregate(t=Sum('amount'))['t'] or 0
+    month_expenses = counted.filter(expense_date__gte=month_start).aggregate(t=Sum('amount'))['t'] or 0
 
     by_type = []
     for t_key, t_label in Expense.EXPENSE_TYPES:
-        agg = expenses.filter(expense_type=t_key).aggregate(total=Sum('amount'), count=Count('id'))
+        agg = counted.filter(expense_type=t_key).aggregate(total=Sum('amount'), count=Count('id'))
         by_type.append({
             'key': t_key,
             'label': t_label,
@@ -58,7 +69,10 @@ def expenses_view(request):
         revenue = Payment.objects.filter(
             status='verified', booking__plot__project=project,
         ).aggregate(t=Sum('amount'))['t'] or 0
-        spend = project.expenses.aggregate(t=Sum('amount'))['t'] or 0
+        # Same rule: a refused expense must not make a project look less
+        # profitable than it is, here or in the chart built from these rows.
+        spend = project.expenses.exclude(status='rejected').aggregate(
+            t=Sum('amount'))['t'] or 0
         project_rows.append({
             'project': project,
             'revenue': revenue,
