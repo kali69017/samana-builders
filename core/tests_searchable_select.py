@@ -134,3 +134,54 @@ class ComponentContractTest(TestCase):
         source = script()
         self.assertNotIn('var label =', source)
         self.assertIn('var labelEl =', source)
+
+
+class ListEscapesTheCardTest(TestCase):
+    """The suggestion list must not be painted over by the next card.
+
+    Every card in this ERP carries `animate-fade-up`, whose keyframes apply a
+    transform — and a transform creates a stacking context. A z-index on the
+    list could therefore only ever compete inside its own card, so the card
+    below simply painted over it. The role filter on the users page came out
+    with one option visible and the rest hidden behind "System Users".
+
+    Neither a bigger z-index nor `position: fixed` helps: a transformed
+    ancestor becomes the containing block for fixed descendants as well. The
+    list has to be attached to <body>, outside every card.
+    """
+
+    def test_the_list_is_attached_to_the_body(self):
+        source = script()
+        self.assertIn('document.body.appendChild(list)', source)
+        self.assertNotIn('wrap.appendChild(list)', source,
+                         'the list is back inside the card wrapper')
+
+    def test_it_is_positioned_from_script(self):
+        """Being on <body>, it no longer sits under the field on its own."""
+        source = script()
+        self.assertIn('getBoundingClientRect', source)
+        self.assertIn('function place', source)
+
+    def test_it_follows_the_field_when_the_page_moves(self):
+        source = script()
+        self.assertIn("addEventListener('scroll', track, true)", source)
+        self.assertIn("addEventListener('resize', track)", source)
+        self.assertIn("removeEventListener('scroll', track, true)", source,
+                      'the scroll listener is never removed')
+
+    def test_clicking_a_focused_box_reopens_the_list(self):
+        """Clicking an already-focused input fires no `focus` event.
+
+        Without this, picking an option and then clicking the box again did
+        nothing: the only way back to the list was to click elsewhere first.
+        """
+        self.assertIn("addEventListener('click'", script())
+
+    def test_the_stylesheet_no_longer_positions_it_against_the_wrapper(self):
+        path = os.path.join(settings.BASE_DIR, 'static', 'css', 'erp.css')
+        with open(path, encoding='utf-8') as handle:
+            css = handle.read()
+        block = css[css.index('.ss-list {'):css.index('}', css.index('.ss-list {'))]
+        self.assertNotIn('top: calc(100%', block,
+                         'the list is positioned relative to a wrapper it no '
+                         'longer lives in')

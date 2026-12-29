@@ -839,8 +839,10 @@ select[multiple].form-control { background-image: none; min-height: 120px; paddi
    Long dropdowns are replaced by a type-to-filter box. The original
    <select> stays in the DOM, hidden, and is still the field that posts. */
 .ss-combo { position: relative; }
+/* Positioned from script and attached to <body>: the cards animate with a
+   transform, which creates a stacking context a z-index here cannot escape. */
 .ss-list {
-    position: absolute; z-index: 60; left: 0; right: 0; top: calc(100% + 2px);
+    position: absolute; z-index: 9999;
     margin: 0; padding: 4px; list-style: none; max-height: 260px; overflow-y: auto;
     background: var(--card, #fff); border: 1px solid var(--border);
     border-radius: 8px; box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12);

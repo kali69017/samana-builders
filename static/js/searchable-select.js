@@ -97,8 +97,19 @@
         list.hidden = true;
 
         wrap.appendChild(input);
-        wrap.appendChild(list);
         select.parentNode.insertBefore(wrap, select);
+
+        // The list lives on <body>, not next to the input.
+        //
+        // Every card in this ERP carries `animate-fade-up`, whose keyframes
+        // set a transform — and a transform creates a stacking context, so a
+        // z-index on the list only ever competed with its own card's
+        // contents. The card below simply painted over it, which is how the
+        // role filter on the users page came out half hidden behind "System
+        // Users". Raising the z-index cannot fix that, and neither can
+        // `position: fixed`: a transformed ancestor becomes the containing
+        // block for fixed descendants too. Leaving the card is the fix.
+        document.body.appendChild(list);
 
         // Point the select's own <label> at the input, so clicking the label
         // focuses the control the user can actually see.
@@ -115,9 +126,32 @@
         var activeIndex = -1;
         var shown = [];
 
+        function place() {
+            var rect = input.getBoundingClientRect();
+            var below = window.innerHeight - rect.bottom;
+            list.style.width = rect.width + 'px';
+            list.style.left = (rect.left + window.pageXOffset) + 'px';
+            // Open upwards when the bottom of the window is closer than the
+            // list is tall, so the choices are not off the screen.
+            if (below < 180 && rect.top > below) {
+                list.style.top = 'auto';
+                list.style.bottom =
+                    (window.innerHeight - rect.top - window.pageYOffset + 2) + 'px';
+            } else {
+                list.style.bottom = 'auto';
+                list.style.top = (rect.bottom + window.pageYOffset + 2) + 'px';
+            }
+        }
+
+        function track() {
+            if (!list.hidden) place();
+        }
+
         function close() {
             list.hidden = true;
             list.innerHTML = '';
+            window.removeEventListener('scroll', track, true);
+            window.removeEventListener('resize', track);
             input.setAttribute('aria-expanded', 'false');
             input.removeAttribute('aria-activedescendant');
             activeIndex = -1;
@@ -182,8 +216,7 @@
                 empty.className = 'ss-empty';
                 empty.textContent = 'No matches';
                 list.appendChild(empty);
-                list.hidden = false;
-                input.setAttribute('aria-expanded', 'true');
+                reveal();
                 shown = [];
                 return;
             }
@@ -221,9 +254,18 @@
                     ' more - keep typing to narrow it down';
                 list.appendChild(more);
             }
+            reveal();
+            activeIndex = -1;
+        }
+
+        function reveal() {
             list.hidden = false;
             input.setAttribute('aria-expanded', 'true');
-            activeIndex = -1;
+            place();
+            // The list no longer moves with the field, so follow it. Capture
+            // phase: the scroll may happen in any pane, not just the window.
+            window.addEventListener('scroll', track, true);
+            window.addEventListener('resize', track);
         }
 
         function syncFromSelect() {
@@ -246,6 +288,13 @@
 
         input.addEventListener('focus', function () {
             open(input.value.trim().toLowerCase());
+        });
+
+        // Clicking a box that already has focus fires no `focus` event, so
+        // after picking something, clicking it again did nothing at all — the
+        // one way back to the list was to click elsewhere first.
+        input.addEventListener('click', function () {
+            if (list.hidden) open(input.value.trim().toLowerCase());
         });
 
         input.addEventListener('keydown', function (event) {
