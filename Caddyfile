@@ -3,7 +3,12 @@ samanabuilders.com, www.samanabuilders.com {
 
     # Serve uploaded files (customer images/documents, logos) from the shared
     # media volume. Gunicorn/whitenoise only serve static, not media.
-    handle /media/* {
+    #
+    # handle_path, NOT handle: file_server resolves the whole request path
+    # against root, so `handle /media/*` + `root /app/media` went looking for
+    # /app/media/media/<file> and 404d every upload ever made. handle_path
+    # strips the matched prefix before the lookup.
+    handle_path /media/* {
         root * /app/media
         file_server
     }
