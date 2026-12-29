@@ -3,7 +3,11 @@ from django import forms
 from django.core.exceptions import ValidationError
 from django.contrib.auth.models import User
 from django.db import transaction
-from .models import Customer, CustomerLedgerEntry, CustomerNominee, format_cnic, format_phone
+from .models import (
+    Customer, CustomerLedgerEntry, CustomerNominee, CustomerDocument,
+    CUSTOMER_DOCUMENT_EXTENSIONS, CUSTOMER_DOCUMENT_MAX_BYTES,
+    format_cnic, format_phone,
+)
 from core.forms_base import BlankNumericModelForm
 
 
@@ -252,3 +256,68 @@ class CustomerNomineeForm(BlankNumericModelForm):
             validate_cnic(cnic)
             return format_cnic(cnic)
         return cnic
+
+class MultipleFileInput(forms.ClearableFileInput):
+    """``<input type="file" multiple>``. Django ships no multi-file widget."""
+    allow_multiple_selected = True
+
+
+class CustomerDocumentMultiField(forms.FileField):
+    """A ``FileField`` that cleans a list of uploads instead of one.
+
+    Each file is validated on its own so a single bad attachment names itself
+    in the error rather than failing the whole upload anonymously. Same shape
+    as ``hr.forms.MultiFileField``; kept separate only because the allowed
+    extensions and size limit belong to the customers app.
+    """
+
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault('widget', MultipleFileInput(attrs={
+            'class': 'form-control',
+            'multiple': True,
+            'accept': ','.join(f'.{ext}' for ext in CUSTOMER_DOCUMENT_EXTENSIONS),
+        }))
+        kwargs.setdefault('error_messages', {})
+        kwargs['error_messages'].setdefault(
+            'required', 'Choose at least one file to upload.')
+        super().__init__(*args, **kwargs)
+
+    def clean(self, data, initial=None):
+        files = data if isinstance(data, (list, tuple)) else ([data] if data else [])
+        cleaned = []
+        for upload in files:
+            single = super().clean(upload, initial)
+            if single in self.empty_values:
+                continue
+            name = getattr(single, 'name', '') or ''
+            ext = name.rsplit('.', 1)[-1].lower() if '.' in name else ''
+            if ext not in CUSTOMER_DOCUMENT_EXTENSIONS:
+                raise ValidationError(
+                    f'"{name}" is a .{ext or "?"} file. Allowed types: '
+                    f'{", ".join(CUSTOMER_DOCUMENT_EXTENSIONS)}.')
+            # An empty upload never reaches here: FileField.to_python raises
+            # "The submitted file is empty." first. Only the size ceiling is
+            # ours to enforce.
+            size = getattr(single, 'size', 0) or 0
+            if size > CUSTOMER_DOCUMENT_MAX_BYTES:
+                limit_mb = CUSTOMER_DOCUMENT_MAX_BYTES // (1024 * 1024)
+                raise ValidationError(f'"{name}" is larger than {limit_mb} MB.')
+            cleaned.append(single)
+        # `required` has to be enforced here. The base class checks the raw
+        # value, which for a multi-upload is a list it does not understand, so
+        # submitting the form with nothing selected validated cleanly and the
+        # view cheerfully reported "0 document(s) uploaded".
+        if not cleaned and self.required:
+            raise ValidationError(self.error_messages['required'], code='required')
+        return cleaned
+
+
+class CustomerDocumentForm(forms.Form):
+    """Attach one or more documents to an existing customer."""
+    title = forms.CharField(
+        max_length=100, required=False,
+        widget=forms.TextInput(attrs={'class': 'form-control',
+                                      'placeholder': 'e.g. CNIC copy'}),
+        help_text='Optional. Ignored when several files are selected.',
+    )
+    documents = CustomerDocumentMultiField(required=True, label='File(s)')

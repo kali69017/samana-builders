@@ -9,7 +9,7 @@ from django.urls import reverse
 
 from core.models import AuditLog, UserProfile
 
-from .forms import EmployeeForm
+from .forms import EmployeeDocumentForm, EmployeeForm
 from .models import Department, Employee, EmployeeDocument
 
 
@@ -240,3 +240,52 @@ class EmployeeDocumentPermissionTest(TestCase):
                 self.assertEqual(delete.status_code, 302)
                 self.assertEqual(delete.url, reverse('dashboard'))
                 self.assertTrue(EmployeeDocument.objects.filter(pk=self.doc.pk).exists())
+
+
+class EmptyDocumentUploadTest(TestCase):
+    """Uploading nothing must be refused, not reported as a success.
+
+    `MultiFileField.clean` returned `[]` for an empty submission without
+    consulting `required`, because the base `FileField` validates the raw
+    value and a multi-upload hands it a list it does not understand. The form
+    then validated, `employee_document_upload_view` looped over nothing, and
+    the user was told "0 document(s) uploaded." — with an audit entry saying
+    the same thing.
+    """
+
+    def setUp(self):
+        self.user = User.objects.create_user('hr2', 'hr2@example.com', 'pass12345')
+        UserProfile.objects.create(user=self.user, role='hr')
+        self.client.force_login(self.user)
+        self.employee = Employee.objects.create(
+            first_name='Doc', last_name='Owner',
+            joining_date=date(2026, 1, 1), status='active')
+
+    def test_the_upload_form_refuses_an_empty_submission(self):
+        form = EmployeeDocumentForm({'title': 'CNIC'}, {})
+        self.assertFalse(form.is_valid())
+        self.assertIn('at least one file', ' '.join(form.errors['documents']))
+
+    def test_the_view_does_not_claim_success_for_nothing(self):
+        response = self.client.post(
+            reverse('hr_employee_document_upload', args=[self.employee.pk]),
+            {'title': 'CNIC'}, follow=True)
+        body = response.content.decode()
+        self.assertEqual(self.employee.documents.count(), 0)
+        self.assertNotIn('0 document(s) uploaded', body)
+        self.assertIn('at least one file', body)
+
+    def test_no_audit_entry_is_written_for_an_empty_upload(self):
+        before = AuditLog.objects.filter(model_name='EmployeeDocument').count()
+        self.client.post(
+            reverse('hr_employee_document_upload', args=[self.employee.pk]),
+            {'title': 'CNIC'}, follow=True)
+        self.assertEqual(
+            AuditLog.objects.filter(model_name='EmployeeDocument').count(), before,
+            'an empty upload still recorded an audit entry')
+
+    def test_documents_stay_optional_on_the_employee_form(self):
+        """The create/edit form must not start demanding an attachment."""
+        form = EmployeeForm({})
+        form.is_valid()
+        self.assertNotIn('documents', form.errors)

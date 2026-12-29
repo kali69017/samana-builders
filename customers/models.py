@@ -198,3 +198,61 @@ class CustomerNominee(models.Model):
     class Meta:
         verbose_name = 'Customer Nominee'
         verbose_name_plural = 'Customer Nominees'
+
+#: What a customer document may be, and how large. Mirrors the employee
+#: equivalent in `hr.models` — the same people upload the same kinds of scan.
+CUSTOMER_DOCUMENT_EXTENSIONS = ['pdf', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'doc', 'docx']
+CUSTOMER_DOCUMENT_MAX_BYTES = 10 * 1024 * 1024  # 10 MB
+
+
+class CustomerDocument(models.Model):
+    """A titled file attached to a customer (CNIC scan, agreement, proof...).
+
+    ``Customer.document`` is a single ``FileField``, so uploading a second file
+    silently replaced the first: the new name went into the column and the old
+    file stayed on disk with nothing pointing at it. It could not be listed,
+    opened or deleted from the ERP, because no row recorded that it existed.
+
+    This is the same child-model shape as ``hr.EmployeeDocument`` and
+    ``properties.PlotDocument``. ``Customer.document`` is deliberately left in
+    place — the API serializers and ``core.backup`` both read it — and anything
+    uploaded through it is mirrored into a row here, so this table is the
+    complete list.
+
+    The file uses the default storage rather than ``protected_storage``, which
+    keeps it reachable at /media/ with no login. That matches how customer
+    documents already behaved and is the owner's explicit decision to defer
+    (2026-12-29); `hr.EmployeeDocument` shows the gated alternative when it is
+    time to change it.
+    """
+
+    customer = models.ForeignKey(
+        Customer, on_delete=models.CASCADE, related_name='documents')
+    title = models.CharField(max_length=100)
+    file = models.FileField(upload_to='customers/documents/')
+    uploaded_by = models.ForeignKey(
+        User, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='customer_documents_uploaded')
+    uploaded_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-uploaded_at', '-id']
+        verbose_name = 'Customer Document'
+        verbose_name_plural = 'Customer Documents'
+
+    def __str__(self):
+        return f"{self.title} ({self.customer.customer_id})"
+
+    @property
+    def filename(self):
+        import os
+        return os.path.basename(self.file.name) if self.file else ''
+
+    @property
+    def extension(self):
+        import os
+        return os.path.splitext(self.file.name)[1].lstrip('.').lower() if self.file else ''
+
+    @property
+    def is_image(self):
+        return self.extension in {'jpg', 'jpeg', 'png', 'gif', 'webp'}

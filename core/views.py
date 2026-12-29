@@ -667,6 +667,7 @@ def customer_create_view(request):
                     nominee = nominee_form.save(commit=False)
                     nominee.customer = customer
                     nominee.save()
+                _mirror_customer_document(customer, request.user)
             # Send a welcome email on successful creation. Wrapped inside
             # send_customer_welcome so a broken email can never break the
             # customer transaction that just succeeded.
@@ -717,6 +718,30 @@ def customer_profile_create_view(request):
     })
 
 
+def _mirror_customer_document(customer, user):
+    """Record a file uploaded through `Customer.document` in the child table.
+
+    Two upload paths now exist — the single field on the customer form, and
+    the multi-file control on the detail page. Without this, a file uploaded
+    through the first would be absent from the list built from the second, and
+    the list is meant to be the complete picture.
+
+    The file is not copied: the row points at the name already saved, so there
+    is one file on disk with two references to it.
+    """
+    from customers.models import CustomerDocument
+    import os
+
+    name = customer.document.name if customer.document else ''
+    if not name:
+        return
+    if CustomerDocument.objects.filter(customer=customer, file=name).exists():
+        return
+    CustomerDocument.objects.create(
+        customer=customer, title=os.path.basename(name)[:100],
+        file=name, uploaded_by=user)
+
+
 @login_required
 @management_or_above
 def customer_edit_view(request, pk):
@@ -746,6 +771,10 @@ def customer_edit_view(request, pk):
                     nominee.save()
                 elif nominee_instance and not nominee_form.cleaned_data.get('nominee_name'):
                     nominee_instance.delete()
+                # A replacement uploaded through the single field is recorded
+                # here too, so the detail page lists it alongside the rest
+                # instead of it quietly superseding what came before.
+                _mirror_customer_document(updated, request.user)
             AuditLog.objects.create(
                 user=request.user, action='update', model_name='Customer',
                 object_id=customer.customer_id,
@@ -856,14 +885,85 @@ def customer_detail_view(request, pk):
         .order_by('-payment_date', '-created_at')
     )
     nominee = getattr(customer, 'nominee', None)
+    from customers.forms import CustomerDocumentForm
     context = {
         'customer': customer,
         'bookings': bookings,
         'payments': payments,
         'latest_payment': payments.first(),
         'nominee': nominee,
+        # Every document, not just the one `Customer.document` happens to hold.
+        'documents': customer.documents.select_related('uploaded_by').all(),
+        'document_form': CustomerDocumentForm(),
     }
     return render(request, 'customer_detail.html', context)
+
+
+@login_required
+@management_or_above
+@require_POST
+def customer_document_upload_view(request, pk):
+    """Attach one or more documents to an existing customer."""
+    from customers.forms import CustomerDocumentForm
+    from customers.models import CustomerDocument
+
+    customer = get_object_or_404(Customer, pk=pk)
+    form = CustomerDocumentForm(request.POST, request.FILES)
+    if form.is_valid():
+        uploads = form.cleaned_data['documents']
+        title = (form.cleaned_data.get('title') or '').strip()
+        for upload in uploads:
+            CustomerDocument.objects.create(
+                customer=customer,
+                # A supplied title wins for a single upload; for several files
+                # the filename is clearer than "CNIC copy (2)".
+                title=(title if title and len(uploads) == 1
+                       else (getattr(upload, 'name', '') or 'Document'))[:100],
+                file=upload,
+                uploaded_by=request.user,
+            )
+        AuditLog.objects.create(
+            user=request.user, action='create', model_name='CustomerDocument',
+            object_id=customer.customer_id,
+            description=f'Uploaded {len(uploads)} document(s) to {customer.full_name}',
+            ip_address=request.META.get('REMOTE_ADDR'),
+        )
+        messages.success(
+            request,
+            f'{len(uploads)} document(s) uploaded.' if len(uploads) != 1
+            else 'Document uploaded.')
+    else:
+        for error in form.errors.get('documents', []) or form.non_field_errors():
+            messages.error(request, error)
+    return redirect('customer_detail', pk=customer.pk)
+
+
+@login_required
+@management_or_above
+@require_POST
+def customer_document_delete_view(request, pk):
+    """Remove one document from a customer, file included."""
+    from customers.models import CustomerDocument
+
+    document = get_object_or_404(
+        CustomerDocument.objects.select_related('customer'), pk=pk)
+    customer = document.customer
+    title = document.title
+    # `Customer.document` may still point at this same file — the backfilled
+    # row does. Clear it too, or the header keeps offering a dead link.
+    if customer.document and customer.document.name == document.file.name:
+        customer.document = None
+        customer.save(update_fields=['document'])
+    document.file.delete(save=False)
+    document.delete()
+    AuditLog.objects.create(
+        user=request.user, action='delete', model_name='CustomerDocument',
+        object_id=customer.customer_id,
+        description=f'Deleted document "{title}" from {customer.full_name}',
+        ip_address=request.META.get('REMOTE_ADDR'),
+    )
+    messages.success(request, f'Document "{title}" deleted.')
+    return redirect('customer_detail', pk=customer.pk)
 
 
 @login_required

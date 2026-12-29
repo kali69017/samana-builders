@@ -254,6 +254,8 @@ CAPABILITY_BY_URL_NAME = {
     'customers': 'customers.view',
     'customer_detail': 'customers.view',
     'customer_create': 'customers.manage',
+    'customer_document_upload': 'customers.manage',
+    'customer_document_delete': 'customers.manage',
     'customer_edit': 'customers.manage',
     'customer_nominee_manage': 'customers.view',
     'customer_do_not_contact': 'customers.view',

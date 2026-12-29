@@ -57,6 +57,67 @@
             </div>
         </div>
 
+        {% comment %}
+           Every document, not just whichever one `Customer.document` happens
+           to hold. That field is a single FileField, so re-uploading used to
+           replace the previous file and leave it on disk with nothing
+           pointing at it — unlistable and undeletable from the ERP.
+        {% endcomment %}
+        <div class="card animate-fade-up stagger-1">
+            <div class="card-header" style="display:flex; justify-content:space-between; align-items:center;">
+                <h3>📎 Documents{% if documents %} <span class="badge badge-info" style="font-size:12px;">{{ documents|length }}</span>{% endif %}</h3>
+            </div>
+            <div style="padding:0 20px 18px 20px;">
+                {% if documents %}
+                <div style="display:flex; flex-direction:column; gap:8px; margin-bottom:16px;">
+                    {% for doc in documents %}
+                    <div style="display:flex; align-items:center; gap:12px; padding:10px 12px; border:1px solid var(--border); border-radius:8px;">
+                        <span style="font-size:20px; flex-shrink:0;">{% if doc.is_image %}🖼️{% else %}📄{% endif %}</span>
+                        <div style="flex:1; min-width:0;">
+                            <div style="font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">{{ doc.title }}</div>
+                            <div style="font-size:12px; color:var(--text-muted);">
+                                {{ doc.uploaded_at|date:"d M Y, g:i a" }}
+                                {% if doc.uploaded_by %} · {{ doc.uploaded_by.get_full_name|default:doc.uploaded_by.username }}{% endif %}
+                                {% if doc.extension %} · {{ doc.extension|upper }}{% endif %}
+                            </div>
+                        </div>
+                        <a href="{{ doc.file.url }}" target="_blank" rel="noopener" class="btn btn-sm btn-secondary" style="flex-shrink:0;">View</a>
+                        {% if can_delete %}
+                        <form method="post" action="{% url 'customer_document_delete' doc.pk %}" style="flex-shrink:0;"
+                              onsubmit="return confirm('Delete &quot;{{ doc.title|escapejs }}&quot;? The file is removed permanently.');">
+                            {% csrf_token %}
+                            <button type="submit" class="btn btn-sm btn-danger">Delete</button>
+                        </form>
+                        {% endif %}
+                    </div>
+                    {% endfor %}
+                </div>
+                {% else %}
+                <p style="color:var(--text-muted); margin:0 0 16px 0;">No documents uploaded yet.</p>
+                {% endif %}
+
+                {% if can_manage_customers %}
+                <form method="post" action="{% url 'customer_document_upload' customer.pk %}"
+                      enctype="multipart/form-data"
+                      style="display:flex; gap:10px; align-items:flex-end; flex-wrap:wrap; border-top:1px solid var(--border); padding-top:14px;">
+                    {% csrf_token %}
+                    <div style="flex:1; min-width:180px;">
+                        <label for="{{ document_form.title.id_for_label }}" class="detail-label">Title (optional)</label>
+                        {{ document_form.title }}
+                    </div>
+                    <div style="flex:2; min-width:220px;">
+                        <label for="{{ document_form.documents.id_for_label }}" class="detail-label">File(s)</label>
+                        {{ document_form.documents }}
+                    </div>
+                    <button type="submit" class="btn btn-primary btn-sm">Upload</button>
+                </form>
+                <div style="font-size:12px; color:var(--text-muted); margin-top:8px;">
+                    Several files can be selected at once. PDF, Word or image, up to 10 MB each.
+                </div>
+                {% endif %}
+            </div>
+        </div>
+
         <!-- Quick Actions -->
         <div class="card animate-fade-up stagger-1" style="padding:16px 20px;">
             <div style="display:flex; gap:10px; flex-wrap:wrap;">

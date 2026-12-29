@@ -32,12 +32,13 @@ class MultiFileField(forms.FileField):
             'multiple': True,
             'accept': ','.join(f'.{ext}' for ext in EMPLOYEE_DOCUMENT_EXTENSIONS),
         }))
+        kwargs.setdefault('error_messages', {})
+        kwargs['error_messages'].setdefault(
+            'required', 'Choose at least one file to upload.')
         super().__init__(*args, **kwargs)
 
     def clean(self, data, initial=None):
-        if not data:
-            return []
-        files = data if isinstance(data, (list, tuple)) else [data]
+        files = data if isinstance(data, (list, tuple)) else ([data] if data else [])
         cleaned = []
         for upload in files:
             single = super().clean(upload, initial)
@@ -50,13 +51,21 @@ class MultiFileField(forms.FileField):
                     f'"{name}" is a .{ext or "?"} file. Allowed types: '
                     f'{", ".join(EMPLOYEE_DOCUMENT_EXTENSIONS)}.'
                 )
+            # An empty upload never reaches here: FileField.to_python raises
+            # "The submitted file is empty." first. Only the ceiling is ours.
             size = getattr(single, 'size', 0) or 0
-            if size == 0:
-                raise ValidationError(f'"{name}" appears to be empty.')
             if size > EMPLOYEE_DOCUMENT_MAX_BYTES:
                 limit_mb = EMPLOYEE_DOCUMENT_MAX_BYTES // (1024 * 1024)
                 raise ValidationError(f'"{name}" is larger than {limit_mb} MB.')
             cleaned.append(single)
+        # `required` has to be enforced here. The base class checks the raw
+        # value, which for a multi-upload is a list it does not understand, so
+        # submitting with nothing selected validated cleanly and
+        # `employee_document_upload_view` reported "0 document(s) uploaded."
+        # as a success — and wrote an audit entry saying the same.
+        # `EmployeeForm.documents` is required=False and so is unaffected.
+        if not cleaned and self.required:
+            raise ValidationError(self.error_messages['required'], code='required')
         return cleaned
 
 

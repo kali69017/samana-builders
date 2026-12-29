@@ -51,6 +51,7 @@ def erp_context(request):
         # that then refused the user (finding F17).
         'can_view_installments': has('installments.view'),
         'can_view_customers': has('customers.view'),
+        'can_manage_customers': has('customers.manage'),
         'can_view_bookings': has('bookings.view'),
         'can_view_properties': has('properties.view'),
         # Section *headers* gate on the union of what they contain, so a user

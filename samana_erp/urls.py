@@ -34,6 +34,8 @@ urlpatterns = [
     path('customers/<int:pk>/nominee/', core_views.customer_nominee_manage_view, name='customer_nominee_manage'),
     path('customers/<int:pk>/do-not-contact/', core_views.customer_do_not_contact_view, name='customer_do_not_contact'),
     path('customers/<int:pk>/delete/', core_views.customer_delete_view, name='customer_delete'),
+    path('customers/<int:pk>/documents/upload/', core_views.customer_document_upload_view, name='customer_document_upload'),
+    path('customer-documents/<int:pk>/delete/', core_views.customer_document_delete_view, name='customer_document_delete'),
     
     # Properties
     path('properties/', core_views.properties_view, name='properties'),
