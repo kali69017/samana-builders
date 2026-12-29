@@ -201,7 +201,14 @@ def refunds_view(request):
         'status_choices': Refund.STATUS_CHOICES,
         'total_count': Refund.objects.count(),
         'pending_count': Refund.objects.filter(status='pending').count(),
-        'total_amount': Refund.objects.aggregate(t=Sum('amount'))['t'] or 0,
+        # A rejected refund is money that was never paid back, so it does not
+        # belong in "Total Amount". Same rule as the payments list: if the
+        # user has filtered to rejected, a total of those is what they asked
+        # for.
+        'total_amount': (
+            Refund.objects.filter(status='rejected') if status_filter == 'rejected'
+            else Refund.objects.exclude(status='rejected')
+        ).aggregate(t=Sum('amount'))['t'] or 0,
     }
     return render(request, 'refunds.html', context)
 

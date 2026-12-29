@@ -2,6 +2,7 @@ from django import forms
 from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.validators import FileExtensionValidator
+from django.db.models import Q
 from .models import UserProfile, Lead, LeadNote, Agent, AgentCommissionPayment, CompanySettings
 from core.forms_base import BlankNumericModelForm
 
@@ -224,7 +225,26 @@ class LeadForm(BlankNumericModelForm):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.fields['assigned_to'].queryset = User.objects.filter(is_active=True).order_by('username')
+        # Staff only. `Customer.user` is the portal login handed to a buyer, so
+        # those accounts were appearing in the list of people a lead could be
+        # assigned to — a customer cannot work a lead, and seeing their own
+        # name there invites assigning one to them by mistake.
+        assignable = (
+            User.objects.filter(is_active=True)
+            .exclude(customer__isnull=False)
+            .order_by('username')
+        )
+        # Keep whoever is already on the lead selectable even if they would now
+        # be filtered out — a login issued to a customer after the lead was
+        # assigned would otherwise make the form unsaveable, or silently drop
+        # the assignment on the next edit.
+        current = getattr(self.instance, 'assigned_to_id', None)
+        if current and not assignable.filter(pk=current).exists():
+            assignable = (
+                User.objects.filter(Q(pk=current) | Q(pk__in=assignable))
+                .order_by('username')
+            )
+        self.fields['assigned_to'].queryset = assignable
         self.fields['name'].required = False
         self.fields['email'].required = False
         self.fields['phone'].required = False

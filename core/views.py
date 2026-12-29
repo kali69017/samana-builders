@@ -1973,8 +1973,25 @@ def payments_view(request):
 
     today = timezone.localdate()
     month_start = today.replace(day=1)
-    total_amount = payments.aggregate(total=Sum('amount'))['total'] or 0
-    month_amount = payments.filter(payment_date__gte=month_start).aggregate(total=Sum('amount'))['total'] or 0
+
+    # A payment that was refused, bounced or reversed is money that did not
+    # arrive, and the card is labelled "Total Amount (Rs.)". Summing every
+    # status counted all three as though they had — the same fault found on
+    # the expenses page, where rejecting a 5,000 expense left the headline
+    # 5,000 too high.
+    #
+    # Statuses still in flight (draft, pending, under_clearing, partially
+    # applied) keep counting: they are recorded payments that have not failed.
+    # What "collected" means is a narrower question, and the dashboard and
+    # Financial Reports already answer it from verified payments only.
+    #
+    # Filtering to one of the excluded statuses keeps its own total, because
+    # then it is exactly what was asked for and the filter is on screen.
+    failed_statuses = ('rejected', 'bounced', 'reversed')
+    counted = (payments if status_filter in failed_statuses
+               else payments.exclude(status__in=failed_statuses))
+    total_amount = counted.aggregate(total=Sum('amount'))['total'] or 0
+    month_amount = counted.filter(payment_date__gte=month_start).aggregate(total=Sum('amount'))['total'] or 0
 
     all_payments = Payment.objects.all()
     type_counts = {
