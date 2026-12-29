@@ -132,6 +132,61 @@ document.addEventListener('DOMContentLoaded', function () {
         }
     }
 
+    // Django reads the formset by index: phases-0-*, phases-1-*, and so on,
+    // contiguously, with TOTAL_FORMS saying how many to expect. Pulling a card
+    // out of the DOM without fixing both leaves it hunting for fields the
+    // browser never sent, and it reports "This field is required." against
+    // inputs that are no longer on the page — errors with nowhere to fix them.
+    function reindexForms() {
+        var cards = container.querySelectorAll('[data-phase-form]');
+        Array.prototype.forEach.call(cards, function (card, index) {
+            card.querySelectorAll('[name], [id], label[for]').forEach(function (el) {
+                if (el.name) {
+                    el.name = el.name.replace(/^phases-\d+-/, 'phases-' + index + '-');
+                }
+                if (el.id) {
+                    el.id = el.id.replace(/^id_phases-\d+-/, 'id_phases-' + index + '-');
+                }
+                if (el.htmlFor) {
+                    el.htmlFor = el.htmlFor.replace(
+                        /^id_phases-\d+-/, 'id_phases-' + index + '-');
+                }
+            });
+        });
+        totalInput.value = cards.length;
+    }
+
+    // A saved phase is removed by ticking its DELETE box, not by deleting the
+    // card — the server has to be told. Show that it is pending removal and
+    // offer the way back, because the checkbox itself is hidden and a refused
+    // save re-renders the card looking perfectly normal with DELETE still set.
+    function markPendingRemoval(card, pending) {
+        var del = card.querySelector('input[name$="-DELETE"]');
+        var remove = card.querySelector('.remove-phase');
+        if (del) del.checked = pending;
+        card.classList.toggle('phase-pending-removal', pending);
+        card.style.opacity = pending ? '0.55' : '';
+        var title = card.querySelector('.phase-form-title');
+        if (title) {
+            var tag = title.querySelector('.phase-removal-tag');
+            if (pending && !tag) {
+                tag = document.createElement('span');
+                tag.className = 'badge badge-danger phase-removal-tag';
+                tag.style.marginLeft = '8px';
+                tag.textContent = 'Will be removed on save';
+                title.appendChild(tag);
+            } else if (!pending && tag) {
+                tag.remove();
+            }
+        }
+        if (remove) {
+            remove.textContent = pending ? 'Undo remove' : 'Remove';
+            remove.classList.toggle('btn-danger', !pending);
+            remove.classList.toggle('btn-secondary', pending);
+        }
+        updateCounters();
+    }
+
     function wireCard(card) {
         var remove = card.querySelector('.remove-phase');
         if (remove) {
@@ -140,14 +195,20 @@ document.addEventListener('DOMContentLoaded', function () {
                 var del = card.querySelector('input[name$="-DELETE"]');
                 var idInput = card.querySelector('input[name$="-id"]');
                 if (del && idInput && idInput.value) {
-                    del.checked = true;
-                    card.hidden = true;
-                    card.style.display = 'none';
+                    markPendingRemoval(card, !del.checked);
                 } else {
                     card.remove();
+                    // Both halves, or the formset reads past the end.
+                    reindexForms();
                 }
                 updateCounters();
             });
+        }
+        // A refused save re-renders with DELETE still ticked. Without this the
+        // phase looks untouched and would vanish on the next save.
+        var existingDelete = card.querySelector('input[name$="-DELETE"]');
+        if (existingDelete && existingDelete.checked) {
+            markPendingRemoval(card, true);
         }
         card.querySelectorAll('input[name$="-total_plots"], input[name$="-price_per_marla"]').forEach(function (input) {
             input.addEventListener('input', updateCounters);
