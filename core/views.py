@@ -2289,6 +2289,10 @@ def customer_profile_pdf_view(request, pk):
 
 # ─── USERS (admin/super_admin only; management read-only) ──────────────────────────
 
+#: Value used by the users-page role filter to mean "has a portal login".
+#: Deliberately not a member of `UserProfile.ROLE_CHOICES` — see `users_view`.
+CUSTOMER_FILTER = 'customer'
+
 @login_required
 @management_or_above
 def users_view(request):
@@ -2302,14 +2306,27 @@ def users_view(request):
             | Q(last_name__icontains=search)
             | Q(email__icontains=search)
         )
-    if role_filter:
+    # "Customer" is not a role. A portal login is an ordinary User with a
+    # `Customer` row pointing at it, and it still carries whatever profile role
+    # it was given, so it cannot be found by filtering on the role column.
+    if role_filter == CUSTOMER_FILTER:
+        users = users.filter(customer__isnull=False)
+    elif role_filter:
         users = users.filter(profile__role=role_filter)
+
     role_choices = [(k, v) for k, v in UserProfile.ROLE_CHOICES if k != 'super_admin']
+    # Kept separate from `role_choices` on purpose. That list also fills the
+    # per-row dropdown that *changes* a user's role, and "Customer" is not a
+    # role anyone can be given — offering it there would write a value
+    # `UserProfile.role` does not accept.
+    filter_choices = role_choices + [(CUSTOMER_FILTER, 'Customer (portal login)')]
+
     return render(request, 'users.html', {
         'users': users,
         'search': search,
         'role_filter': role_filter,
         'role_choices': role_choices,
+        'filter_choices': filter_choices,
         'active_count': User.objects.filter(is_active=True).count(),
         'admin_count': User.objects.filter(profile__role__in=['super_admin', 'admin']).count(),
     })

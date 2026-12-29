@@ -54,7 +54,9 @@
                         style="min-width:260px; flex:1;">
                     <select name="role" class="form-control" style="min-width:170px; width:auto;">
                         <option value="">All roles</option>
-                        {% for key, label in role_choices %}
+                        {# filter_choices, not role_choices: this list has the #}
+                        {# Customer entry, which is not an assignable role. #}
+                        {% for key, label in filter_choices %}
                         <option value="{{ key }}" {% if role_filter == key %}selected{% endif %}>{{ label }}</option>
                         {% endfor %}
                     </select>
