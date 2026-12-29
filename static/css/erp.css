@@ -834,3 +834,29 @@ select[multiple].form-control { background-image: none; min-height: 120px; paddi
   table { font-size: 10.5px; }
   a { text-decoration: none; color: #000; }
 }
+
+/* ── Searchable select (static/js/searchable-select.js) ──────────────────
+   Long dropdowns are replaced by a type-to-filter box. The original
+   <select> stays in the DOM, hidden, and is still the field that posts. */
+.ss-combo { position: relative; }
+.ss-list {
+    position: absolute; z-index: 60; left: 0; right: 0; top: calc(100% + 2px);
+    margin: 0; padding: 4px; list-style: none; max-height: 260px; overflow-y: auto;
+    background: var(--card, #fff); border: 1px solid var(--border);
+    border-radius: 8px; box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
+}
+.ss-list[hidden] { display: none; }
+.ss-option {
+    padding: 8px 10px; border-radius: 6px; cursor: pointer;
+    font-size: 14px; color: var(--text-primary);
+}
+.ss-option[aria-selected="true"], .ss-option:hover { background: var(--bg); }
+.ss-option mark { background: transparent; font-weight: 700; color: inherit; }
+.ss-option.ss-disabled { opacity: 0.5; cursor: default; }
+.ss-group {
+    padding: 6px 10px 2px; font-size: 11px; font-weight: 700;
+    text-transform: uppercase; letter-spacing: 0.5px; color: var(--text-muted);
+}
+.ss-empty { padding: 8px 10px; font-size: 13px; color: var(--text-muted); }
+
+@media print { .ss-list { display: none !important; } }

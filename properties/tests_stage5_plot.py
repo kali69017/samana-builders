@@ -40,7 +40,13 @@ class PlotPhaseDropdownTests(TestCase):
         response = self.client.get('/properties/plot/create/')
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.context['form'].fields['phase'].queryset.count(), 0)
-        self.assertContains(response, 'id="project-search"')
+        # The search used to be a bespoke input on this page (id="project-search").
+        # It is now `static/js/searchable-select.js`, which upgrades any long
+        # dropdown in the ERP, so what matters here is that the project field
+        # is a plain select and the component is on the page to enhance it.
+        self.assertContains(response, 'searchable-select.js')
+        self.assertContains(response, 'name="project"')
+        self.assertNotContains(response, 'id="project-search"')
         self.assertContains(response, 'data-initial-phase')
 
     def test_plot_form_sections_and_block_hint(self):

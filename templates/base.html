@@ -86,6 +86,8 @@
         window.SAMANA_IS_AUTHED = {% if user.is_authenticated %}true{% else %}false{% endif %};
     </script>
     <script src="{% static 'js/erp.js' %}?v=4"></script>
+    {# Upgrades long dropdowns to type-to-filter; see the file for the rules. #}
+    <script src="{% static 'js/searchable-select.js' %}?v=1"></script>
 
     {% block extra_scripts %}{% endblock %}
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
