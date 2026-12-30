@@ -39,14 +39,15 @@ def _log(request, action, model, object_id, description):
 def company_settings_view(request):
     settings_obj = CompanySettings.load()
     if request.method == 'POST':
-        form = CompanySettingsForm(request.POST, request.FILES, instance=settings_obj)
+        form = CompanySettingsForm(request.POST, request.FILES,
+                                   instance=settings_obj, actor=request.user)
         if form.is_valid():
             form.save()
             _log(request, 'update', 'CompanySettings', 1, 'Updated company settings')
             messages.success(request, 'Company settings updated successfully!')
             return redirect('company_settings')
     else:
-        form = CompanySettingsForm(instance=settings_obj)
+        form = CompanySettingsForm(instance=settings_obj, actor=request.user)
     return render(request, 'company_settings.html', {'form': form})
 
 

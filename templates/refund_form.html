@@ -1,2 +1,69 @@
 {% extends 'base_form.html' %}
 {% block title %}{{ title }} - Samana Builders ERP{% endblock %}
+
+{% block form_intro %}
+<div class="card" id="refund-breakdown" hidden
+     style="margin-bottom:16px; padding:14px 18px; border-left:3px solid var(--accent-blue, #1e40af);">
+    <div style="font-size:13px; font-weight:700; color:var(--text-primary); margin-bottom:6px;">
+        Suggested refund
+    </div>
+    <div id="refund-breakdown-body" style="font-size:13px; color:var(--text-secondary);"></div>
+    <div style="font-size:12px; color:var(--text-muted); margin-top:6px;">
+        The amount is filled in for you and can be changed. The limit is the
+        full refundable figure, not this suggestion.
+    </div>
+</div>
+{% endblock %}
+
+{% block extra_scripts %}
+<script>
+document.addEventListener('DOMContentLoaded', function () {
+    var booking = document.querySelector('[name="booking"]');
+    var amount = document.querySelector('[name="amount"]');
+    var panel = document.getElementById('refund-breakdown');
+    var body = document.getElementById('refund-breakdown-body');
+    if (!booking || !amount || !panel) return;
+
+    // Only ever fill a box the user has not typed into. Overwriting a figure
+    // somebody entered deliberately would be worse than offering nothing.
+    var touched = false;
+    amount.addEventListener('input', function () { touched = true; });
+
+    function money(value) {
+        var n = parseFloat(value || '0');
+        return 'Rs. ' + n.toLocaleString('en-PK', { maximumFractionDigits: 2 });
+    }
+
+    function load() {
+        var id = booking.value;
+        if (!id) { panel.hidden = true; return; }
+        // The URL is built from a template tag with a placeholder id, so the
+        // route stays the single source of truth for its own shape.
+        var url = '{% url "refund_suggestion_json" 0 %}'.replace(/0\/$/, id + '/');
+        fetch(url, { headers: { 'X-Requested-With': 'XMLHttpRequest' } })
+            .then(function (r) { return r.ok ? r.json() : null; })
+            .then(function (data) {
+                if (!data) { panel.hidden = true; return; }
+                var retained = (parseFloat(data.refundable) - parseFloat(data.suggested));
+                body.innerHTML =
+                    'Collected <strong>' + money(data.collected) + '</strong>' +
+                    (parseFloat(data.already_refunded) > 0
+                        ? ' · already refunded <strong>' + money(data.already_refunded) + '</strong>'
+                        : '') +
+                    ' · refundable <strong>' + money(data.refundable) + '</strong><br>' +
+                    'At <strong>' + parseFloat(data.percentage) + '%</strong> → ' +
+                    '<strong>' + money(data.suggested) + '</strong>' +
+                    ' · retained <strong>' + money(retained.toFixed(2)) + '</strong>';
+                panel.hidden = false;
+                if (!touched) amount.value = data.suggested;
+            })
+            .catch(function () { panel.hidden = true; });
+    }
+
+    booking.addEventListener('change', load);
+    // The select may already carry a value when the form comes back with
+    // errors, or when it was pre-selected.
+    if (booking.value) load();
+});
+</script>
+{% endblock %}

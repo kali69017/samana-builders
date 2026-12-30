@@ -147,6 +147,7 @@ urlpatterns = [
 
     # Refunds
     path('refunds/', views_workflow.refunds_view, name='refunds'),
+    path('refunds/suggestion/<int:pk>/', views_workflow.refund_suggestion_json_view, name='refund_suggestion_json'),
     path('refunds/create/', views_workflow.refund_create_view, name='refund_create'),
     path('refunds/<int:pk>/approve/', views_workflow.refund_approve_view, name='refund_approve'),
     path('refunds/<int:pk>/process/', views_workflow.refund_process_view, name='refund_process'),

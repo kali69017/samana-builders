@@ -305,11 +305,39 @@ class AgentCommissionPaymentForm(BlankNumericModelForm):
 
 
 class CompanySettingsForm(BlankNumericModelForm):
+    """Company settings. One field is narrower than the rest.
+
+    The page is `admin_or_above`, which is right for a phone number or a
+    receipt footer. `refund_percentage` decides how much money leaves the
+    business on every cancellation, so it is super-admin only — removed from
+    the form entirely for anyone else, which also means a hand-made POST
+    cannot set it: a field that is not on the form is never read from the
+    submitted data.
+    """
+
+    #: Not editable by an `admin`; see the class docstring.
+    SUPER_ADMIN_ONLY_FIELDS = ('refund_percentage',)
+
+    def __init__(self, *args, **kwargs):
+        self.actor = kwargs.pop('actor', None)
+        super().__init__(*args, **kwargs)
+        if not self._actor_is_super_admin():
+            for name in self.SUPER_ADMIN_ONLY_FIELDS:
+                self.fields.pop(name, None)
+
+    def _actor_is_super_admin(self):
+        actor = self.actor
+        if actor is None or not getattr(actor, 'is_authenticated', False):
+            return False
+        if actor.is_superuser:
+            return True
+        return getattr(getattr(actor, 'profile', None), 'role', None) == 'super_admin'
+
     class Meta:
         model = CompanySettings
         fields = ['company_name', 'tagline', 'phone', 'email', 'address', 'website',
-                  'currency', 'currency_symbol', 'tax_rate', 'receipt_footer',
-                  'facebook', 'instagram', 'twitter', 'ai_language']
+                  'currency', 'currency_symbol', 'tax_rate', 'refund_percentage',
+                  'receipt_footer', 'facebook', 'instagram', 'twitter', 'ai_language']
         widgets = {
             'company_name': forms.TextInput(attrs={'class': 'form-control', 'placeholder': ' '}),
             'tagline': forms.TextInput(attrs={'class': 'form-control', 'placeholder': ' '}),
@@ -320,6 +348,9 @@ class CompanySettingsForm(BlankNumericModelForm):
             'currency': forms.TextInput(attrs={'class': 'form-control', 'placeholder': ' '}),
             'currency_symbol': forms.TextInput(attrs={'class': 'form-control', 'placeholder': ' '}),
             'tax_rate': forms.NumberInput(attrs={'class': 'form-control', 'step': '0.01', 'placeholder': ' '}),
+            'refund_percentage': forms.NumberInput(attrs={
+                'class': 'form-control', 'step': '0.01', 'min': '0', 'max': '100',
+                'placeholder': ' '}),
             'receipt_footer': forms.Textarea(attrs={'class': 'form-control', 'rows': 2, 'placeholder': ' '}),
             'facebook': forms.URLInput(attrs={'class': 'form-control', 'placeholder': ' '}),
             'instagram': forms.URLInput(attrs={'class': 'form-control', 'placeholder': ' '}),

@@ -315,6 +315,7 @@ CAPABILITY_BY_URL_NAME = {
     # Refunds
     'refunds': 'refunds.view',
     'refund_create': 'refunds.manage',
+    'refund_suggestion_json': 'refunds.manage',
     'refund_approve': 'refunds.approve',
     'refund_process': 'refunds.process',
 

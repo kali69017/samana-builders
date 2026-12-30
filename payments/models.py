@@ -446,6 +446,30 @@ class Refund(models.Model):
         """Maximum amount still refundable for this booking (never negative)."""
         return max(self.total_paid - self.total_refunded, 0)
 
+    @staticmethod
+    def default_percentage():
+        """The configured default, as a Decimal. 60 unless changed."""
+        from core.models import CompanySettings
+        from decimal import Decimal
+        return Decimal(CompanySettings.load().refund_percentage or 0)
+
+    @classmethod
+    def suggest_amount(cls, booking):
+        """What to refund by default on `booking`.
+
+        The configured share of money COLLECTED and not already refunded —
+        deliberately not a share of the booking total. On a 500,000 booking
+        with 264,000 collected, 60% is 158,400, not 300,000.
+
+        A suggestion, not a limit: the hard ceiling stays `refundable_amount`,
+        and whoever raises the refund can type a different figure.
+        """
+        from decimal import Decimal, ROUND_HALF_UP
+        probe = cls(booking=booking, amount=Decimal('0'))
+        refundable = Decimal(probe.refundable_amount or 0)
+        share = (refundable * cls.default_percentage()) / Decimal('100')
+        return share.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+
     @property
     def refund_percentage(self):
         """Share of the total verified paid amount that this refund represents."""

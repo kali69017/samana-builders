@@ -416,3 +416,35 @@ def payment_edit_view(request, pk):
             'superseded_receipt', 'new_receipt').all(),
         'ledger_fields': PaymentAmendment.LEDGER_FIELDS,
     })
+
+
+@login_required
+@finance_or_above
+def refund_suggestion_json_view(request, pk):
+    """What a refund on this booking would default to, as JSON.
+
+    The booking is chosen inside the refund form, so the suggestion has to be
+    recalculated when that choice changes; it cannot be worked out when the
+    page is first rendered.
+
+    Returns the parts as well as the total so the form can show its working —
+    a number appearing in the amount box with no explanation is worse than no
+    number at all.
+    """
+    from django.http import JsonResponse
+
+    from bookings.models import Booking
+
+    booking = get_object_or_404(Booking.objects.select_related('customer'), pk=pk)
+    probe = Refund(booking=booking, amount=0)
+    collected = probe.total_paid
+    already = probe.total_refunded
+    refundable = probe.refundable_amount
+    return JsonResponse({
+        'booking': booking.booking_id,
+        'collected': str(collected),
+        'already_refunded': str(already),
+        'refundable': str(refundable),
+        'percentage': str(Refund.default_percentage()),
+        'suggested': str(Refund.suggest_amount(booking)),
+    })

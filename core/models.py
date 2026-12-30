@@ -1,3 +1,4 @@
+from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 from django.contrib.auth.models import User
 
@@ -293,6 +294,16 @@ class CompanySettings(models.Model):
     currency = models.CharField(max_length=10, default='PKR')
     currency_symbol = models.CharField(max_length=5, default='Rs.')
     tax_rate = models.DecimalField(max_digits=5, decimal_places=2, default=0, help_text='Default tax %')
+    refund_percentage = models.DecimalField(
+        max_digits=5, decimal_places=2, default=60,
+        validators=[MinValueValidator(0), MaxValueValidator(100)],
+        verbose_name='Default refund %',
+        help_text=(
+            'Share of the money COLLECTED on a booking that is refunded by '
+            'default — not a share of the booking total. It pre-fills the '
+            'amount on a new refund and can still be changed there.'
+        ),
+    )
     receipt_footer = models.TextField(blank=True, help_text='Footer text printed on receipts/invoices')
     facebook = models.URLField(blank=True)
     instagram = models.URLField(blank=True)
