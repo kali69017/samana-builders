@@ -21,6 +21,14 @@
 
         <div class="detail-grid" style="margin-bottom:20px;">
             <div class="card">
+                {% if employee.photo %}
+                {# Served by `employee_photo_view`; the file is on protected #}
+                {# storage, so there is no /media/ URL to point at. #}
+                <div style="display:flex; justify-content:center; padding:4px 0 14px;">
+                    <img src="{% url 'hr_employee_photo' employee.pk %}" alt="{{ employee.full_name }}"
+                         style="width:96px; height:96px; border-radius:50%; object-fit:cover; border:1px solid var(--border);">
+                </div>
+                {% endif %}
                 <div class="detail-item"><div class="detail-label">Employee ID</div><div class="detail-value">{{ employee.employee_id }}</div></div>
                 <div class="detail-item"><div class="detail-label">Department</div><div class="detail-value">{{ employee.department.name|default:"-" }}</div></div>
                 <div class="detail-item"><div class="detail-label">Designation</div><div class="detail-value">{{ employee.designation.title|default:"-" }}</div></div>

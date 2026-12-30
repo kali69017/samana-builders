@@ -2531,9 +2531,20 @@ def profile_view(request):
         profile = getattr(user, 'profile', None)
         profile_form = UserProfileForm(instance=profile) if profile else UserProfileForm()
     
+    # A staff member with an Employee record can set their own photo here.
+    # Its form is separate from `UserProfileForm` on purpose — see the comment
+    # above about what binding a wider form on this page once allowed.
+    employee = getattr(user, 'employee', None)
+    photo_form = None
+    if employee is not None:
+        from hr.forms import EmployeePhotoForm
+        photo_form = EmployeePhotoForm(instance=employee)
+
     context = {
         'user_form': user_form,
         'profile_form': profile_form,
+        'employee': employee,
+        'photo_form': photo_form,
     }
     return render(request, 'profile.html', context)
 

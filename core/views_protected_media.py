@@ -83,3 +83,38 @@ def expense_receipt_download_view(request, pk):
         raise Http404
     return FileResponse(handle, as_attachment=True,
                         filename=Path(attachment.name).name)
+
+
+@login_required
+def employee_photo_view(request, pk):
+    """An employee's profile photo, served inline.
+
+    Same two-rule access as `employee_document_download_view`: HR/payroll
+    staff may see anyone's, and an employee may see their own. A photo is
+    less sensitive than a CNIC scan, but it still identifies a named person
+    and it sits on protected storage for that reason — `/media/` is served by
+    Caddy with no login at all.
+
+    Inline rather than `as_attachment`, because this is what an <img> on the
+    employee page points at; a download prompt instead of an avatar would be
+    useless.
+
+    404 rather than 403 throughout, matching the views above.
+    """
+    from hr.models import Employee
+
+    employee = get_object_or_404(Employee, pk=pk)
+
+    is_hr = has_capability(request, 'employees.view')
+    own = getattr(request.user, 'employee', None)
+    is_owner = own is not None and own.pk == employee.pk
+    if not (is_hr or is_owner):
+        raise Http404
+
+    if not employee.photo:
+        raise Http404
+    try:
+        handle = employee.photo.open('rb')
+    except (FileNotFoundError, ValueError):
+        raise Http404
+    return FileResponse(handle)

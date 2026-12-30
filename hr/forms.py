@@ -10,6 +10,7 @@ from .models import (
     Department, Designation, SalaryComponent, Employee, EmployeeSalary,
     PayrollRun, Attendance, Leave,
     EMPLOYEE_DOCUMENT_EXTENSIONS, EMPLOYEE_DOCUMENT_MAX_BYTES,
+    EMPLOYEE_PHOTO_MAX_BYTES,
 )
 
 
@@ -126,7 +127,8 @@ class EmployeeForm(BlankNumericModelForm):
     class Meta:
         model = Employee
         fields = ['first_name', 'last_name', 'department', 'designation', 'manager',
-                  'joining_date', 'cnic', 'phone', 'email', 'address', 'status', 'notes']
+                  'joining_date', 'photo', 'cnic', 'phone', 'email', 'address',
+                  'status', 'notes']
         widgets = {
             'first_name': forms.TextInput(attrs={'class': 'form-control', 'placeholder': ' '}),
             'last_name': forms.TextInput(attrs={'class': 'form-control', 'placeholder': ' '}),
@@ -141,6 +143,14 @@ class EmployeeForm(BlankNumericModelForm):
             'address': forms.Textarea(attrs={'class': 'form-control', 'rows': 2, 'placeholder': ' '}),
             'status': forms.Select(attrs={'class': 'form-control'}),
             'notes': forms.Textarea(attrs={'class': 'form-control', 'rows': 2, 'placeholder': ' '}),
+            # FileInput, not ClearableFileInput. The clearable widget renders
+            # a link to the stored file using `value.url`, and
+            # `ProtectedFileSystemStorage.url()` raises on purpose — that is
+            # the guard stopping protected files being linked publicly. The
+            # page 500s the moment an employee has a photo. Removal is a
+            # checkbox below instead.
+            'photo': forms.FileInput(attrs={
+                'class': 'form-control', 'accept': 'image/*'}),
         }
 
     def __init__(self, *args, **kwargs):
@@ -369,3 +379,47 @@ class AttendanceImportForm(forms.Form):
         if upload.size > 5 * 1024 * 1024:
             raise forms.ValidationError('The file is larger than 5 MB. Split it up.')
         return upload
+
+
+class EmployeePhotoForm(forms.ModelForm):
+    """Just the photo.
+
+    Deliberately its own form rather than widening an existing one. The
+    self-service `/profile/` page is `theme`-only because binding a broader
+    form there let a user set their own `role` — the escalation documented in
+    `core.views.profile_view`. A one-field ModelForm bound to an existing
+    Employee cannot reach anything else.
+    """
+    class Meta:
+        model = Employee
+        fields = ['photo']
+        widgets = {
+            # See the note on EmployeeForm: a protected file has no public URL
+            # for the clearable widget to link to.
+            'photo': forms.FileInput(attrs={
+                'class': 'form-control', 'accept': 'image/*'}),
+        }
+
+    remove = forms.BooleanField(
+        required=False, label='Remove my photo',
+        widget=forms.CheckboxInput(attrs={'class': 'form-check-input'}),
+    )
+
+    def save(self, commit=True):
+        employee = super().save(commit=False)
+        if self.cleaned_data.get('remove'):
+            employee.photo.delete(save=False)
+            employee.photo = None
+        if commit:
+            employee.save()
+        return employee
+
+    def clean_photo(self):
+        photo = self.cleaned_data.get('photo')
+        # A falsy value is "unchanged" or "cleared"; neither needs checking.
+        # `size` is absent on an already-stored file, hence the getattr.
+        size = getattr(photo, 'size', None) if photo else None
+        if size and size > EMPLOYEE_PHOTO_MAX_BYTES:
+            limit = EMPLOYEE_PHOTO_MAX_BYTES // (1024 * 1024)
+            raise ValidationError(f'The image is larger than {limit} MB.')
+        return photo

@@ -17,6 +17,10 @@ from django.contrib.auth.models import User
 EMPLOYEE_DOCUMENT_EXTENSIONS = ['pdf', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'doc', 'docx']
 EMPLOYEE_DOCUMENT_MAX_BYTES = 10 * 1024 * 1024  # 10 MB
 
+#: A profile photo is an image and nothing else — no PDFs, no documents.
+EMPLOYEE_PHOTO_EXTENSIONS = ['png', 'jpg', 'jpeg', 'webp']
+EMPLOYEE_PHOTO_MAX_BYTES = 5 * 1024 * 1024  # 5 MB
+
 
 # Annual per-type leave entitlements in days. HR can adjust these numbers;
 # an employee's balance = allowance - approved leave days taken.
@@ -141,6 +145,18 @@ class Employee(models.Model):
         help_text='The employee this person reports to.',
     )
     joining_date = models.DateField()
+    photo = models.ImageField(
+        # Protected storage, like `EmployeeDocument.file`, for the same reason:
+        # Caddy serves everything under MEDIA_ROOT with no login, so a photo
+        # kept there would be fetchable by anyone holding the URL. It is
+        # reachable only through `employee_photo_view`, which checks who is
+        # asking. A staff member's face is not public data.
+        upload_to='employee_photos/%Y/%m/',
+        storage=protected_storage,
+        blank=True, null=True,
+        validators=[FileExtensionValidator(EMPLOYEE_PHOTO_EXTENSIONS)],
+        help_text='Optional. A square image looks best.',
+    )
     cnic = models.CharField(max_length=15, blank=True)
     phone = models.CharField(max_length=20, blank=True)
     email = models.EmailField(blank=True)

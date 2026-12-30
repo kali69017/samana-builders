@@ -22,6 +22,7 @@ from .forms import (
     DepartmentForm, DesignationForm, SalaryComponentForm, EmployeeForm,
     EmployeeDocumentForm, EmployeeSalaryForm, PayrollRunForm, AttendanceForm,
     LeaveForm, EmployeeProfileForm,
+    EmployeePhotoForm,
 )
 
 
@@ -1128,3 +1129,35 @@ def salary_slip_pdf_view(request, pk):
         messages.error(request, 'Could not generate the payslip PDF.')
         return redirect('hr_salary_slip_detail', pk=slip.pk)
     return response
+
+
+@login_required
+@require_POST
+def my_photo_view(request):
+    """An employee setting their own profile photo.
+
+    Gated by the Employee link, not by a role: the point is that anyone on
+    staff can do this for themselves without HR. There is no pk in the URL —
+    the record comes from `request.user`, so there is nothing to tamper with.
+
+    The counterpart of `my_payslips` and `my_leave`, and like them it is
+    absent from the capability registry on purpose: `tests_capability_parity`
+    only collects views stamped by `_web_gate`, and listing a self-service
+    name in UNGOVERNED_URL_NAMES would fail its "every ungoverned name is
+    role-gated" assertion. See the comment in `hr/urls.py`.
+    """
+    employee = getattr(request.user, 'employee', None)
+    if employee is None:
+        messages.error(request, 'Your account is not linked to an employee record.')
+        return redirect('profile')
+
+    form = EmployeePhotoForm(request.POST, request.FILES, instance=employee)
+    if form.is_valid():
+        form.save()
+        messages.success(
+            request,
+            'Photo removed.' if not employee.photo else 'Profile photo updated.')
+    else:
+        for error in form.errors.get('photo', ['Could not update the photo.']):
+            messages.error(request, error)
+    return redirect('profile')

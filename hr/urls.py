@@ -40,6 +40,10 @@ urlpatterns = [
     path('employee-documents/<int:pk>/download/',
          views_protected_media.employee_document_download_view,
          name='employee_document_download'),
+    # The photo is on protected storage too, so it needs a view to reach it.
+    path('employees/<int:pk>/photo/',
+         views_protected_media.employee_photo_view,
+         name='hr_employee_photo'),
     path('employees/<int:pk>/salary/add/', views.employee_salary_add_view, name='hr_employee_salary_add'),
     path('salary/<int:pk>/edit/', views.employee_salary_edit_view, name='hr_employee_salary_edit'),
     path('salary/<int:pk>/delete/', views.employee_salary_delete_view, name='hr_employee_salary_delete'),
@@ -95,6 +99,7 @@ urlpatterns = [
     # this way since it shipped.
     path('my-leave/', views.my_leave_view, name='hr_my_leave'),
     path('my-leave/apply/', views.my_leave_apply_view, name='hr_leave_apply'),
+    path('my-photo/', views.my_photo_view, name='hr_my_photo'),
     path('my-payslips/', views.my_payslips_view, name='hr_my_payslips'),
     path('my-payslips/<int:pk>/', views.my_payslip_detail_view,
          name='hr_my_payslip_detail'),
