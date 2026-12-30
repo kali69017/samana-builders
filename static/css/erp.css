@@ -862,3 +862,7 @@ select[multiple].form-control { background-image: none; min-height: 120px; paddi
 .ss-empty { padding: 8px 10px; font-size: 13px; color: var(--text-muted); }
 
 @media print { .ss-list { display: none !important; } }
+
+/* The avatar slot takes either initials or a photo. As an <img> it has to be
+   cropped to the circle, or a non-square upload stretches. */
+img.user-avatar { object-fit: cover; padding: 0; }

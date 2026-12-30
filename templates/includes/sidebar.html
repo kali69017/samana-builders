@@ -350,7 +350,11 @@
 
     <div class="sidebar-footer">
         <div class="sidebar-user">
+            {% if user_photo_url %}
+            <img src="{{ user_photo_url }}" class="user-avatar" alt="">
+            {% else %}
             <div class="user-avatar">{{ user_initials }}</div>
+            {% endif %}
             <div style="min-width:0;">
                 <div style="font-size:13px; font-weight:600; color:var(--text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">{{ user_display_name }}</div>
                 <div style="font-size:11px; color:var(--text-3);">{% if request.user.profile %}{{ request.user.profile.get_role_display }}{% else %}Super Admin{% endif %}</div>

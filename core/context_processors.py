@@ -37,11 +37,25 @@ def erp_context(request):
 
     caps = effective_capabilities(user if user.is_authenticated else None)
     has = caps.__contains__
+
+    # The avatar in the top bar and the sidebar showed initials even after a
+    # photo had been set, because only the profile card knew about the photo.
+    # Resolved here so every avatar in the chrome gets it from one place.
+    #
+    # `employee` is fetched once and reused: `is_employee` below already paid
+    # for this lookup, so reading the photo costs no extra query.
+    employee = getattr(user, 'employee', None) if user.is_authenticated else None
+    photo_url = ''
+    if employee is not None and employee.photo:
+        from django.urls import reverse
+        photo_url = reverse('hr_employee_photo', args=[employee.pk])
+
     return {
         'user_role': role,
         'user_display_name': display_name,
         'user_initials': initials,
-        'is_employee': bool(getattr(user, 'employee', None)),
+        'user_photo_url': photo_url,
+        'is_employee': bool(employee),
         'user_capabilities': caps,
         'can_view_payments': has('payments.view'),
         # Each sidebar item must be gated on the capability that governs its own

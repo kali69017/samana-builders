@@ -216,3 +216,58 @@ class EmployeePhotoTest(TestCase):
         response = self.client.get(
             reverse('hr_employee_edit', args=[self.employee.pk]))
         self.assertEqual(response.status_code, 200)
+
+
+@override_settings(PROTECTED_MEDIA_ROOT=PROTECTED, MEDIA_ROOT=PUBLIC)
+class ChromeAvatarTest(TestCase):
+    """The avatars in the top bar and the sidebar, not just the profile card.
+
+    Setting a photo changed the picture on `/profile/` and nothing else — the
+    two avatars in the page chrome went on showing initials on every screen,
+    which is where you actually look to see whether it worked.
+
+    They both read `user_initials` from the context processor, so the photo is
+    resolved in the same place rather than in each template.
+    """
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(PROTECTED, ignore_errors=True)
+        shutil.rmtree(PUBLIC, ignore_errors=True)
+        super().tearDownClass()
+
+    def setUp(self):
+        self.login = User.objects.create_user('amir', 'amir@example.com', 'pass12345')
+        UserProfile.objects.update_or_create(user=self.login, defaults={'role': 'hr'})
+        self.employee = Employee.objects.create(
+            first_name='Amir', last_name='Khan', joining_date=date(2026, 1, 1),
+            status='active', user=self.login)
+        self.client.force_login(self.login)
+
+    def test_without_a_photo_the_chrome_shows_initials(self):
+        response = self.client.get(reverse('hr_employees'))
+        self.assertEqual(response.context['user_photo_url'], '')
+        self.assertContains(response, 'class="user-avatar"')
+
+    def test_with_a_photo_the_chrome_points_at_the_gated_view(self):
+        self.employee.photo.save('face.png', png(), save=True)
+        response = self.client.get(reverse('hr_employees'))
+        expected = reverse('hr_employee_photo', args=[self.employee.pk])
+        self.assertEqual(response.context['user_photo_url'], expected)
+        body = response.content.decode()
+        self.assertIn(f'<img src="{expected}" class="user-avatar"', body)
+        # Both slots, not just one — top bar and sidebar.
+        self.assertEqual(body.count(f'<img src="{expected}" class="user-avatar"'), 2)
+
+    def test_a_user_with_no_employee_record_is_unaffected(self):
+        other = User.objects.create_user('plain', 'p@example.com', 'pass12345')
+        UserProfile.objects.update_or_create(user=other, defaults={'role': 'admin'})
+        self.client.force_login(other)
+        response = self.client.get(reverse('dashboard'))
+        self.assertEqual(response.context['user_photo_url'], '')
+
+    def test_removing_the_photo_returns_the_chrome_to_initials(self):
+        self.employee.photo.save('face.png', png(), save=True)
+        self.employee.photo.delete(save=True)
+        response = self.client.get(reverse('hr_employees'))
+        self.assertEqual(response.context['user_photo_url'], '')
