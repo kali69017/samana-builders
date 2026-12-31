@@ -4,7 +4,7 @@ from decimal import Decimal as _Decimal
 from core.forms_base import BlankNumericModelForm
 from .models import (
     Project, ProjectPhase, Plot, PlotFeature, ProjectMilestone,
-    MARLA_TO_SQFT, SQYARD_TO_SQFT,
+    MARLA_TO_SQFT, SQYARD_TO_SQFT, MARLA_TO_SQYARD, resolve_rate,
 )
 
 
@@ -88,10 +88,25 @@ class ProjectForm(BlankNumericModelForm):
 
 
 class ProjectPhaseForm(BlankNumericModelForm):
+    """A phase, whose rate may be quoted per marla or per square yard.
+
+    `price_per_marla` remains the stored, authoritative rate — every price
+    calculation in the ERP reads it and none of them changed. The unit choice
+    is an *input* convenience: `rate_value` + `rate_unit` are converted into
+    `price_per_marla` here.
+
+    **`price_per_marla` is deliberately still accepted on its own.** Roughly
+    sixty existing callers — tests, fixtures, the seed commands — post it
+    directly with no rate fields, and they must keep working unchanged. So the
+    rule is: a supplied `rate_value` wins; otherwise `price_per_marla` is taken
+    as posted and read as per-marla, exactly as before.
+    """
+
     class Meta:
         model = ProjectPhase
         fields = ['project', 'phase_number', 'name', 'description', 'launch_date',
-                  'total_plots', 'price_per_marla', 'status']
+                  'total_plots', 'rate_value', 'rate_unit', 'price_per_marla',
+                  'status']
         widgets = {
             'project': forms.Select(attrs={'class': 'form-control'}),
             'phase_number': forms.NumberInput(attrs={'class': 'form-control', 'min': '1', 'step': '1'}),
@@ -99,12 +114,26 @@ class ProjectPhaseForm(BlankNumericModelForm):
             'description': forms.Textarea(attrs={'class': 'form-control', 'rows': 2}),
             'launch_date': forms.DateInput(attrs={'class': 'form-control', 'type': 'date'}),
             'total_plots': forms.NumberInput(attrs={'class': 'form-control'}),
-            'price_per_marla': forms.NumberInput(attrs={'class': 'form-control', 'step': '0.01'}),
+            'rate_value': forms.NumberInput(attrs={
+                'class': 'form-control phase-rate-value', 'step': '0.01', 'min': '0'}),
+            'rate_unit': forms.Select(attrs={'class': 'form-control phase-rate-unit'}),
+            # Derived from the two above; hidden rather than removed so a
+            # caller posting it directly still lands on a real form field.
+            'price_per_marla': forms.HiddenInput(),
             'status': forms.Select(attrs={'class': 'form-control'}),
         }
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        # Both halves are optional on their own; `clean` insists on one of them.
+        self.fields['price_per_marla'].required = False
+        self.fields['rate_value'].required = False
+        # An omitted unit means marla, so the sixty existing callers that post
+        # `price_per_marla` alone stay valid without being edited.
+        self.fields['rate_unit'].required = False
+        if self.instance.pk and not self.is_bound:
+            # Show the figure its author typed, not a re-derived recurring one.
+            self.fields['rate_value'].initial = self.instance.entered_rate
         self.can_delete_phase = True
         self.delete_blocked_reason = ''
         if phase_has_dependents(self.instance):
@@ -135,11 +164,32 @@ class ProjectPhaseForm(BlankNumericModelForm):
             raise forms.ValidationError('Total plots must be greater than 0')
         return value
 
-    def clean_price_per_marla(self):
-        value = self.cleaned_data.get('price_per_marla')
-        if value is None or value <= 0:
-            raise forms.ValidationError('Price per marla must be greater than 0')
-        return value
+    def clean(self):
+        """Resolve the rate, from whichever of the two shapes was posted.
+
+        The error is attached to `rate_value`, which is the field the user can
+        actually see — `price_per_marla` is hidden, and an error on a hidden
+        input renders nowhere at all.
+        """
+        cleaned = super().clean()
+        unit = cleaned.get('rate_unit') or 'marla'
+        value = cleaned.get('rate_value')
+        if value is None:
+            # No rate typed: fall back to a directly-posted per-marla figure.
+            direct = cleaned.get('price_per_marla')
+            if direct is None or direct <= 0:
+                self.add_error('rate_value', 'Rate must be greater than 0')
+                return cleaned
+            cleaned['price_per_marla'] = direct
+            cleaned['rate_value'] = direct
+            cleaned['rate_unit'] = 'marla'
+            return cleaned
+        if value <= 0:
+            self.add_error('rate_value', 'Rate must be greater than 0')
+            return cleaned
+        cleaned['rate_unit'] = unit
+        cleaned['price_per_marla'] = resolve_rate(unit, value)
+        return cleaned
 
 
 class _ProjectPhaseFormSetBase(forms.BaseInlineFormSet):

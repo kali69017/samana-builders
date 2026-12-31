@@ -230,7 +230,7 @@ def generate_property_description(plot, user=None):
         f"Plot: {plot.plot_number}\n"
         f"Project: {plot.project.name} ({plot.project.location})\n"
         f"Type: {plot.get_plot_type_display()}\n"
-        f"Size: {plot.size_marla} marla\n"
+        f"Size: {plot.size_display}\n"
         f"Price: Rs. {plot.price:,.0f}\n"
         f"Features: {', '.join(f.name for f in plot.features.all()) or 'standard'}\n"
         f"Block: {plot.block or 'n/a'} | Corner: {'yes' if plot.is_corner else 'no'}"

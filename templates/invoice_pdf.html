@@ -61,7 +61,7 @@
     <table class="info-table">
         <tr><td class="info-label">Project</td><td class="info-value">{{ project.name }}</td></tr>
         <tr><td class="info-label">Plot Number</td><td class="info-value">{{ plot.plot_number }}</td></tr>
-        <tr><td class="info-label">Plot Size</td><td class="info-value">{{ plot.size_marla }} Marla</td></tr>
+        <tr><td class="info-label">Plot Size</td><td class="info-value">{{ plot.size_display }}</td></tr>
         <tr><td class="info-label">Total Price</td><td class="info-value" style="font-size:14px; color:#1e40af;">Rs. {{ booking.total_amount|floatformat:0 }}</td></tr>
         <tr><td class="info-label">Advance Paid</td><td class="info-value">Rs. {{ booking.advance_paid|floatformat:0 }}</td></tr>
         <tr><td class="info-label">Remaining Balance</td><td class="info-value" style="color:#dc2626;">Rs. {{ booking.remaining_balance|floatformat:0 }}</td></tr>

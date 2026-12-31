@@ -74,7 +74,7 @@
                             <select id="plotSelect" class="form-control" onchange="filterBookings()">
                                 <option value="">Select Plot...</option>
                                 {% for pl in plots %}
-                                <option value="{{ pl.id }}" data-project="{{ pl.project_id }}">{{ pl.plot_number }} ({{ pl.size_marla }} marla)</option>
+                                <option value="{{ pl.id }}" data-project="{{ pl.project_id }}">{{ pl.plot_number }} ({{ pl.size_display }})</option>
                                 {% endfor %}
                             </select>
                         </div>

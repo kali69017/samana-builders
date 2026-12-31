@@ -10,6 +10,27 @@ from decimal import Decimal
 MARLA_TO_SQFT = Decimal('272.25')
 SQYARD_TO_SQFT = Decimal('9')
 
+# 272.25 / 9 = 30.25 exactly, so a rate typed per square yard converts to a
+# per-marla rate with no rounding loss at all. Worth knowing: it means a phase
+# quoted at Rs. 100,000/sq yd stores Rs. 3,025,000/marla and the two are the
+# same number, not an approximation of each other. The reverse direction is
+# NOT exact (3,000,000 / 30.25 recurs), which is why `ProjectPhase.rate_value`
+# records what was actually typed instead of re-deriving it every time.
+MARLA_TO_SQYARD = MARLA_TO_SQFT / SQYARD_TO_SQFT  # Decimal('30.25')
+
+
+def resolve_rate(unit, value):
+    """A phase rate quoted in `unit`, expressed as a per-marla rate.
+
+    Lives here beside the constants so the web form and the API serializer
+    share one implementation and cannot disagree about what Rs. 100,000 per
+    square yard means.
+    """
+    value = Decimal(str(value))
+    if unit == 'sqyards':
+        return (value * MARLA_TO_SQYARD).quantize(Decimal('0.01'))
+    return value.quantize(Decimal('0.01'))
+
 
 def parse_phase_number(name):
     """Return N for a society-style phase name like "Phase 3", else None."""
@@ -80,8 +101,54 @@ class ProjectPhase(models.Model):
     status = models.CharField(max_length=30, choices=STATUS_CHOICES, default='booking_open')
     price_per_marla = models.DecimalField(max_digits=15, decimal_places=2, default=0)
 
+    # `price_per_marla` stays the single authoritative rate: every price
+    # calculation, serializer and report already reads it, and nothing below
+    # changes that. These two only record how the rate was *entered*, so the
+    # edit form can show a square-yard phase the figure its author typed
+    # rather than a recurring decimal. A null `rate_value` means "entered in
+    # marla", which is exactly how every pre-existing phase reads.
+    RATE_UNIT_CHOICES = [
+        ('marla', 'per Marla'),
+        ('sqyards', 'per Square Yard'),
+    ]
+    rate_unit = models.CharField(
+        max_length=10, choices=RATE_UNIT_CHOICES, default='marla',
+        help_text='The unit the rate was quoted in.')
+    rate_value = models.DecimalField(
+        max_digits=15, decimal_places=2, null=True, blank=True,
+        help_text='The rate as entered, in `rate_unit`. Null means it was '
+                  'entered per marla and `price_per_marla` is the figure.')
+
     def __str__(self):
         return f"{self.project.name} - {self.name}"
+
+    @property
+    def price_per_sqyard(self):
+        """The same rate expressed per square yard, for display."""
+        rate = self.price_per_marla or Decimal('0')
+        return (rate / MARLA_TO_SQYARD).quantize(Decimal('0.01'))
+
+    @property
+    def entered_rate(self):
+        """The rate as it was typed, in `rate_unit`.
+
+        Falls back to deriving it when `rate_value` is missing or no longer
+        reconciles — which happens whenever something writes `price_per_marla`
+        directly (fixtures, the importer, a data fix). The authoritative field
+        wins; `rate_value` is only ever a convenience.
+        """
+        rate = self.price_per_marla or Decimal('0')
+        if self.rate_unit != 'sqyards':
+            return rate
+        if self.rate_value and (self.rate_value * MARLA_TO_SQYARD) == rate:
+            return self.rate_value
+        return self.price_per_sqyard
+
+    @property
+    def rate_display(self):
+        """e.g. ``'Rs. 100,000.00 / sq yd'`` — the rate in its own unit."""
+        unit = 'sq yd' if self.rate_unit == 'sqyards' else 'marla'
+        return f'Rs. {self.entered_rate:,.2f} / {unit}'
 
     @property
     def is_sold_out(self):
@@ -168,7 +235,7 @@ class Plot(models.Model):
     phase = models.ForeignKey(ProjectPhase, on_delete=models.SET_NULL, null=True, blank=True, related_name='plots')
     plot_type = models.CharField(max_length=20, choices=TYPE_CHOICES, default='residential')
     size_marla = models.DecimalField(max_digits=10, decimal_places=2, help_text="Size in Marla")
-    size_sqft = models.DecimalField(max_digits=10, decimal_places=2, blank=True, null=True, help_text="Size in Square Feet")
+    size_sqft = models.DecimalField(max_digits=10, decimal_places=2, blank=True, null=True, help_text="Size in Square Feet; also the source of the square-yard figure")
     price = models.DecimalField(max_digits=15, decimal_places=2)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='available')
     block = models.CharField(max_length=50, blank=True, help_text="Block/Sector e.g. A, B, C")
@@ -219,6 +286,44 @@ class Plot(models.Model):
             f'{labels.get(target, target)}. Allowed: {readable}.'
         )
     
+    @property
+    def size_sqyards(self):
+        """Size in square yards.
+
+        Derived rather than stored: `size_sqft` is already written on every
+        create path (form, serializer and importer all call the same resolver),
+        so a third column would be a third thing to keep in step.
+
+        **`size_sqft` is nullable and older rows do not have it** — 12 of the
+        82 plots on the dev database, and it was never a required field. Those
+        fall back to the marla figure, which is `NOT NULL` and therefore always
+        present. Preferring `size_sqft` when it exists matters because it is
+        the unrounded original for a plot entered in square yards: 240 sq yd
+        stores 2160 sq ft exactly but only 7.93 marla, and converting back from
+        the rounded marla gives 239.88, not the 240 the buyer was sold.
+        """
+        if self.size_sqft:
+            return (Decimal(self.size_sqft) / SQYARD_TO_SQFT).quantize(Decimal('0.01'))
+        if self.size_marla:
+            return (Decimal(self.size_marla) * MARLA_TO_SQYARD).quantize(Decimal('0.01'))
+        return None
+
+    @property
+    def size_display(self):
+        """Size in both units, e.g. ``'5 Marla · 151.25 sq yd'``.
+
+        One helper behind every size readout in the ERP — the list, the detail
+        page, both plot pickers, the invoice PDF and the AI assistant — so the
+        two units can never drift apart in one place and not another.
+        """
+        marla = Decimal(self.size_marla or 0).normalize()
+        # normalize() turns 5.00 into 5 but 3000 into 3E+3; `:f` undoes that.
+        text = f'{marla:f} Marla'
+        sqyards = self.size_sqyards
+        if sqyards:
+            text += f' · {sqyards.normalize():f} sq yd'
+        return text
+
     @property
     def total_charges(self):
         """Sum of all additional plot charges (excluding base price)."""

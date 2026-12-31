@@ -28,7 +28,7 @@
                     <span class="badge badge-{% if plot.status == 'available' %}success{% elif plot.status == 'booked' %}info{% elif plot.status == 'sold' %}secondary{% elif plot.status == 'reserved' %}warning{% else %}danger{% endif %}">{{ plot.get_status_display }}</span>
                 </div></div>
                 <div class="detail-item"><div class="detail-label">Price</div><div class="detail-value" style="color:var(--accent-green); font-weight:600;">Rs. {{ plot.price|floatformat:0 }}</div></div>
-                <div class="detail-item"><div class="detail-label">Size</div><div class="detail-value">{{ plot.size_marla }} Marla{% if plot.size_sqft %} ({{ plot.size_sqft|floatformat:0 }} sq.ft){% endif %}</div></div>
+                <div class="detail-item"><div class="detail-label">Size</div><div class="detail-value">{{ plot.size_display }}{% if plot.size_sqft %} <span class="text-muted">({{ plot.size_sqft|floatformat:0 }} sq.ft)</span>{% endif %}</div></div>
                 <div class="detail-item"><div class="detail-label">Type</div><div class="detail-value">{{ plot.get_plot_type_display }}</div></div>
             </div>
             <div class="card">

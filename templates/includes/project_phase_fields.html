@@ -26,8 +26,16 @@
         {% if phase_form.total_plots.errors %}<div class="form-error">{{ phase_form.total_plots.errors.0 }}</div>{% endif %}
     </div>
     <div class="form-group">
-        <label>Price / Marla *</label>
+        <label for="{{ phase_form.rate_value.id_for_label }}">Rate *</label>
+        <div style="display:flex; gap:8px;">
+            <div style="flex:1 1 60%;">{{ phase_form.rate_value }}</div>
+            <div style="flex:0 0 40%;">{{ phase_form.rate_unit }}</div>
+        </div>
+        {# price_per_marla is derived from the two controls above. #}
         {{ phase_form.price_per_marla }}
+        <div class="form-hint phase-rate-hint" aria-live="polite"></div>
+        {% if phase_form.rate_value.errors %}<div class="form-error">{{ phase_form.rate_value.errors.0 }}</div>{% endif %}
+        {% if phase_form.rate_unit.errors %}<div class="form-error">{{ phase_form.rate_unit.errors.0 }}</div>{% endif %}
         {% if phase_form.price_per_marla.errors %}<div class="form-error">{{ phase_form.price_per_marla.errors.0 }}</div>{% endif %}
     </div>
     <div class="form-group phase-description">

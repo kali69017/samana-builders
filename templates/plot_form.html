@@ -97,6 +97,10 @@
                             <input type="text" class="form-control" id="size-marla-preview" readonly value="{{ form.instance.size_marla|default:'' }}">
                         </div>
                         <div class="form-group">
+                            <label>Size (Sq Yards) <span class="text-muted">read only</span></label>
+                            <input type="text" class="form-control" id="size-sqyard-preview" readonly value="{{ form.instance.size_sqyards|default:'' }}">
+                        </div>
+                        <div class="form-group">
                             <label>Size (Sq Ft) <span class="text-muted">read only</span></label>
                             <input type="text" class="form-control" id="size-sqft-preview" readonly value="{{ form.instance.size_sqft|default:'' }}">
                         </div>
@@ -180,6 +184,7 @@ document.addEventListener('DOMContentLoaded', function () {
     var valueIn = document.getElementById('id_size_value');
     var marlaBox = document.getElementById('size-marla-preview');
     var sqftBox = document.getElementById('size-sqft-preview');
+    var sqyardBox = document.getElementById('size-sqyard-preview');
     var priceIn = document.getElementById('id_price');
     var overriddenIn = document.querySelector('input[name="price_overridden"]');
     var phaseSel = document.getElementById('id_phase');
@@ -198,12 +203,17 @@ document.addEventListener('DOMContentLoaded', function () {
     function updateSize() {
         var unit = unitSel ? unitSel.value : 'marla';
         var v = parseFloat(valueIn.value);
-        if (!v || v <= 0 || !unit) { marlaBox.value = ''; sqftBox.value = ''; return; }
+        if (!v || v <= 0 || !unit) {
+            marlaBox.value = ''; sqftBox.value = '';
+            if (sqyardBox) sqyardBox.value = '';
+            return;
+        }
         var marla, sqft;
         if (unit === 'sqyards') { sqft = v * SQYARD_TO_SQFT; marla = sqft / MARLA_TO_SQFT; }
         else { marla = v; sqft = v * MARLA_TO_SQFT; }
         marlaBox.value = marla.toFixed(2);
         sqftBox.value = sqft.toFixed(2);
+        if (sqyardBox) sqyardBox.value = (sqft / SQYARD_TO_SQFT).toFixed(2);
         updatePrice();
     }
     if (valueIn) valueIn.addEventListener('input', updateSize);
@@ -287,7 +297,17 @@ document.addEventListener('DOMContentLoaded', function () {
         if (hint) {
             if (isEdit) hint.textContent = 'Price is a snapshot. It is not recalculated when the phase changes.';
             else if (priceIn.dataset.touched) hint.textContent = 'Price set manually (kept).';
-            else hint.textContent = 'Auto-fills from the phase price per marla when possible.';
+            else if (phase && phase.price_per_marla) {
+                // Quote the phase's rate back in the unit it was set in, so a
+                // square-yard project does not show a per-marla figure its
+                // staff never typed and would not recognise.
+                var perSqyd = phase.rate_unit === 'sqyards';
+                var rate = perSqyd ? phase.price_per_sqyard : phase.price_per_marla;
+                hint.textContent = 'Auto-fills from the phase rate: Rs. '
+                    + Number(rate).toLocaleString('en-PK', {maximumFractionDigits: 2})
+                    + (perSqyd ? ' / sq yd.' : ' / marla.');
+            }
+            else hint.textContent = 'Auto-fills from the phase rate when possible.';
         }
     }
     if (priceIn) {

@@ -2,6 +2,43 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+## Git identity — personal account only (set 2026-12-30)
+
+**Every git operation on this repo goes through the personal GitHub account
+`kali69017`. The work account `alikashif-ai` must never be used here.** The two are
+deliberately kept apart: `alikashif-ai` is employer-linked, this is personal client
+work. It would fail anyway — that account has only `READ` on
+`kali69017/samana-builders`.
+
+The repo is already wired for it. Local config overrides the `gh` credential helper
+with the Windows `manager` helper, which resolves the stored credential for
+`kali69017`:
+
+```bash
+# .git/config — an empty value clears the inherited gh helper, then manager wins
+credential.https://github.com.helper =
+credential.https://github.com.helper = manager
+
+printf 'protocol=https\nhost=github.com\n\n' | git credential fill   # => username=kali69017
+```
+
+Two things that will catch you out:
+
+- **`gh` CLI is NOT covered by this.** The credential override applies to `git`
+  only; `gh` still runs as its *active* account, which is `alikashif-ai`. Prefer
+  plain `git` here. A `gh pr`/`gh issue`/`gh api` call needs an explicit
+  `gh auth switch --user kali69017` first — and a switch back after.
+- **Never "fix" an auth failure with `gh auth switch` as a reflex.** It is
+  machine-wide and would silently make the user's *work* repos push as personal.
+
+Commit authorship is already correct and needs no action: history is authored as
+`Ali Kashif <76120472+kali69017@users.noreply.github.com>`. "Ali Kashif" is only a
+display name — GitHub attributes commits by email, and that address is
+`kali69017`'s.
+
+Separately and still in force: **do not push or deploy without the user's explicit
+say-so.** This section governs *which identity* pushes, not *whether* to push.
+
 ## Overview
 
 Real Estate Management ERP + corporate website for Samana Builders & Developers. Django 6.0 + Django REST Framework backend serving two frontends: a server-rendered ERP (Django templates) and a corporate marketing site (also Django templates, with a compiled React build artifact in `frontend/dist/`). SQLite for dev, PostgreSQL for production.
@@ -454,6 +491,54 @@ Key facts for whoever picks this up:
 - `finance_integrity_check` on that copy reports 4 pre-existing data issues (pending payments
   with no reversal, a Customer Advances mismatch, `BKG-00012` debit balance). Verified
   byte-identical against the committed logic on the same data — **not** caused by this batch.
+
+## Square yards as well as marla — local only, NOT pushed (2026-12-30)
+
+The owner asked for both units. **Half of it already existed and the half that mattered did
+not**: `PlotForm`, `PlotCreateSerializer` and the plot importer have always taken a `size_unit`
+of `marla` or `sqyards`, but the *rate* was marla-only (`ProjectPhase.price_per_marla`, labelled
+"Price / Marla") and square yards were **never displayed anywhere**, despite `size_sqft` holding
+everything needed to derive them.
+
+| Change | Where | Migration |
+|---|---|---|
+| Phase rate quotable per square yard | `ProjectPhase.rate_unit` + `rate_value`, `ProjectPhaseForm`, `ProjectPhaseSerializer` | `properties/0015` |
+| Both units on every size readout | `Plot.size_display`, used by 6 surfaces | none |
+| Square-yard box on the plot form | `templates/plot_form.html` | none |
+
+**`price_per_marla` is still the single authoritative rate and nothing that calculates a price
+changed.** `rate_unit` / `rate_value` only record how the rate was *entered*. That is what makes
+a square-yard phase price its plots correctly without one line of pricing code knowing square
+yards exist — and why there is no data migration: a null `rate_value` reads exactly as before.
+
+**1 marla = 30.25 sq yards exactly** (272.25 ÷ 9), so sq yd → marla is lossless. **The reverse
+is not** — 3,000,000 ÷ 30.25 recurs — which is the entire reason `rate_value` is stored rather
+than re-derived. Without it, editing a phase entered at Rs. 100,000/sq yd would redisplay
+Rs. 99,173.55 and saving would drift the rate a little further every time.
+
+**`price_per_marla` is deliberately still accepted on its own.** Roughly sixty existing callers
+— tests, fixtures, both seed commands — post it with no rate fields, and `ProjectPhaseForm`
+falls back to it rather than making a UI change into a sixty-file edit. A posted `rate_value`
+wins, because it is the control the user can actually see.
+
+Two things that will bite otherwise:
+
+- **The rate error must land on `rate_value`, not `price_per_marla`.** The latter is now a
+  `HiddenInput`, and Django renders a hidden field's errors nowhere at all — the save would be
+  refused with no visible explanation. There is a test asserting the error field.
+- **`Plot.size_sqyards` prefers `size_sqft` and only falls back to marla.** `size_sqft` is the
+  unrounded original: 240 sq yd stores 2160 sq ft exactly but just 7.93 marla, and converting
+  back from the rounded marla yields 239.88 — the buyer's own number failing to survive a round
+  trip. The fallback exists because `size_sqft` is nullable and 12 of 82 dev plots lack it.
+
+Verified in the browser end to end: a phase at Rs. 100,000/sq yd stored 3,025,000/marla (live
+hint "= Rs. 3,025,000 / marla (stored)"), a 240 sq yd plot auto-priced to Rs. 23,988,250 with
+the hint quoting the rate back as "/ sq yd", the list showing `7.93 Marla · 240 sq yd`, and the
+edit form round-tripping `100,000.00` rather than `99,173.55`.
+
+Tests: `properties/tests_size_units.py`, 32 cases. Three mutants (dropped conversion, trusting
+a stale `rate_value`, dropping the `:f` that stops `Decimal.normalize()` printing `3E+3`) were
+each confirmed to turn the suite red.
 
 ## Current release status (2026-12-04)
 

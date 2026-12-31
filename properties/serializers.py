@@ -4,7 +4,7 @@ from rest_framework import serializers
 
 from .models import (
     Project, ProjectPhase, Plot, PriceHistory, PlotFeature, ProjectMilestone,
-    MARLA_TO_SQFT, SQYARD_TO_SQFT,
+    MARLA_TO_SQFT, SQYARD_TO_SQFT, resolve_rate,
 )
 
 
@@ -196,18 +196,55 @@ class ProjectPhaseSerializer(serializers.ModelSerializer):
     # "Price per marla must be greater than 0". Declared explicitly so the two
     # agree. Partial updates still skip it (DRF drops `required` when
     # `partial=True`).
-    price_per_marla = serializers.DecimalField(max_digits=15, decimal_places=2)
+    #
+    # A rate may instead be given as `rate_value` + `rate_unit`, so
+    # `price_per_marla` is no longer required on its own — `validate` insists
+    # on one of the two and derives the stored rate from whichever arrived.
+    price_per_marla = serializers.DecimalField(
+        max_digits=15, decimal_places=2, required=False)
+    rate_value = serializers.DecimalField(
+        max_digits=15, decimal_places=2, required=False, allow_null=True,
+        help_text='Rate in `rate_unit`. Converted to `price_per_marla`, which '
+                  'remains the stored, authoritative rate.')
+    price_per_sqyard = serializers.ReadOnlyField()
 
     class Meta:
         model = ProjectPhase
         fields = ['id', 'project', 'phase_number', 'name', 'description', 'launch_date',
-                  'total_plots', 'available_plots', 'is_sold_out', 'price_per_marla', 'status']
+                  'total_plots', 'available_plots', 'is_sold_out', 'price_per_marla',
+                  'rate_value', 'rate_unit', 'price_per_sqyard', 'status']
         # Friendly duplicate message is raised from validate(); keep the DB
         # constraint as the backstop.
         validators = []
 
     def get_available_plots(self, obj):
         return obj.plots.filter(status='available').count()
+
+    def _resolve_rate(self, attrs):
+        """Turn whichever rate shape arrived into a stored `price_per_marla`.
+
+        Three cases, and the third is the one that matters for existing
+        clients: `rate_value` given wins; neither given on a create is an
+        error; `price_per_marla` alone keeps behaving exactly as it always has.
+        A PATCH that touches neither leaves the stored rate alone.
+        """
+        rate_value = attrs.get('rate_value')
+        if rate_value is not None:
+            unit = attrs.get('rate_unit') or getattr(self.instance, 'rate_unit', 'marla')
+            attrs['rate_unit'] = unit
+            attrs['price_per_marla'] = resolve_rate(unit, rate_value)
+            return attrs
+        price = attrs.get('price_per_marla')
+        if price is not None:
+            # Posted per-marla directly: record the unit so the edit form and
+            # `entered_rate` agree with what was actually supplied.
+            attrs['rate_unit'] = 'marla'
+            attrs['rate_value'] = price
+            return attrs
+        if self.instance is None and not self.partial:
+            raise serializers.ValidationError(
+                {'price_per_marla': 'Price per marla must be greater than 0'})
+        return attrs
 
     def validate_phase_number(self, value):
         if value is not None and value <= 0:
@@ -216,6 +253,7 @@ class ProjectPhaseSerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         attrs = super().validate(attrs)
+        attrs = self._resolve_rate(attrs)
         number = attrs.get('phase_number', getattr(self.instance, 'phase_number', None))
         project = attrs.get('project', getattr(self.instance, 'project', None))
         if number is not None and project is not None:
@@ -243,13 +281,19 @@ class ProjectPhaseSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError('Price per marla must be greater than 0')
         return value
 
+    def validate_rate_value(self, value):
+        if value is not None and value <= 0:
+            raise serializers.ValidationError('Rate must be greater than 0')
+        return value
+
 
 class _NestedProjectPhaseSerializer(ProjectPhaseSerializer):
     """Phase representation nested inside a project: project is parent-set."""
 
     class Meta(ProjectPhaseSerializer.Meta):
         fields = ['id', 'phase_number', 'name', 'description', 'launch_date',
-                  'total_plots', 'available_plots', 'is_sold_out', 'price_per_marla', 'status']
+                  'total_plots', 'available_plots', 'is_sold_out', 'price_per_marla',
+                  'rate_value', 'rate_unit', 'price_per_sqyard', 'status']
 
 
 class ProjectSerializer(serializers.ModelSerializer):
@@ -306,6 +350,9 @@ class ProjectSerializer(serializers.ModelSerializer):
         for ph in attrs.get('phases') or []:
             if ph.get('id'):
                 continue
+            # By this point the nested serializer's `_resolve_rate` has already
+            # turned any `rate_value` into `price_per_marla`, so one check
+            # covers a phase quoted in either unit.
             price = ph.get('price_per_marla')
             if price is None or price <= 0:
                 raise serializers.ValidationError(

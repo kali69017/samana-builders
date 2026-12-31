@@ -210,9 +210,37 @@ document.addEventListener('DOMContentLoaded', function () {
         if (existingDelete && existingDelete.checked) {
             markPendingRemoval(card, true);
         }
-        card.querySelectorAll('input[name$="-total_plots"], input[name$="-price_per_marla"]').forEach(function (input) {
+        card.querySelectorAll('input[name$="-total_plots"], input[name$="-rate_value"]').forEach(function (input) {
             input.addEventListener('input', updateCounters);
         });
+        wireRate(card);
+    }
+
+    // A rate typed per square yard is stored per marla, so show the figure
+    // that will actually be saved rather than leaving the user to multiply by
+    // 30.25 in their head. Marla is a no-op and says so.
+    var MARLA_PER_SQYARD = 30.25;
+    function wireRate(card) {
+        var valueIn = card.querySelector('input[name$="-rate_value"]');
+        var unitSel = card.querySelector('select[name$="-rate_unit"]');
+        var hiddenIn = card.querySelector('input[name$="-price_per_marla"]');
+        var hint = card.querySelector('.phase-rate-hint');
+        if (!valueIn || !unitSel) return;
+        function sync() {
+            var v = parseFloat(valueIn.value);
+            var perMarla = (unitSel.value === 'sqyards') ? v * MARLA_PER_SQYARD : v;
+            // Keep the hidden field in step so a browser with JS enabled posts
+            // a consistent pair; the server recomputes it regardless.
+            if (hiddenIn) hiddenIn.value = (v > 0) ? perMarla.toFixed(2) : '';
+            if (!hint) return;
+            if (!(v > 0)) { hint.textContent = ''; return; }
+            hint.textContent = (unitSel.value === 'sqyards')
+                ? '= Rs. ' + perMarla.toLocaleString('en-PK', {maximumFractionDigits: 2}) + ' / marla (stored)'
+                : 'Stored per marla.';
+        }
+        valueIn.addEventListener('input', sync);
+        unitSel.addEventListener('change', sync);
+        sync();
     }
 
     addBtn.addEventListener('click', function () {

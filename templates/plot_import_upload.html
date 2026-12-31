@@ -61,8 +61,8 @@
                         <tr><td><code>phase_number</code></td><td>Required when the project has phases. Must match an existing phase number.</td></tr>
                         <tr><td><code>plot_type</code></td><td><code>residential</code> (default), <code>commercial</code> or <code>industrial</code>.</td></tr>
                         <tr><td><code>size_unit</code></td><td><code>marla</code> (default) or <code>sqyards</code>.</td></tr>
-                        <tr><td><code>size_value</code></td><td>The size in the unit above. Square feet are derived automatically.</td></tr>
-                        <tr><td><code>price</code></td><td>Optional — auto-calculated from the phase rate per marla when left blank.</td></tr>
+                        <tr><td><code>size_value</code></td><td>The size in the unit above. Square feet and square yards are derived automatically.</td></tr>
+                        <tr><td><code>price</code></td><td>Optional — auto-calculated from the phase rate when left blank, whether that phase is quoted per marla or per square yard.</td></tr>
                         <tr><td><code>holding_deposit</code></td><td>Required, greater than 0 and not more than the price.</td></tr>
                         <tr><td><code>development_charge</code>, <code>lease_charge</code>, <code>other_charges</code></td><td>Optional, default 0.</td></tr>
                         <tr><td><code>status</code></td><td><code>available</code> (default), <code>on_hold</code> or <code>reserved</code>. Booked/sold are set by the booking flow.</td></tr>

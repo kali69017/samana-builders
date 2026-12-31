@@ -78,9 +78,18 @@ class GroupedPlotPickerTests(TestCase):
             self.assertNotIn('Zed Gardens', label)
 
     def test_the_label_carries_what_the_user_needs_to_choose(self):
+        """Plot number, size and price.
+
+        The size is now rendered by `Plot.size_display`, which shows both
+        units — "5 Marla · 151.25 sq yd". This assertion used to look for a
+        lowercase "marla" and broke on the capital M when that landed; both
+        units are asserted here so the test fails if either one goes missing
+        rather than merely if the casing changes.
+        """
         html = self.rendered()
         self.assertIn('A-1', html)
-        self.assertIn('marla', html)
+        self.assertIn('5 Marla', html)
+        self.assertIn('151.25 sq yd', html)
         self.assertIn('Rs.', html)
 
     def test_the_submitted_value_is_still_a_plot_pk(self):

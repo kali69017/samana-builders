@@ -45,7 +45,7 @@ class GroupedPlotChoiceField(forms.ModelChoiceField):
         if obj.block:
             bits.append(f'Block {obj.block}')
         if obj.size_marla:
-            bits.append(f'{obj.size_marla:g} marla')
+            bits.append(obj.size_display)
         total = getattr(obj, 'total_cost', None) or obj.price
         if total:
             bits.append(f'Rs. {total:,.0f}')
