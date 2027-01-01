@@ -67,7 +67,7 @@ test.describe('03 Properties and plot import', () => {
     await page.fill('[name="phases-0-phase_number"]', '1');
     await page.fill('[name="phases-0-name"]', 'Phase 1');
     await page.fill('[name="phases-0-total_plots"]', String(PLOT_COUNT));
-    await page.fill('[name="phases-0-price_per_marla"]', '500000').catch(() => {});
+    await page.fill('[name="phases-0-rate_value"]', '500000').catch(() => {});
     // `total_plots` on the project is derived from the phases, and the form
     // disables it once phases exist, so it is deliberately not filled here.
 

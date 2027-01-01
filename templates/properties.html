@@ -181,7 +181,7 @@
                             <td><strong>{{ plot.plot_number }}</strong></td>
                             <td>{{ plot.project.name }}</td>
                             <td>{{ plot.get_plot_type_display }}</td>
-                            <td>{{ plot.size_display }}</td>
+                            <td data-sort="{{ plot.size_marla|stringformat:"s" }}">{{ plot.size_display }}</td>
                             <td style="font-weight:600;">Rs. {{ plot.price|money }}</td>
                             <td>
                                 <span class="badge badge-{% if plot.status == 'available' %}success{% elif plot.status == 'booked' %}info{% elif plot.status == 'sold' %}secondary{% elif plot.status == 'reserved' %}warning{% else %}danger{% endif %}">

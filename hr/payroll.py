@@ -27,15 +27,18 @@ def approve_run(run, leave_unpaid=False):
     """Approve every payable slip; return the slips deliberately left unpaid.
 
     Those stay `draft`, so they neither hold the run open nor look approved.
-    Paid slips are never touched.
+    Paid slips are never touched. On a run already Paid this only picks up
+    someone left out earlier whose slip has since been given pay.
     """
     with transaction.atomic():
         run = PayrollRun.objects.select_for_update().get(pk=run.pk)
-        if run.status == 'paid':
-            raise PayrollError('This payroll run has already been paid.', conflict=True)
         slips = list(run.slips.exclude(status='paid').select_related('employee'))
         for slip in slips:
             slip.recalculate()
+        if run.status == 'paid':
+            slips = [s for s in slips if s.status == 'draft' and s.net > 0]
+            if not slips:
+                raise PayrollError('This payroll run has already been paid.', conflict=True)
         negative = [s for s in slips if s.net < 0]
         if negative:
             raise PayrollError(
@@ -64,7 +67,15 @@ def pay_run(run, user):
     with transaction.atomic():
         run = PayrollRun.objects.select_for_update().get(pk=run.pk)
         approved = list(run.slips.filter(status='approved').select_related('employee'))
-        if run.status == 'draft' or (run.status == 'paid' and not approved):
+        owed = [] if run.status == 'draft' else list(
+            run.slips.filter(status='draft', net__gt=0).select_related('employee'))
+        if owed:
+            raise PayrollError(
+                f'Pay is due but not approved for: {_names(owed)}. '
+                f'Click Process & Approve first.', conflict=True)
+        # A slip with nothing due is no reason to reopen a run that is Paid.
+        if run.status == 'draft' or (
+                run.status == 'paid' and not any(s.net > 0 for s in approved)):
             raise PayrollError(
                 'This payroll run has already been paid.' if run.status == 'paid'
                 else 'Payroll run must be processed before it can be paid.',
@@ -83,9 +94,28 @@ def pay_run(run, user):
             slip.status = 'paid'
             slip.save(update_fields=['status'])
             paid += 1
-        run.status = 'processed' if unpaid else 'paid'
+        if run.status != 'paid':
+            run.status = 'processed' if unpaid else 'paid'
         run.save(update_fields=['status'])
     return paid, unpaid
+
+
+def available_actions(run, slips):
+    """Which buttons the run page offers; mirrors the rules above."""
+    open_slips = [s for s in slips if s.status != 'paid']
+    owed = any(s.status == 'draft' and s.net > 0 for s in open_slips)
+    payable = any(s.status == 'approved' and s.net > 0 for s in open_slips)
+    return {
+        'can_process': {
+            'draft': bool(slips),
+            # Also an approved slip with nothing due, so it can be left out.
+            'processed': any(s.status == 'draft' or s.net <= 0 for s in open_slips),
+            'paid': owed,
+        }[run.status],
+        'can_pay': not owed and (run.status == 'processed' or (
+            run.status == 'paid' and payable)),
+        'has_zero_slips': run.status != 'paid' and any(s.net == 0 for s in open_slips),
+    }
 
 
 def refuse_overdrawn(slip, previous_net):

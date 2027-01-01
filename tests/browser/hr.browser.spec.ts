@@ -242,6 +242,13 @@ async function loginStaffUi(browser: Browser, baseURL: string | undefined, usern
   return page;
 }
 
+/** Process a run; the shared dev DB always holds active staff with no salary. */
+async function processRun(page: Page): Promise<void> {
+  const leave = page.locator('input[name="leave_unpaid"]');
+  if (await leave.count()) await leave.check();
+  await page.getByRole('button', { name: 'Process & Approve' }).click();
+}
+
 // ── Happy Path — Forms ──────────────────────────────────────────────────────
 
 test.describe('HR — Happy Path — Forms (HP)', () => {
@@ -359,7 +366,7 @@ test.describe('HR — Happy Path — Interactive (HP)', () => {
     const { month, year } = freshPeriod();
 
     await page.goto('/hr/payroll/create/');
-    await page.locator('select[name="month"]').selectOption(String(month));
+    await page.locator('select[name="month"]').selectOption(String(month), { force: true });
     await page.getByLabel('Year').fill(String(year));
     await page.getByRole('button', { name: 'Create' }).click();
     await expect(page).toHaveURL(/\/hr\/payroll\/\d+\/$/);
@@ -368,7 +375,7 @@ test.describe('HR — Happy Path — Interactive (HP)', () => {
     await page.getByRole('button', { name: 'Generate Slips' }).click();
     await expect(page.getByRole('button', { name: 'Process & Approve' })).toBeVisible();
 
-    await page.getByRole('button', { name: 'Process & Approve' }).click();
+    await processRun(page);
     await expect(page.getByRole('button', { name: 'Mark Paid' })).toBeVisible();
 
     page.once('dialog', (d) => d.accept());
@@ -415,7 +422,7 @@ test.describe('HR — Happy Path — Interactive (HP)', () => {
     const { month, year } = freshPeriod();
 
     await page.goto('/hr/payroll/create/');
-    await page.locator('select[name="month"]').selectOption(String(month));
+    await page.locator('select[name="month"]').selectOption(String(month), { force: true });
     await page.getByLabel('Year').fill(String(year));
     await page.getByRole('button', { name: 'Create' }).click();
     await expect(page).toHaveURL(/\/hr\/payroll\/\d+\/$/);
@@ -610,7 +617,7 @@ test.describe('HR — Edge Cases (EC)', () => {
     const { month, year } = freshPeriod();
 
     await page.goto('/hr/payroll/create/');
-    await page.locator('select[name="month"]').selectOption(String(month));
+    await page.locator('select[name="month"]').selectOption(String(month), { force: true });
     await page.getByLabel('Year').fill(String(year));
     await page.getByRole('button', { name: 'Create' }).click();
     await expect(page).toHaveURL(/\/hr\/payroll\/\d+\/$/);
@@ -618,7 +625,16 @@ test.describe('HR — Edge Cases (EC)', () => {
 
     await page.getByRole('button', { name: 'Generate Slips' }).click();
     await expect(page.getByRole('button', { name: 'Process & Approve' })).toBeVisible();
-    await page.getByRole('button', { name: 'Process & Approve' }).click();
+    await processRun(page);
+    // Negative pay is refused even with "leave unpaid" ticked; correct it first.
+    await expect(page.getByText(/Deductions are larger than earnings/).first()).toBeVisible();
+    // Followed by href: the row may be collapsed behind "View More".
+    const slipUrl = await page.locator('tr', { hasText: c.full_name }).locator('a[href*="/slips/"]').getAttribute('href');
+    await page.goto(slipUrl!);
+    page.once('dialog', (d) => d.accept());
+    await page.getByRole('row', { name: /Deduction/ }).getByRole('button', { name: 'Remove' }).click();
+    await page.goto(`/hr/payroll/${runId}/`);
+    await processRun(page);
     await expect(page.getByRole('button', { name: 'Mark Paid' })).toBeVisible();
 
     page.once('dialog', (d) => d.accept());
@@ -658,7 +674,7 @@ test.describe('HR — Edge Cases (EC)', () => {
 
     // Create the run via the UI.
     await page.goto('/hr/payroll/create/');
-    await page.locator('select[name="month"]').selectOption(String(month));
+    await page.locator('select[name="month"]').selectOption(String(month), { force: true });
     await page.getByLabel('Year').fill(String(year));
     await page.getByRole('button', { name: 'Create' }).click();
     await expect(page).toHaveURL(/\/hr\/payroll\/\d+\/$/);
@@ -728,7 +744,7 @@ test.describe('HR — Edge Cases (EC)', () => {
 
     // Drive the run to paid via the UI.
     await page.goto('/hr/payroll/create/');
-    await page.locator('select[name="month"]').selectOption(String(month));
+    await page.locator('select[name="month"]').selectOption(String(month), { force: true });
     await page.getByLabel('Year').fill(String(year));
     await page.getByRole('button', { name: 'Create' }).click();
     await expect(page).toHaveURL(/\/hr\/payroll\/\d+\/$/);
@@ -736,7 +752,7 @@ test.describe('HR — Edge Cases (EC)', () => {
 
     await page.getByRole('button', { name: 'Generate Slips' }).click();
     await expect(page.getByRole('button', { name: 'Process & Approve' })).toBeVisible();
-    await page.getByRole('button', { name: 'Process & Approve' }).click();
+    await processRun(page);
     await expect(page.getByRole('button', { name: 'Mark Paid' })).toBeVisible();
     page.once('dialog', (d) => d.accept());
     await page.getByRole('button', { name: 'Mark Paid' }).click();
@@ -779,7 +795,7 @@ test.describe('HR — Edge Cases (EC)', () => {
 
     // Drive run create + generate via the UI to produce a draft slip.
     await page.goto('/hr/payroll/create/');
-    await page.locator('select[name="month"]').selectOption(String(month));
+    await page.locator('select[name="month"]').selectOption(String(month), { force: true });
     await page.getByLabel('Year').fill(String(year));
     await page.getByRole('button', { name: 'Create' }).click();
     await expect(page).toHaveURL(/\/hr\/payroll\/\d+\/$/);
@@ -821,7 +837,7 @@ test.describe('HR — Edge Cases (EC)', () => {
 
     // Drive run create + generate via the UI (still draft).
     await page.goto('/hr/payroll/create/');
-    await page.locator('select[name="month"]').selectOption(String(month));
+    await page.locator('select[name="month"]').selectOption(String(month), { force: true });
     await page.getByLabel('Year').fill(String(year));
     await page.getByRole('button', { name: 'Create' }).click();
     await expect(page).toHaveURL(/\/hr\/payroll\/\d+\/$/);

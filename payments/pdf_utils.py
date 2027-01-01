@@ -46,6 +46,11 @@ def render_to_pdf(template_src, context_dict=None):
             # A PDF must never fail because the settings row is unreadable;
             # pdf_base.html falls back to the literal company details.
             context['company'] = None
+    # One line, however it was typed. The footer is a fixed frame, and
+    # xhtml2pdf drops a footer that does not fit without raising anything.
+    address = getattr(context['company'], 'address', '') or ''
+    context['company_address'] = ', '.join(
+        part.strip().rstrip(',') for part in address.splitlines() if part.strip())
     template = get_template(template_src)
     html = template.render(context)
     result = BytesIO()
@@ -85,6 +90,9 @@ def generate_invoice_pdf(booking):
         'plot': booking.plot,
         'project': booking.plot.project,
         'installment_plan': getattr(booking, 'installment_plan', None),
+        # A booking may be agreed above the plot's listed cost, and the plot can
+        # be repriced later; without this row the charges do not add up.
+        'price_adjustment': booking.total_amount - booking.plot.total_cost,
     }
 
     pdf_content = render_to_pdf('invoice_pdf.html', context)

@@ -89,7 +89,7 @@
         window.SAMANA_THEME = '{{ user_theme|default:"professional-blue" }}';
         window.SAMANA_IS_AUTHED = {% if user.is_authenticated %}true{% else %}false{% endif %};
     </script>
-    <script src="{% static 'js/erp.js' %}?v=4"></script>
+    <script src="{% static 'js/erp.js' %}?v=5"></script>
     {# Upgrades long dropdowns to type-to-filter; see the file for the rules. #}
     <script src="{% static 'js/searchable-select.js' %}?v=2"></script>
 

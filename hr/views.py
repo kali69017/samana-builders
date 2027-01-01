@@ -24,7 +24,7 @@ from .forms import (
     LeaveForm, EmployeeProfileForm,
     EmployeePhotoForm,
 )
-from .payroll import PayrollError, approve_run, pay_run, refuse_overdrawn
+from .payroll import PayrollError, approve_run, available_actions, pay_run, refuse_overdrawn
 
 
 def _clean_slip_item_amount(raw):
@@ -539,12 +539,7 @@ def payroll_run_detail_view(request, pk):
         'slips': slips,
         'total_net': run.total_net,
         'total_gross': sum((s.gross for s in slips), 0),
-        'has_zero_slips': any(s.net == 0 and s.status != 'paid' for s in slips),
-        'can_process': bool(slips) and (run.status == 'draft' or (
-            run.status == 'processed' and any(s.status == 'draft' for s in slips))),
-        # Includes a run marked Paid with an approved slip stranded in it.
-        'can_pay': run.status == 'processed' or (
-            run.status == 'paid' and any(s.status == 'approved' for s in slips)),
+        **available_actions(run, slips),
     }
     return render(request, 'hr/payroll_run_detail.html', context)
 

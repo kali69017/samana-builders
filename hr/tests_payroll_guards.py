@@ -147,3 +147,43 @@ class PayrollGuardTests(TestCase):
         self.assertEqual(api.post(process, {'leave_unpaid': True}, format='json').status_code, 200)
         self.assertEqual(api.post(pay).data, {'paid': 1, 'unpaid': []})
         self.assertEqual(api.post(process).status_code, 409)
+
+    def _page(self):
+        return self.client.get(reverse('hr_payroll_run_detail', args=[self.run.pk]))
+
+    def test_mark_paid_will_not_pass_over_someone_owed_pay(self):
+        self._post('hr_payroll_run_process', self.run.pk, leave_unpaid='on')
+        self._add(self.unfunded, self.basic, 30000)
+        self.assertNotContains(self._page(), 'Mark Paid')
+        response = self._post('hr_payroll_run_pay', self.run.pk)
+        self.assertContains(response, 'Pay is due but not approved for: Umar Khan')
+        self.assertEqual(self.run.status, 'processed')
+        self.assertFalse(SalaryPayment.objects.exists())
+
+    def test_someone_left_out_can_be_paid_after_the_run_closed(self):
+        self._post('hr_payroll_run_process', self.run.pk, leave_unpaid='on')
+        self._post('hr_payroll_run_pay', self.run.pk)
+        self._add(self.unfunded, self.basic, 30000)
+        self.assertContains(self._page(), 'Process &amp; Approve')
+        self._post('hr_payroll_run_process', self.run.pk)
+        self.assertContains(self._page(), 'Mark Paid')
+        self._post('hr_payroll_run_pay', self.run.pk)
+        self.assertEqual(self.run.status, 'paid')
+        self.assertEqual(self._slip(self.unfunded).status, 'paid')
+        self.assertEqual(SalaryPayment.objects.count(), 2)
+
+    def test_a_paid_run_is_not_reopened_by_an_approved_zero_slip(self):
+        self._post('hr_payroll_run_process', self.run.pk, leave_unpaid='on')
+        self._post('hr_payroll_run_pay', self.run.pk)
+        self.run.slips.filter(employee=self.unfunded).update(status='approved')
+        self.assertNotContains(self._page(), 'Mark Paid')
+        self._post('hr_payroll_run_pay', self.run.pk)
+        self.assertEqual(self.run.status, 'paid')
+
+    def test_an_approved_zero_slip_can_be_left_out_of_an_open_run(self):
+        self._post('hr_payroll_run_process', self.run.pk, leave_unpaid='on')
+        self.run.slips.filter(employee=self.unfunded).update(status='approved')
+        self.assertContains(self._page(), 'name="leave_unpaid"')
+        self._post('hr_payroll_run_process', self.run.pk, leave_unpaid='on')
+        self._post('hr_payroll_run_pay', self.run.pk)
+        self.assertEqual(self.run.status, 'paid')

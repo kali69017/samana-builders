@@ -189,14 +189,14 @@ class PhaseRateFormTest(TestCase):
             total_plots=5, price_per_marla=Decimal('3025000'),
             rate_unit='sqyards', rate_value=Decimal('100000'))
         form = ProjectPhaseForm(instance=phase)
-        self.assertEqual(form.fields['rate_value'].initial, Decimal('100000'))
+        self.assertEqual(form['rate_value'].value(), Decimal('100000'))
 
     def test_editing_a_marla_phase_shows_its_per_marla_rate(self):
         phase = ProjectPhase.objects.create(
             project=self.project, phase_number=3, name='Phase 3',
             total_plots=5, price_per_marla=Decimal('250000'))
         form = ProjectPhaseForm(instance=phase)
-        self.assertEqual(form.fields['rate_value'].initial, Decimal('250000'))
+        self.assertEqual(form['rate_value'].value(), Decimal('250000'))
 
 
 class PlotSizeDisplayTest(TestCase):
@@ -358,3 +358,89 @@ class PhaseRateApiTest(TestCase):
         phase = ProjectPhase.objects.get(pk=pk)
         self.assertEqual(phase.price_per_marla, Decimal('3025000.00'))
         self.assertEqual(phase.rate_unit, 'sqyards')
+
+
+class ReviewedRateBugsTest(PhaseRateApiTest):
+    """Found by review after the unit choice shipped."""
+
+    def _phase(self, **kwargs):
+        defaults = dict(project=self.project, phase_number=1, name='P1', total_plots=10,
+                        price_per_marla=Decimal('3025000'), rate_value=Decimal('100000'),
+                        rate_unit='sqyards')
+        defaults.update(kwargs)
+        return ProjectPhase.objects.create(**defaults)
+
+    def _rate(self, phase):
+        phase.refresh_from_db()
+        return phase.price_per_marla, phase.rate_value, phase.rate_unit
+
+    def _patch(self, phase, **data):
+        return self.client.patch(f'/api/project-phases/{phase.pk}/', data, format='json')
+
+    def _patch_nested(self, phase, **data):
+        item = {'id': phase.pk, 'phase_number': 1, 'name': 'Renamed', 'total_plots': 10, **data}
+        return self.client.patch(f'/api/projects/{self.project.pk}/',
+                                 {'phases': [item]}, format='json')
+
+    def test_a_phase_from_before_the_change_shows_its_rate_on_the_page(self):
+        phase = self._phase(price_per_marla=Decimal('250000'), rate_value=None,
+                            rate_unit='marla')
+        from django.test import Client
+        web = Client()
+        web.force_login(self.user)
+        page = web.get(reverse('project_edit', args=[self.project.pk]))
+        self.assertRegex(page.content.decode(),
+                         r'name="phases-0-rate_value" value="250000\.00"')
+        self.assertEqual(ProjectPhaseForm(instance=phase)['rate_value'].value(),
+                         Decimal('250000'))
+
+    def test_a_nested_rate_keeps_the_phases_own_unit(self):
+        phase = self._phase()
+        self.assertEqual(self._patch_nested(phase, rate_value='110000').status_code, 200)
+        self.assertEqual(self._rate(phase)[0], Decimal('3327500'))
+
+    def test_a_nested_edit_need_not_resend_the_price(self):
+        phase = self._phase()
+        self.assertEqual(self._patch_nested(phase).status_code, 200)
+        self.assertEqual(phase.price_per_marla, self._rate(phase)[0])
+        self.assertEqual(phase.name, 'Renamed')
+
+    def test_sending_back_a_read_object_applies_the_changed_price(self):
+        phase = self._phase(price_per_marla=Decimal('100000'), rate_unit='marla')
+        url = f'/api/project-phases/{phase.pk}/'
+        data = dict(self.client.get(url).data, price_per_marla='120000')
+        self.assertEqual(self.client.put(url, data, format='json').status_code, 200)
+        self.assertEqual(self._rate(phase), (Decimal('120000'), Decimal('120000'), 'marla'))
+
+    def test_sending_back_an_unchanged_object_changes_nothing(self):
+        phase = self._phase()
+        url = f'/api/project-phases/{phase.pk}/'
+        before = self._rate(phase)
+        self.assertEqual(
+            self.client.put(url, dict(self.client.get(url).data), format='json').status_code, 200)
+        self.assertEqual(self._rate(phase), before)
+
+    def test_a_lone_unit_is_refused(self):
+        phase = self._phase()
+        response = self._patch(phase, rate_unit='marla')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('rate_unit', response.data)
+
+    def test_contradicting_figures_are_refused(self):
+        response = self._patch(self._phase(), rate_value='5', price_per_marla='7')
+        self.assertEqual(response.status_code, 400)
+
+    def test_an_oversized_rate_is_a_message_not_a_crash(self):
+        response = self._post(rate_value='999999999999.00', rate_unit='sqyards')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('rate_value', response.data)
+
+    def test_the_plot_list_sorts_on_marla(self):
+        phase = self._phase()
+        Plot.objects.create(project=self.project, phase=phase, plot_number='S-1',
+                            size_marla=Decimal('7.93'), size_sqft=Decimal('2160'),
+                            price=Decimal('1'), status='available')
+        from django.test import Client
+        web = Client()
+        web.force_login(self.user)
+        self.assertContains(web.get(reverse('properties')), 'data-sort="7.93"')

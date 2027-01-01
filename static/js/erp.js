@@ -203,8 +203,11 @@
             });
 
             rows.sort(function(a, b) {
-                const aVal = a.cells[colIndex]?.textContent.trim() || '';
-                const bVal = b.cells[colIndex]?.textContent.trim() || '';
+                // data-sort wins: "5 Marla · 151.25 sq yd" holds two numbers,
+                // which the digit filter below would run together.
+                const aCell = a.cells[colIndex], bCell = b.cells[colIndex];
+                const aVal = aCell?.dataset.sort || aCell?.textContent.trim() || '';
+                const bVal = bCell?.dataset.sort || bCell?.textContent.trim() || '';
                 const aNum = parseFloat(aVal.replace(/[^0-9.-]/g, ''));
                 const bNum = parseFloat(bVal.replace(/[^0-9.-]/g, ''));
                 if (!isNaN(aNum) && !isNaN(bNum)) {

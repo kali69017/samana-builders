@@ -308,7 +308,7 @@ async function addPhaseViaUi(
   await card.locator('input[name$="-name"]').fill(opts.name ?? 'Phase 1');
   await card.locator('input[name$="-total_plots"]').fill(opts.totalPlots ?? '12');
   // `ProjectPhaseForm` also requires a positive price per marla.
-  await card.locator('input[name$="-price_per_marla"]')
+  await card.locator('input[name$="-rate_value"]')
     .fill(opts.pricePerMarla ?? '150000');
 }
 
@@ -411,7 +411,7 @@ test.describe('Properties — Forms (admin)', () => {
       // so the API-created fixture phase carries the model default of 0 and the
       // edit form refuses to submit until this is filled.
       await page.locator('[data-phase-form]').first()
-        .locator('input[name$="-price_per_marla"]').fill('150000');
+        .locator('input[name$="-rate_value"]').fill('150000');
       await page.getByRole('button', { name: /^(Update|Update Plot|Update Project)$/ }).click();
 
       await expect(page).toHaveURL(/\/properties\/$/);
@@ -468,7 +468,7 @@ test.describe('Properties — Forms (admin)', () => {
       await page.goto('/properties/');
       await page.getByRole('link', { name: '+ Add Plot' }).click();
       await page.getByLabel('Plot Number').fill(plotNumber);
-      await page.locator('select[name="project"]').selectOption({ label: name });
+      await page.locator('select[name="project"]').selectOption({ label: name }, { force: true });
       await selectPhaseViaUi(page);
       await fillPlotSizeViaUi(page, '10');
       await page.getByLabel('Price').fill('500000');
@@ -550,7 +550,7 @@ test.describe('Properties — Forms (admin)', () => {
     try {
       await page.goto('/projects/milestones/create/');
       await page.getByLabel('Title').fill(title);
-      await page.locator('select[name="project"]').selectOption({ label: name });
+      await page.locator('select[name="project"]').selectOption({ label: name }, { force: true });
       await page.locator('select[name="milestone_type"]').selectOption({ label: 'Payment' });
       await page.getByLabel('Start Date').fill('2026-01-01');
       await page.getByLabel('Target Date').fill('2026-06-01');
@@ -768,7 +768,7 @@ test.describe('Properties — Edge cases (admin)', () => {
     try {
       await page.goto('/properties/plot/create/');
       await page.getByLabel('Plot Number').fill(plotNumber);
-      await page.locator('select[name="project"]').selectOption({ label: name });
+      await page.locator('select[name="project"]').selectOption({ label: name }, { force: true });
       await selectPhaseViaUi(page);
       await fillPlotSizeViaUi(page, '10');
       await page.getByLabel('Price').fill('500000');
@@ -798,7 +798,7 @@ test.describe('Properties — Edge cases (admin)', () => {
     try {
       await page.goto('/properties/plot/create/');
       await page.getByLabel('Plot Number').fill(plotNumber);
-      await page.locator('select[name="project"]').selectOption({ label: name });
+      await page.locator('select[name="project"]').selectOption({ label: name }, { force: true });
       await selectPhaseViaUi(page);
       await fillPlotSizeViaUi(page, '10');
       // Note: `clean_price` uses `if price and price <= 0`, so a ZERO price slips

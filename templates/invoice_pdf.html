@@ -50,6 +50,7 @@ so it belongs here more than anything else on the page.
     {% if plot.development_charge %}<tr><td>Development charge</td><td class="num">Rs. {{ plot.development_charge|money:2 }}</td></tr>{% endif %}
     {% if plot.lease_charge %}<tr><td>Lease / registration charge</td><td class="num">Rs. {{ plot.lease_charge|money:2 }}</td></tr>{% endif %}
     {% if plot.other_charges %}<tr><td>Other charges</td><td class="num">Rs. {{ plot.other_charges|money:2 }}</td></tr>{% endif %}
+    {% if price_adjustment %}<tr><td>Adjustment to agreed price</td><td class="num">Rs. {{ price_adjustment|money:2 }}</td></tr>{% endif %}
     <tfoot>
         <tr><td>Total booking amount</td><td class="num">Rs. {{ booking.total_amount|money:2 }}</td></tr>
     </tfoot>

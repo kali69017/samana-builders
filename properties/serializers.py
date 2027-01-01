@@ -4,7 +4,7 @@ from rest_framework import serializers
 
 from .models import (
     Project, ProjectPhase, Plot, PriceHistory, PlotFeature, ProjectMilestone,
-    MARLA_TO_SQFT, SQYARD_TO_SQFT, resolve_rate,
+    MARLA_TO_SQFT, SQYARD_TO_SQFT, MARLA_TO_SQYARD, resolve_rate,
 )
 
 
@@ -220,30 +220,57 @@ class ProjectPhaseSerializer(serializers.ModelSerializer):
     def get_available_plots(self, obj):
         return obj.plots.filter(status='available').count()
 
-    def _resolve_rate(self, attrs):
-        """Turn whichever rate shape arrived into a stored `price_per_marla`.
+    def _stored_phase(self, attrs):
+        """The phase being edited, or None when this creates one."""
+        return self.instance
 
-        Three cases, and the third is the one that matters for existing
-        clients: `rate_value` given wins; neither given on a create is an
-        error; `price_per_marla` alone keeps behaving exactly as it always has.
-        A PATCH that touches neither leaves the stored rate alone.
+    def _resolve_rate(self, attrs):
+        """Derive the stored rate fields from whichever rate shape arrived.
+
+        On an edit the incoming fields are compared with the stored phase, so a
+        client can send back a whole object it read and have only the field it
+        changed take effect. Combinations that contradict each other are
+        refused rather than guessed at: a wrong guess prices plots wrongly.
         """
-        rate_value = attrs.get('rate_value')
-        if rate_value is not None:
-            unit = attrs.get('rate_unit') or getattr(self.instance, 'rate_unit', 'marla')
-            attrs['rate_unit'] = unit
-            attrs['price_per_marla'] = resolve_rate(unit, rate_value)
+        stored = self._stored_phase(attrs)
+        value = attrs.pop('rate_value', None)
+        price = attrs.pop('price_per_marla', None)
+        sent_unit = attrs.pop('rate_unit', None)
+        unit = sent_unit or (stored.rate_unit if stored else 'marla')
+
+        if stored is not None:
+            unit_changed = unit != stored.rate_unit
+            # Sent on its own, an unchanged value still counts if the stored
+            # price has drifted from it: the client is restating the rate.
+            if value == stored.rate_value and not unit_changed and (
+                    price is not None or stored.entered_rate == value):
+                value = None
+            if price == stored.price_per_marla:
+                price = None
+            if value is None and price is None:
+                if unit_changed:
+                    raise serializers.ValidationError(
+                        {'rate_unit': 'Send rate_value together with a new rate_unit.'})
+                return attrs
+        elif value is None and price is None:
+            # A new phase nested in a partial project update is refused by
+            # `ProjectSerializer.validate`, which has the better message.
+            if not getattr(self.root, 'partial', False):
+                raise serializers.ValidationError(
+                    {'price_per_marla': 'Price per marla must be greater than 0'})
             return attrs
-        price = attrs.get('price_per_marla')
-        if price is not None:
-            # Posted per-marla directly: record the unit so the edit form and
-            # `entered_rate` agree with what was actually supplied.
-            attrs['rate_unit'] = 'marla'
-            attrs['rate_value'] = price
+
+        if value is None:
+            attrs.update(rate_unit='marla', rate_value=price, price_per_marla=price)
             return attrs
-        if self.instance is None and not self.partial:
+        # Compared before rounding: quantize itself fails on an oversized rate.
+        if value * (MARLA_TO_SQYARD if unit == 'sqyards' else 1) >= Decimal(10) ** 13:
+            raise serializers.ValidationError({'rate_value': 'This rate is too large.'})
+        resolved = resolve_rate(unit, value)
+        if price is not None and price != resolved:
             raise serializers.ValidationError(
-                {'price_per_marla': 'Price per marla must be greater than 0'})
+                {'rate_value': 'rate_value and price_per_marla disagree. Send only one.'})
+        attrs.update(rate_unit=unit, rate_value=value, price_per_marla=resolved)
         return attrs
 
     def validate_phase_number(self, value):
@@ -289,6 +316,14 @@ class ProjectPhaseSerializer(serializers.ModelSerializer):
 
 class _NestedProjectPhaseSerializer(ProjectPhaseSerializer):
     """Phase representation nested inside a project: project is parent-set."""
+
+    def _stored_phase(self, attrs):
+        # DRF never sets `instance` on a nested item, so an edit has to be
+        # recognised by its id, within the project being saved.
+        project = self.root.instance
+        if project is None or not attrs.get('id'):
+            return None
+        return ProjectPhase.objects.filter(pk=attrs['id'], project=project).first()
 
     class Meta(ProjectPhaseSerializer.Meta):
         fields = ['id', 'phase_number', 'name', 'description', 'launch_date',

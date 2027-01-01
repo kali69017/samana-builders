@@ -492,6 +492,21 @@ Key facts for whoever picks this up:
   with no reversal, a Customer Advances mismatch, `BKG-00012` debit balance). Verified
   byte-identical against the committed logic on the same data — **not** caused by this batch.
 
+## Review fixes to the rate, payroll and PDF work (2027-01-02)
+
+- **Assert on `form['x'].value()`, not `form.fields['x'].initial`.** For a saved instance
+  `self.initial` (from `model_to_dict`) wins, so setting the field's `initial` did nothing and
+  every phase with a null `rate_value` opened with a blank rate and could not be saved.
+- Phase API: an edit is compared with the stored phase, so sending back a whole object applies
+  only what changed. A lone `rate_unit`, or figures that disagree, are refused. Nested phases
+  have no `self.instance` in DRF; `_stored_phase` finds them by id within the project.
+- Payroll: Mark Paid refuses while a `draft` slip has pay due; Process works on a Paid run for
+  exactly that case; a Paid run is never reopened by a zero slip.
+- PDF footer: the address is joined onto one line (`company_address`). xhtml2pdf silently drops
+  a footer that overflows its frame.
+- Sortable cells holding more than one number need `data-sort`.
+- Playwright: searchable selects are hidden, so use `selectOption(..., { force: true })`.
+
 ## Payroll runs no longer close over an unpayable slip (2027-01-01)
 
 `hr/payroll.py` holds approve/pay for both the web views and the API. An employee with no

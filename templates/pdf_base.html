@@ -31,13 +31,13 @@ doc_title, doc_ref, doc_meta, content, footer_line.
     <style>
         @page {
             size: {% block page_size %}A4 portrait{% endblock %};
-            margin: {% block page_margin %}14mm 14mm 20mm{% endblock %};
+            margin: {% block page_margin %}14mm 14mm 21mm{% endblock %};
             @frame footer {
                 -pdf-frame-content: pdfFooter;
                 left: {% block footer_left %}14mm{% endblock %};
                 width: {% block footer_width %}182mm{% endblock %};
-                top: {% block footer_top %}279mm{% endblock %};
-                height: 14mm;
+                top: {% block footer_top %}277mm{% endblock %};
+                height: 18mm;
             }
         }
         /* NOTE: xhtml2pdf does not implement `text-transform` — it is not
@@ -149,7 +149,7 @@ doc_title, doc_ref, doc_meta, content, footer_line.
 
 <div id="pdfFooter">
     {% block footer_line %}{% endblock %}
-    {% if company.address %}{{ company.address|linebreaksbr }}<br>{% else %}
+    {% if company_address %}{{ company_address }}<br>{% else %}
     Office No. 207, 2nd Floor, Shayan Iconic Tower, Plot No. 5-A, Delhi Mercantile Cooperative Society, Karachi, Pakistan<br>
     {% endif %}
     {% if company.phone %}{{ company.phone }}{% else %}0320 6229330{% endif %}

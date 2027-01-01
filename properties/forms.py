@@ -133,7 +133,10 @@ class ProjectPhaseForm(BlankNumericModelForm):
         self.fields['rate_unit'].required = False
         if self.instance.pk and not self.is_bound:
             # Show the figure its author typed, not a re-derived recurring one.
-            self.fields['rate_value'].initial = self.instance.entered_rate
+            # `self.initial`, not the field's own `initial`: model_to_dict has
+            # already put the stored value there and it takes precedence, so a
+            # phase with no stored `rate_value` rendered an empty box.
+            self.initial['rate_value'] = self.instance.entered_rate
         self.can_delete_phase = True
         self.delete_blocked_reason = ''
         if phase_has_dependents(self.instance):

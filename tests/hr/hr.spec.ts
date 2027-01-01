@@ -312,7 +312,7 @@ test.describe('HR — Happy Path (HP)', () => {
 
     await syncSession(page, request, 'hr'); // see HR-HP-01
     await page.goto('/hr/payroll/create/');
-    await page.locator('select[name="month"]').selectOption(String(month));
+    await page.locator('select[name="month"]').selectOption(String(month), { force: true });
     await page.getByLabel('Year').fill(String(year));
     await page.getByRole('button', { name: 'Create' }).click();
     await expect(page).toHaveURL(/\/hr\/payroll\/\d+\/$/);
@@ -321,6 +321,9 @@ test.describe('HR — Happy Path (HP)', () => {
     await page.getByRole('button', { name: 'Generate Slips' }).click();
     await expect(page.getByRole('button', { name: 'Process & Approve' })).toBeVisible();
 
+    // The shared dev DB always holds active staff with no salary.
+    const leave = page.locator('input[name="leave_unpaid"]');
+    if (await leave.count()) await leave.check();
     await page.getByRole('button', { name: 'Process & Approve' }).click();
     await expect(page.getByRole('button', { name: 'Mark Paid' })).toBeVisible();
 
@@ -568,7 +571,7 @@ test.describe('HR — Edge Cases (EC)', () => {
     const { month, year } = freshPeriod();
     const run = (await (await request.post('/api/payroll-runs/', { headers: { 'X-CSRFToken': token }, data: { month, year } })).json()) as any;
     await request.post(`/api/payroll-runs/${run.id}/generate/`, { headers: { 'X-CSRFToken': token } });
-    await request.post(`/api/payroll-runs/${run.id}/process/`, { headers: { 'X-CSRFToken': token } });
+    await request.post(`/api/payroll-runs/${run.id}/process/`, { headers: { 'X-CSRFToken': token }, data: { leave_unpaid: true } });
 
     // try/finally: this scenario asserts the CORRECT behaviour of a confirmed bug,
     // so it fails mid-test. Without the finally its employees leaked, and an ACTIVE
@@ -643,7 +646,7 @@ test.describe('HR — Edge Cases (EC)', () => {
     const { month, year } = freshPeriod();
     const run = (await (await request.post('/api/payroll-runs/', { headers: { 'X-CSRFToken': token }, data: { month, year } })).json()) as any;
     await request.post(`/api/payroll-runs/${run.id}/generate/`, { headers: { 'X-CSRFToken': token } });
-    await request.post(`/api/payroll-runs/${run.id}/process/`, { headers: { 'X-CSRFToken': token } });
+    await request.post(`/api/payroll-runs/${run.id}/process/`, { headers: { 'X-CSRFToken': token }, data: { leave_unpaid: true } });
     await request.post(`/api/payroll-runs/${run.id}/pay/`, { headers: { 'X-CSRFToken': token } });
 
     const slip = (await (await request.get('/api/salary-slips/')).json()).find((x) => x.run === run.id && x.employee === a.id);
@@ -909,7 +912,7 @@ test.describe('HR — Security (SEC)', () => {
     const { month, year } = freshPeriod();
     const run = (await (await request.post('/api/payroll-runs/', { headers: { 'X-CSRFToken': token }, data: { month, year } })).json()) as any;
     await request.post(`/api/payroll-runs/${run.id}/generate/`, { headers: { 'X-CSRFToken': token } });
-    await request.post(`/api/payroll-runs/${run.id}/process/`, { headers: { 'X-CSRFToken': token } });
+    await request.post(`/api/payroll-runs/${run.id}/process/`, { headers: { 'X-CSRFToken': token }, data: { leave_unpaid: true } });
     await request.post(`/api/payroll-runs/${run.id}/pay/`, { headers: { 'X-CSRFToken': token } });
 
     // Attempt to delete the employee (server view).
@@ -1209,7 +1212,7 @@ test.describe('HR — API Contract (API)', () => {
     const { month, year } = freshPeriod();
     const run = (await (await request.post('/api/payroll-runs/', { headers: { 'X-CSRFToken': token }, data: { month, year } })).json()) as any;
     await request.post(`/api/payroll-runs/${run.id}/generate/`, { headers: { 'X-CSRFToken': token } });
-    await request.post(`/api/payroll-runs/${run.id}/process/`, { headers: { 'X-CSRFToken': token } });
+    await request.post(`/api/payroll-runs/${run.id}/process/`, { headers: { 'X-CSRFToken': token }, data: { leave_unpaid: true } });
     const payRes = await request.post(`/api/payroll-runs/${run.id}/pay/`, { headers: { 'X-CSRFToken': token } });
     expect(payRes.status()).toBe(200);
     const payBody = (await payRes.json()) as any;

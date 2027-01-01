@@ -232,3 +232,24 @@ class PdfRenderingTest(TestCase):
                    return_value=_CapturingTemplate()):
             render_to_pdf('anything.html', {'company': sentinel})
         self.assertIs(captured['company'], sentinel)
+
+    def test_a_multi_line_address_does_not_lose_the_footer(self):
+        """xhtml2pdf silently drops a footer that does not fit its frame."""
+        settings_obj = CompanySettings.load()
+        settings_obj.address = ('Office No. 207, 2nd Floor, Shayan Iconic Tower,\n'
+                                'Plot No. 5-A, Delhi Mercantile Cooperative Society,\n'
+                                'Near Shahrah-e-Faisal, Block 7/8,\nKarachi, Pakistan')
+        settings_obj.website = 'https://samanabuilders.com'
+        settings_obj.save()
+        text = pdf_text(generate_receipt_pdf(self.receipt))
+        self.assertRegex(text, r'Page\s*1\s*of')
+        self.assertIn('Karachi, Pakistan', text)
+
+    def test_invoice_charges_add_up_when_sold_above_list_price(self):
+        self.booking.total_amount = Decimal('1700000')
+        text = pdf_text(generate_invoice_pdf(self.booking))
+        self.assertIn('Adjustment to agreed price', text)
+        self.assertIn('200,000.00', text)
+
+    def test_no_adjustment_row_when_the_prices_match(self):
+        self.assertNotIn('Adjustment', pdf_text(generate_invoice_pdf(self.booking)))
