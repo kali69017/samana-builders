@@ -371,7 +371,7 @@ class PlotForm(BlankNumericModelForm):
         # What the phase rate would make this plot worth, if there is a rate.
         phase_price = None
         if phase and phase.price_per_marla and marla not in (None, 0):
-            phase_price = round(phase.price_per_marla * marla, 2)
+            phase_price = phase.price_for_size(marla, sqft, unit)
 
         if self.instance.pk:
             price_changed = price is not None and price != self.instance.price

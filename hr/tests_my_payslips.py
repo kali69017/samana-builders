@@ -207,6 +207,14 @@ class PdfTests(PayslipTestCase):
         self.assertIn('5,000.00', html)    # total deductions
         self.assertIn('75,000.00', html)   # net pay
 
+    def test_internal_notes_are_not_printed(self):
+        """Employees download this PDF themselves."""
+        from django.template.loader import render_to_string
+        self.slip.notes = 'hold next increment'
+        html = render_to_string('hr/payslip_pdf.html', {
+            'slip': self.slip, 'employee': self.employee, 'run': self.run})
+        self.assertNotIn('hold next increment', html)
+
     def test_the_provisional_banner_is_on_an_approved_pdf_only(self):
         from django.template.loader import render_to_string
         from hr.views import _split_slip_items

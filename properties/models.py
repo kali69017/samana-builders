@@ -144,6 +144,19 @@ class ProjectPhase(models.Model):
             return self.rate_value
         return self.price_per_sqyard
 
+    def price_for_size(self, marla, sqft=None, size_unit='marla'):
+        """What this phase's rate makes a plot worth.
+
+        A plot sized in square yards in a phase quoted in square yards is
+        priced in square yards throughout. Going through marla rounds the size
+        to two decimals first: 240 sq yd at 100,000 came to 23,988,250.
+        """
+        if self.rate_unit == 'sqyards' and size_unit == 'sqyards' and sqft:
+            price = self.entered_rate * Decimal(sqft) / SQYARD_TO_SQFT
+        else:
+            price = self.price_per_marla * Decimal(marla)
+        return price.quantize(Decimal('0.01'))
+
     @property
     def rate_display(self):
         """e.g. ``'Rs. 100,000.00 / sq yd'`` — the rate in its own unit."""

@@ -106,7 +106,8 @@ class PlotSerializer(serializers.ModelSerializer):
                 attrs['price_overridden'] = True
         elif not manual_price:
             if phase is not None and phase.price_per_marla:
-                attrs['price'] = (phase.price_per_marla * marla).quantize(Decimal('0.01'))
+                attrs['price'] = phase.price_for_size(
+                    marla, attrs.get('size_sqft'), size_unit)
                 attrs['price_overridden'] = False
             else:
                 raise serializers.ValidationError(
@@ -261,6 +262,10 @@ class ProjectPhaseSerializer(serializers.ModelSerializer):
             return attrs
 
         if value is None:
+            if sent_unit == 'sqyards':
+                raise serializers.ValidationError(
+                    {'rate_unit': 'price_per_marla is always per marla. To set a '
+                                  'square-yard rate, send rate_value instead.'})
             attrs.update(rate_unit='marla', rate_value=price, price_per_marla=price)
             return attrs
         # Compared before rounding: quantize itself fails on an oversized rate.

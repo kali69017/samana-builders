@@ -109,8 +109,5 @@ stop where the amount in words belongs.
 </table>
 {% endif %}
 
-{% if slip.notes %}
-<div class="sec-title">Notes</div>
-<div style="font-size:10.5px; color:#334155;">{{ slip.notes }}</div>
-{% endif %}
+{# slip.notes is internal to HR and must not be printed: employees download this PDF. #}
 {% endblock %}

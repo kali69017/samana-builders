@@ -500,6 +500,10 @@ Key facts for whoever picks this up:
 - Phase API: an edit is compared with the stored phase, so sending back a whole object applies
   only what changed. A lone `rate_unit`, or figures that disagree, are refused. Nested phases
   have no `self.instance` in DRF; `_stored_phase` finds them by id within the project.
+- Plot auto-price goes through `ProjectPhase.price_for_size` (form, API, mirrored in
+  `plot_form.html`): square-yard size in a square-yard phase never passes through rounded marla.
+  Earlier notes giving 23,988,250 for 240 sq yd at 100,000 record the bug; it is 24,000,000.
+- `SalarySlip.notes` is internal to HR: never print it on the payslip employees download.
 - Payroll: Mark Paid refuses while a `draft` slip has pay due; Process works on a Paid run for
   exactly that case; a Paid run is never reopened by a zero slip.
 - PDF footer: the address is joined onto one line (`company_address`). xhtml2pdf silently drops

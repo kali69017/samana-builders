@@ -290,7 +290,11 @@ document.addEventListener('DOMContentLoaded', function () {
         var marla = parseFloat(marlaBox.value);
         var phase = phases[phaseSel ? phaseSel.value : ''];
         if (!isEdit && marla > 0 && phase && phase.price_per_marla && !priceIn.dataset.touched) {
-            priceIn.value = (phase.price_per_marla * marla).toFixed(2);
+            // Mirrors ProjectPhase.price_for_size: no detour through rounded
+            // marla when both the size and the rate are in square yards.
+            var bySqyd = phase.rate_unit === 'sqyards' && unitSel && unitSel.value === 'sqyards';
+            priceIn.value = (bySqyd ? phase.price_per_sqyard * parseFloat(valueIn.value)
+                                    : phase.price_per_marla * marla).toFixed(2);
             if (overriddenIn) overriddenIn.value = '';
         }
         var hint = document.getElementById('price-autofill-hint');

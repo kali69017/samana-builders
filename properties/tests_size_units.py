@@ -281,10 +281,8 @@ class SquareYardPhasePricesPlotsTest(TestCase):
     def test_a_plot_sized_in_square_yards_prices_off_the_square_yard_rate(self):
         """240 sq yd at Rs. 100,000/sq yd is Rs. 24,000,000.
 
-        Routed entirely through marla internally: 240 sq yd is 7.93 marla and
-        the rate is 3,025,000/marla. The rounding to two decimal places on the
-        stored size is why this lands near, not exactly on, 24,000,000 — so
-        the test states the real figure rather than the arithmetic ideal.
+        This once expected 23,988,250, the result of rounding the size to 7.93
+        marla first. That was the bug, recorded as if it were correct.
         """
         form = PlotForm({
             'plot_number': 'B-12', 'project': self.project.pk,
@@ -297,8 +295,35 @@ class SquareYardPhasePricesPlotsTest(TestCase):
         plot = form.save()
         self.assertEqual(plot.size_marla, Decimal('7.93'))
         self.assertEqual(plot.size_sqyards, Decimal('240.00'))
-        self.assertEqual(plot.price, Decimal('23988250.00'))
+        self.assertEqual(plot.price, Decimal('24000000.00'))
         self.assertFalse(plot.price_overridden)
+
+    def test_the_price_the_browser_fills_in_is_not_an_override(self):
+        form = PlotForm({
+            'plot_number': 'B-13', 'project': self.project.pk,
+            'phase': self.phase.pk, 'plot_type': 'residential',
+            'size_unit': 'sqyards', 'size_value': '120',
+            'price': '12000000.00', 'holding_deposit': '50000', 'status': 'available',
+        })
+        self.assertTrue(form.is_valid(), form.errors)
+        self.assertFalse(form.save().price_overridden)
+
+    def test_a_plot_sized_in_marla_keeps_the_marla_arithmetic(self):
+        self.assertEqual(
+            self.phase.price_for_size(Decimal('3.33'), Decimal('906.59'), 'marla'),
+            Decimal('10073250.00'))
+
+    def test_the_api_prices_it_the_same(self):
+        user = User.objects.create_user('sqapi', 's@example.com', 'pass12345')
+        UserProfile.objects.update_or_create(user=user, defaults={'role': 'admin'})
+        api = APIClient()
+        api.force_authenticate(user)
+        response = api.post('/api/plots/', {
+            'plot_number': 'B-14', 'project': self.project.pk, 'phase': self.phase.pk,
+            'plot_type': 'residential', 'size_unit': 'sqyards', 'size_value': '240',
+            'holding_deposit': '50000', 'status': 'available'}, format='json')
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(Plot.objects.get(plot_number='B-14').price, Decimal('24000000.00'))
 
 
 class PhaseRateApiTest(TestCase):
@@ -444,3 +469,15 @@ class ReviewedRateBugsTest(PhaseRateApiTest):
         web = Client()
         web.force_login(self.user)
         self.assertContains(web.get(reverse('properties')), 'data-sort="7.93"')
+
+    def test_a_square_yard_unit_with_a_marla_price_is_refused(self):
+        response = self._post(rate_unit='sqyards', price_per_marla='100000')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('rate_unit', response.data)
+
+    def test_a_square_yard_phase_is_not_silently_turned_into_a_marla_one(self):
+        phase = self._phase()
+        url = f'/api/project-phases/{phase.pk}/'
+        data = dict(self.client.get(url).data, price_per_marla='3327500')
+        self.assertEqual(self.client.put(url, data, format='json').status_code, 400)
+        self.assertEqual(self._rate(phase)[2], 'sqyards')
