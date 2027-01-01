@@ -20,6 +20,7 @@ from datetime import date
 from django.contrib.auth.models import User
 from django.test import TestCase
 from django.urls import reverse
+from django.utils import timezone
 
 from core.models import UserProfile
 from hr.models import (
@@ -37,14 +38,25 @@ class LeaveBalanceTestCase(TestCase):
             phone='03005010101', department=self.dept, designation=self.desig,
             joining_date=date(2024, 1, 1))
 
-    def take(self, days, year=2026, leave_type='annual', status='approved'):
-        start = date(year, 3, 1)
+    #: Both helpers default to the CURRENT year, not a hardcoded one.
+    #
+    #: They were pinned to 2026, and `leave_balance()` defaults to
+    #: `timezone.localdate().year` — which is also what `hr_my_leave` and the
+    #: employee detail page pass, i.e. nothing. So on 1 January 2027 every
+    #: fixture landed in a year the view no longer counted, each employee read
+    #: the full 18 days, and two tests that had passed all year failed on a
+    #: tree nobody had touched. Tests that exercise the year *boundary* still
+    #: name two explicit years, which is correct: they compare one year
+    #: against another and any two distinct years will do.
+    def take(self, days, year=None, leave_type='annual', status='approved'):
+        start = date(year or timezone.localdate().year, 3, 1)
         return Leave.objects.create(
             employee=self.employee, leave_type=leave_type, start_date=start,
             end_date=start, days=days, status=status)
 
-    def row(self, leave_type='annual', year=2026):
-        return next(r for r in leave_balance(self.employee, year)
+    def row(self, leave_type='annual', year=None):
+        return next(r for r in leave_balance(self.employee,
+                                             year or timezone.localdate().year)
                     if r['value'] == leave_type)
 
 
@@ -107,8 +119,10 @@ class YearWindowTests(LeaveBalanceTestCase):
         self.assertEqual(self.row(year=2026)['used'], 0)
 
     def test_the_convenience_helper_agrees(self):
+        """Same year as the leave, whatever year that is — see `take`."""
+        year = timezone.localdate().year
         self.take(3)
-        self.assertEqual(annual_leave_remaining(self.employee, 2026), 15)
+        self.assertEqual(annual_leave_remaining(self.employee, year), 15)
 
 
 class HrVisibilityTests(LeaveBalanceTestCase):
