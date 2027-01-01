@@ -26,9 +26,26 @@ def _static_data_uri(relative_path):
 
 
 def render_to_pdf(template_src, context_dict=None):
-    """Render a Django template to PDF."""
+    """Render a Django template to PDF.
+
+    `company` is supplied here rather than by a context processor: these
+    templates are rendered from an explicit context dict, often from a
+    management command or a background job where no request exists, so
+    `erp_context` never runs. Without it every PDF hardcoded the company name,
+    address and phone, and editing Company Settings changed nothing on any
+    document the client actually sends out.
+    """
+    from core.models import CompanySettings
+
     context = dict(context_dict or {})
     context.setdefault('pdf_logo_uri', _static_data_uri('images/samana-logo.png'))
+    if 'company' not in context:
+        try:
+            context['company'] = CompanySettings.load()
+        except Exception:
+            # A PDF must never fail because the settings row is unreadable;
+            # pdf_base.html falls back to the literal company details.
+            context['company'] = None
     template = get_template(template_src)
     html = template.render(context)
     result = BytesIO()

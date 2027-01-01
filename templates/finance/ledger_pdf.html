@@ -1,111 +1,100 @@
-<!DOCTYPE html>
-<html>
-<head>
-    <meta charset="utf-8">
-    <style>
-        @page {
-            size: A4 landscape;
-            margin: 15mm 15mm 22mm;
-            @frame footer {
-                -pdf-frame-content: footerContent;
-                left: 15mm;
-                width: 267mm;
-                top: 190mm;
-                height: 12mm;
-            }
-        }
-        body { font-family: Helvetica, Arial, sans-serif; font-size: 11px; color: #1e293b; }
-        #footerContent { font-family: Helvetica, Arial, sans-serif; font-size: 8px; color: #64748b; text-align: center; line-height: 1.5; }
-        .header { margin-bottom: 14px; border-bottom: 3px solid #1e40af; padding-bottom: 12px; }
-        .company-name { font-size: 20px; font-weight: 800; color: #1e40af; }
-        .company-tagline { font-size: 10px; color: #64748b; }
-        .doc-title { font-size: 18px; font-weight: 800; color: #1e40af; text-align: right; letter-spacing: 2px; }
-        .doc-sub { font-size: 10px; color: #64748b; text-align: right; }
-        .meta { margin-bottom: 10px; }
-        .meta div { margin-bottom: 2px; }
-        .muted { color: #64748b; }
-        table { width: 100%; border-collapse: collapse; }
-        th, td { border: 1px solid #cbd5e1; padding: 5px 6px; text-align: left; font-size: 10px; }
-        th { background: #f1f5f9; color: #475569; font-weight: 700; }
-        td.num, th.num { text-align: right; }
-        .totals { margin-top: 10px; width: 60%; }
-        .totals td { border: none; padding: 3px 6px; font-size: 10px; }
-        .strong { font-weight: bold; }
-    </style>
-</head>
-<body>
-    <div class="header">
-        <table style="width:100%; border-collapse:collapse;">
-            <tr>
-                <td style="width:80px; vertical-align:middle;">
-                    <img src="{{ pdf_logo_uri }}" style="height:40px;" alt="Samana Builders logo">
-                </td>
-                <td style="vertical-align:middle;">
-                    <div class="company-name">Samana Builders &amp; Developers</div>
-                    <div class="company-tagline">Excellence in Real Estate</div>
-                </td>
-                <td style="text-align:right; vertical-align:middle;">
-                    <div class="doc-title">LEDGER</div>
-                    <div class="doc-sub">{{ date_from|default:"—" }} to {{ date_to|default:"—" }}</div>
-                </td>
-            </tr>
-        </table>
-    </div>
+{% extends "pdf_base.html" %}{% load property_tags %}
+{% comment %}
+Landscape, and the longest document the ERP produces — 628 posting lines came
+out as 60 pages. Three things fixed here:
 
-    <div class="meta">
-        <div><strong>Account:</strong> {% if report.head %}{{ report.head.code }} - {{ report.head.name }}{% else %}All accounts{% endif %}</div>
-        <div class="muted">{% if report.head %}Basis: {{ report.nature }}-normal{% else %}All accounts — no single running balance applies{% endif %}</div>
-    </div>
+* `repeat="1"` on the TABLE (not the thead) so every page carries its column
+  headings. It had a <thead> already and still printed 59 unlabelled pages:
+  xhtml2pdf reads the `repeat` attribute off <table>, never off <thead>;
+* row padding cut from 9px to 3px and the font from 11px to 9px, which roughly
+  doubles the rows per page. At nine rows a page this was close to unusable as
+  a printed document;
+* empty amounts render as an em dash, matching the trial balance, instead of
+  "0.00" — a column of real zeros and a column of blanks looked identical.
 
-    <table>
-        <thead>
-            <tr>
-                {% if show.date %}<th>Date</th>{% endif %}
-                {% if show.voucher_number %}<th>Voucher</th>{% endif %}
-                {% if show.voucher_type %}<th>Type</th>{% endif %}
-                {% if show.account %}<th>Account</th>{% endif %}
-                {% if show.contra_accounts %}<th>Contra Account</th>{% endif %}
-                {% if show.narration %}<th>Narration</th>{% endif %}
-                {% if show.debit %}<th class="num">Debit</th>{% endif %}
-                {% if show.credit %}<th class="num">Credit</th>{% endif %}
-                {% if report.head and show.balance %}<th class="num">Ledger balance</th>{% endif %}
-            </tr>
-        </thead>
-        <tbody>
-            {% for row in report.rows %}
-            <tr>
-                {% if show.date %}<td>{{ row.date|date:"d M Y" }}</td>{% endif %}
-                {% if show.voucher_number %}<td>{{ row.voucher_number }}</td>{% endif %}
-                {% if show.voucher_type %}<td>{{ row.voucher_type }}</td>{% endif %}
-                {% if show.account %}<td>{{ row.account.code }} - {{ row.account.name }}</td>{% endif %}
-                {% if show.contra_accounts %}<td>{% for contra in row.contra_accounts %}{{ contra.code }} - {{ contra.name }}{% if not forloop.last %}, {% endif %}{% empty %}-{% endfor %}</td>{% endif %}
-                {% if show.narration %}<td>{{ row.narration|default:"-" }}</td>{% endif %}
-                {% if show.debit %}<td class="num">{{ row.debit|floatformat:2 }}</td>{% endif %}
-                {% if show.credit %}<td class="num">{{ row.credit|floatformat:2 }}</td>{% endif %}
-                {% if report.head and show.balance %}<td class="num">{{ row.balance|floatformat:2 }}</td>{% endif %}
-            </tr>
-            {% empty %}
-            <tr><td colspan="{{ visible_columns|length }}">No ledger entries.</td></tr>
-            {% endfor %}
-        </tbody>
-    </table>
+Column widths are NOT declared here, deliberately: the visible set is chosen by
+the user (`?cols=`), so any fixed width would be wrong for most combinations.
+xhtml2pdf's auto sizing handles it, and no cell in this table is ever empty —
+every branch emits a dash — so the blank-cell collapse that broke the trial
+balance cannot arise.
+{% endcomment %}
 
-    <table class="totals">
-        {% if report.head %}
-        <tr><td>Opening balance</td><td class="num strong">{{ report.opening_balance|floatformat:2 }}</td></tr>
-        {% endif %}
-        <tr><td>Total debit</td><td class="num">{{ report.total_debit|floatformat:2 }}</td></tr>
-        <tr><td>Total credit</td><td class="num">{{ report.total_credit|floatformat:2 }}</td></tr>
-        {% if report.head %}
-        <tr><td>{{ report.nature|capfirst }}-normal balance</td><td class="num strong">{{ report.closing_balance|floatformat:2 }}</td></tr>
-        {% else %}
-        <tr><td>Posting lines</td><td class="num">{{ report.rows|length }}</td></tr>
-        {% endif %}
-    </table>
+{% block page_size %}A4 landscape{% endblock %}
+{% block page_margin %}12mm 12mm 18mm{% endblock %}
+{% block footer_left %}12mm{% endblock %}
+{% block footer_width %}273mm{% endblock %}
+{% block footer_top %}192mm{% endblock %}
 
-    <div id="footerContent">
-        Office No. 207, 2nd Floor, Shayan Iconic Tower, Plot No. 5-A, Delhi Mercantile Cooperative Society, Karachi, Pakistan<br>
-        0320 6229330 &nbsp;&nbsp;|&nbsp;&nbsp; info@samanabuilders.com &nbsp;&nbsp;|&nbsp;&nbsp; www.samanabuilders.com
-    </div>
-</body>
-</html>
+{% block doc_title %}Ledger{% endblock %}
+{% block doc_meta %}<div class="pdf-meta">{{ date_from|default:"&mdash;" }} to {{ date_to|default:"&mdash;" }}</div>{% endblock %}
+{% block footer_line %}Ledger &mdash; {% if report.head %}{{ report.head.code }} {{ report.head.name }}{% else %}All accounts{% endif %}<br>{% endblock %}
+
+{% block extra_style %}
+<style>
+    /* Dense by necessity: see the note at the top of this file. */
+    table.led { width: 100%; border-collapse: collapse; }
+    table.led th { background: #eef2ff; color: #334155; font-size: 8px; letter-spacing: .4px;
+                   padding: 4px 5px; border-bottom: 1.2px solid #c7d2fe; text-align: left; }
+    table.led td { padding: 3px 5px; font-size: 9px; border-bottom: 1px solid #f1f5f9; }
+    table.led td.num, table.led th.num { text-align: right; }
+    .led-meta { font-size: 9.5px; color: #475569; margin-bottom: 6px; }
+    table.led-tot { width: 46%; border-collapse: collapse; margin-top: 12px; }
+    table.led-tot td { padding: 4px 7px; font-size: 10px; border-bottom: 1px solid #e2e8f0; }
+    table.led-tot td.num { text-align: right; }
+    table.led-tot td.strong { font-weight: 800; color: #1e40af; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="led-meta">
+    <strong>Account:</strong> {% if report.head %}{{ report.head.code }} - {{ report.head.name }}{% else %}All accounts{% endif %}
+    &nbsp;&middot;&nbsp;
+    <span class="muted">{% if report.head %}Basis: {{ report.nature }}-normal{% else %}No single running balance applies across mixed-nature accounts{% endif %}</span>
+</div>
+
+<table class="led" repeat="1">
+    <thead>
+        <tr>
+            {% if show.date %}<th>Date</th>{% endif %}
+            {% if show.voucher_number %}<th>Voucher</th>{% endif %}
+            {% if show.voucher_type %}<th>Type</th>{% endif %}
+            {% if show.account %}<th>Account</th>{% endif %}
+            {% if show.contra_accounts %}<th>Contra Account</th>{% endif %}
+            {% if show.narration %}<th>Narration</th>{% endif %}
+            {% if show.debit %}<th class="num">Debit</th>{% endif %}
+            {% if show.credit %}<th class="num">Credit</th>{% endif %}
+            {% if report.head and show.balance %}<th class="num">Ledger balance</th>{% endif %}
+        </tr>
+    </thead>
+    <tbody>
+        {% for row in report.rows %}
+        <tr{% if forloop.counter|divisibleby:2 %} class="row-alt"{% endif %}>
+            {% if show.date %}<td>{{ row.date|date:"d M Y" }}</td>{% endif %}
+            {% if show.voucher_number %}<td>{{ row.voucher_number }}</td>{% endif %}
+            {% if show.voucher_type %}<td>{{ row.voucher_type }}</td>{% endif %}
+            {% if show.account %}<td>{{ row.account.code }} - {{ row.account.name }}</td>{% endif %}
+            {% if show.contra_accounts %}<td>{% for contra in row.contra_accounts %}{{ contra.code }} - {{ contra.name }}{% if not forloop.last %}, {% endif %}{% empty %}&mdash;{% endfor %}</td>{% endif %}
+            {% if show.narration %}<td>{{ row.narration|default:"&mdash;" }}</td>{% endif %}
+            {% if show.debit %}<td class="num">{% if row.debit %}{{ row.debit|money:2 }}{% else %}&mdash;{% endif %}</td>{% endif %}
+            {% if show.credit %}<td class="num">{% if row.credit %}{{ row.credit|money:2 }}{% else %}&mdash;{% endif %}</td>{% endif %}
+            {% if report.head and show.balance %}<td class="num">{{ row.balance|money:2 }}</td>{% endif %}
+        </tr>
+        {% empty %}
+        <tr class="empty-row"><td colspan="{{ visible_columns|length }}">No ledger entries.</td></tr>
+        {% endfor %}
+    </tbody>
+</table>
+
+<table class="led-tot">
+    {% if report.head %}
+    <tr><td>Opening balance</td><td class="num strong">{{ report.opening_balance|money:2 }}</td></tr>
+    {% endif %}
+    <tr><td>Total debit</td><td class="num">{{ report.total_debit|money:2 }}</td></tr>
+    <tr><td>Total credit</td><td class="num">{{ report.total_credit|money:2 }}</td></tr>
+    {% if report.head %}
+    <tr><td>{{ report.nature|capfirst }}-normal balance</td><td class="num strong">{{ report.closing_balance|money:2 }}</td></tr>
+    {% else %}
+    <tr><td>Posting lines</td><td class="num">{{ report.rows|length }}</td></tr>
+    {% endif %}
+</table>
+{% endblock %}

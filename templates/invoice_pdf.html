@@ -1,93 +1,115 @@
-<!DOCTYPE html>
-<html>
-<head>
-    <meta charset="UTF-8">
-    <style>
-        @page {
-            size: A4;
-            margin: 15mm 15mm 22mm;
-            @frame footer {
-                -pdf-frame-content: footerContent;
-                left: 15mm;
-                width: 180mm;
-                top: 283mm;
-                height: 14mm;
-            }
-        }
-        body { font-family: Helvetica, Arial, sans-serif; font-size: 12px; color: #1e293b; }
-        #footerContent { font-family: Helvetica, Arial, sans-serif; font-size: 8px; color: #64748b; text-align: center; line-height: 1.5; }
-        .header { margin-bottom: 20px; border-bottom: 3px solid #1e40af; padding-bottom: 15px; }
-        .company-name { font-size: 24px; font-weight: 800; color: #1e40af; }
-        .invoice-title { font-size: 20px; font-weight: 800; color: #1e40af; text-align: right; letter-spacing: 2px; }
-        .meta-table { width: 100%; margin-bottom: 15px; }
-        .meta-table td { padding: 4px 8px; font-size: 11px; }
-        .meta-label { color: #64748b; width: 140px; }
-        .meta-value { color: #1e293b; font-weight: 600; }
-        .section-title { font-size: 11px; font-weight: 700; color: #64748b; text-transform: uppercase; letter-spacing: 1px; margin: 15px 0 8px; padding-bottom: 4px; border-bottom: 1px solid #e2e8f0; }
-        .info-table { width: 100%; border-collapse: collapse; }
-        .info-table td { padding: 5px 8px; font-size: 11px; border-bottom: 1px solid #f1f5f9; }
-        .info-label { color: #64748b; width: 150px; }
-        .info-value { color: #1e293b; font-weight: 600; }
-        .installment-table { width: 100%; border-collapse: collapse; margin-top: 10px; }
-        .installment-table th { background: #f8fafc; padding: 8px; font-size: 10px; font-weight: 700; color: #64748b; text-transform: uppercase; text-align: left; border-bottom: 2px solid #e2e8f0; }
-        .installment-table td { padding: 8px; font-size: 11px; border-bottom: 1px solid #f1f5f9; }
-        .notice { text-align: center; font-size: 9px; color: #94a3b8; margin-top: 30px; border-top: 1px solid #e2e8f0; padding-top: 10px; }
-        .footer-label { font-weight: 700; color: #1e40af; }
-    </style>
-</head>
-<body>
-    <div class="header">
-            <table style="width:100%; border-collapse:collapse;">
-                <tr>
-                    <td style="width:80px; vertical-align:middle;">
-                        <img src="{{ pdf_logo_uri }}" style="height:44px;" alt="Samana Builders logo">
-                    </td>
-                    <td style="vertical-align:middle;">
-                        <div class="company-name">Samana Builders &amp; Developers</div>
-                    </td>
-                    <td style="text-align:right; vertical-align:middle;">
-                        <div class="invoice-title">BANK INVOICE</div>
-                    </td>
-                </tr>
+{% extends "pdf_base.html" %}{% load property_tags %}
+{% comment %}
+Renamed from "Bank Invoice" to "Booking Invoice" (owner, 2027-01-01). The old
+title promised payee bank details the document has never carried — a customer
+could not actually pay from it — and CompanySettings has nowhere to store them.
+Retitling stops the document claiming to be something it is not; add the bank
+fields later if the client wants a true remittance slip.
+
+`installment_plan` was passed into this template's context by
+`generate_invoice_pdf` and never rendered, which is most of why the page was
+two-thirds empty. It is the schedule the customer is being asked to commit to,
+so it belongs here more than anything else on the page.
+{% endcomment %}
+
+{% block doc_title %}Booking Invoice{% endblock %}
+{% block doc_ref %}<div class="pdf-ref">{{ booking.booking_id }}</div>{% endblock %}
+{% block doc_meta %}<div class="pdf-meta">{{ booking.booking_date|date:"d F Y" }}</div>{% endblock %}
+{% block footer_line %}Booking Invoice {{ booking.booking_id }} &mdash; {{ customer.full_name }}<br>{% endblock %}
+
+{% block content %}
+<table class="pdf-head">
+    <tr>
+        <td style="width:50%; vertical-align:top;">
+            <div class="sec-title">Billed To</div>
+            <table class="kv">
+                <tr><td class="k">Customer</td><td class="v">{{ customer.full_name }}</td></tr>
+                <tr><td class="k">Customer ID</td><td class="v">{{ customer.customer_id }}</td></tr>
+                <tr><td class="k">CNIC</td><td class="v">{{ customer.cnic|default:"&mdash;" }}</td></tr>
+                <tr><td class="k">Phone</td><td class="v">{{ customer.phone|default:"&mdash;" }}</td></tr>
+                <tr><td class="k">Address</td><td class="v">{{ customer.address|default:"&mdash;" }}</td></tr>
             </table>
-        </div>
+        </td>
+        <td style="width:4%;"></td>
+        <td style="width:46%; vertical-align:top;">
+            <div class="sec-title">Property</div>
+            <table class="kv">
+                <tr><td class="k">Project</td><td class="v">{{ project.name }}</td></tr>
+                <tr><td class="k">Plot Number</td><td class="v">{{ plot.plot_number }}{% if plot.block %} &middot; Block {{ plot.block }}{% endif %}</td></tr>
+                <tr><td class="k">Plot Size</td><td class="v">{{ plot.size_display }}</td></tr>
+                <tr><td class="k">Plot Type</td><td class="v">{{ plot.get_plot_type_display }}</td></tr>
+                <tr><td class="k">Booking Date</td><td class="v">{{ booking.booking_date|date:"d M Y" }}</td></tr>
+            </table>
+        </td>
+    </tr>
+</table>
 
-    <table class="meta-table">
-        <tr><td class="meta-label">Booking Reference</td><td class="meta-value">{{ booking.booking_id }}</td><td class="meta-label">Invoice Date</td><td class="meta-value">{% now "d F Y" %}</td></tr>
-        <tr><td class="meta-label">Customer</td><td class="meta-value">{{ customer.full_name }}</td><td class="meta-label">CNIC</td><td class="meta-value">{{ customer.cnic }}</td></tr>
-    </table>
+<div class="sec-title">Charges</div>
+<table class="data">
+    <tr><td>Plot price</td><td class="num">Rs. {{ plot.price|money:2 }}</td></tr>
+    {% if plot.development_charge %}<tr><td>Development charge</td><td class="num">Rs. {{ plot.development_charge|money:2 }}</td></tr>{% endif %}
+    {% if plot.lease_charge %}<tr><td>Lease / registration charge</td><td class="num">Rs. {{ plot.lease_charge|money:2 }}</td></tr>{% endif %}
+    {% if plot.other_charges %}<tr><td>Other charges</td><td class="num">Rs. {{ plot.other_charges|money:2 }}</td></tr>{% endif %}
+    <tfoot>
+        <tr><td>Total booking amount</td><td class="num">Rs. {{ booking.total_amount|money:2 }}</td></tr>
+    </tfoot>
+</table>
 
-    <div class="section-title">Property Details</div>
-    <table class="info-table">
-        <tr><td class="info-label">Project</td><td class="info-value">{{ project.name }}</td></tr>
-        <tr><td class="info-label">Plot Number</td><td class="info-value">{{ plot.plot_number }}</td></tr>
-        <tr><td class="info-label">Plot Size</td><td class="info-value">{{ plot.size_display }}</td></tr>
-        <tr><td class="info-label">Total Price</td><td class="info-value" style="font-size:14px; color:#1e40af;">Rs. {{ booking.total_amount|floatformat:0 }}</td></tr>
-        <tr><td class="info-label">Advance Paid</td><td class="info-value">Rs. {{ booking.advance_paid|floatformat:0 }}</td></tr>
-        <tr><td class="info-label">Remaining Balance</td><td class="info-value" style="color:#dc2626;">Rs. {{ booking.remaining_balance|floatformat:0 }}</td></tr>
-    </table>
+<div class="sec-title">Payment Position</div>
+<table class="kpi">
+    <tr>
+        <td style="width:33%;"><div class="kpi-val">Rs. {{ booking.total_amount|money }}</div><div class="kpi-lbl">Total Amount</div></td>
+        <td style="width:33%;"><div class="kpi-val">Rs. {{ booking.advance_paid|money }}</div><div class="kpi-lbl">Paid to Date</div></td>
+        <td style="width:34%;"><div class="kpi-val {% if booking.remaining_balance > 0 %}neg{% endif %}">Rs. {{ booking.remaining_balance|money }}</div><div class="kpi-lbl">Remaining Balance</div></td>
+    </tr>
+</table>
 
-    {% if installment_plan %}
-    <div class="section-title">Payment Schedule</div>
-    <table class="installment-table">
-        <thead><tr><th>#</th><th>Due Date</th><th>Amount (PKR)</th><th>Status</th></tr></thead>
-        <tbody>
-            {% for inst in installment_plan.installments.all %}
-            <tr>
-                <td>{{ inst.installment_number }}</td>
-                <td>{{ inst.due_date|date:"d M Y" }}</td>
-                <td style="text-align:right;">Rs. {{ inst.amount|floatformat:0 }}</td>
-                <td>{{ inst.get_status_display }}</td>
-            </tr>
-            {% endfor %}
-        </tbody>
-    </table>
-    {% endif %}
+{% if installment_plan %}
+<div class="sec-title">Installment Schedule</div>
+<table class="kv" style="margin-bottom:6px;">
+    <tr>
+        <td class="k">Down payment</td><td class="v">Rs. {{ installment_plan.down_payment_amount|money:2 }}</td>
+        <td class="k">Installments</td><td class="v">{{ installment_plan.total_installments }} &times; {{ installment_plan.get_frequency_display|lower }}</td>
+        <td class="k">Starts</td><td class="v">{{ installment_plan.start_date|date:"d M Y" }}</td>
+    </tr>
+</table>
+{# repeat="1" on the TABLE, not the thead — a long schedule runs onto page 2. #}
+<table class="data" repeat="1">
+    <thead>
+        <tr>
+            <th style="width:8%;">#</th>
+            <th style="width:22%;">Due Date</th>
+            <th class="num" style="width:22%;">Amount</th>
+            <th class="num" style="width:22%;">Paid</th>
+            <th style="width:26%;">Status</th>
+        </tr>
+    </thead>
+    <tbody>
+        {% for inst in installment_plan.installments.all %}
+        <tr{% if forloop.counter|divisibleby:2 %} class="row-alt"{% endif %}>
+            <td>{{ inst.installment_number }}</td>
+            <td>{{ inst.due_date|date:"d M Y" }}</td>
+            <td class="num">Rs. {{ inst.amount|money:2 }}</td>
+            <td class="num">{% if inst.paid_amount %}Rs. {{ inst.paid_amount|money:2 }}{% else %}&mdash;{% endif %}</td>
+            <td>{{ inst.get_status_display }}</td>
+        </tr>
+        {% empty %}
+        <tr class="empty-row"><td colspan="5">No installments have been generated for this plan yet.</td></tr>
+        {% endfor %}
+    </tbody>
+</table>
+{% else %}
+<div class="sec-title">Installment Schedule</div>
+<table class="data"><tr class="empty-row"><td>No installment plan is attached to this booking.</td></tr></table>
+{% endif %}
 
-    <div id="footerContent">
-        This is a system-generated invoice from Samana Builders &amp; Developers.<br>
-        Office No. 207, 2nd Floor, Shayan Iconic Tower, Plot No. 5-A, Delhi Mercantile Cooperative Society, Karachi, Pakistan<br>
-        0320 6229330 &nbsp;&nbsp;|&nbsp;&nbsp; info@samanabuilders.com
-    </div>
-</body>
-</html>
+<table class="sign">
+    {# Blank spacer cells carry an explicit width — see pdf_base.html. #}
+    <tr><td class="sig-space" style="width:44%;">&nbsp;</td><td class="sig-space" style="width:12%;">&nbsp;</td><td class="sig-space" style="width:44%;">&nbsp;</td></tr>
+    <tr>
+        <td class="sig"><div class="sig-label">Authorised Signatory</div><div class="sig-sub">{{ company.company_name|default:"Samana Builders &amp; Developers" }}</div></td>
+        <td style="width:12%;">&nbsp;</td>
+        <td class="sig"><div class="sig-label">Customer Signature</div><div class="sig-sub">{{ customer.full_name }}</div></td>
+    </tr>
+</table>
+{% endblock %}

@@ -1,130 +1,101 @@
-{% load humanize %}<!DOCTYPE html>
-<html>
-<head>
-    <meta charset="utf-8">
-    <title>Financial Report</title>
-    <style>
-        @page {
-            size: A4 landscape;
-            margin: 14mm 14mm 20mm;
-            @frame footer {
-                -pdf-frame-content: footerContent;
-                left: 14mm;
-                width: 269mm;
-                top: 184mm;
-                height: 10mm;
-            }
-        }
-        body { font-family: Helvetica, Arial, sans-serif; font-size: 10px; color: #1e293b; }
-        #footerContent { font-family: Helvetica, Arial, sans-serif; font-size: 8px; color: #64748b; text-align: center; }
-        .header { border-bottom: 2px solid #1e40af; padding-bottom: 10px; margin-bottom: 12px; }
-        .company { font-size: 17px; font-weight: 800; color: #1e40af; }
-        .tagline { font-size: 9px; color: #64748b; }
-        .doc-title { font-size: 17px; font-weight: 800; color: #1e40af; text-align: right; letter-spacing: 1px; }
-        .doc-sub { font-size: 9px; color: #64748b; text-align: right; }
-        h2 { font-size: 11px; color: #475569; margin: 14px 0 6px; text-transform: uppercase; letter-spacing: 1px; }
-        table { width: 100%; border-collapse: collapse; }
-        th, td { border: 1px solid #cbd5e1; padding: 5px 6px; text-align: left; }
-        th { background: #f1f5f9; color: #475569; font-weight: 700; font-size: 9px; text-transform: uppercase; }
-        td.num, th.num { text-align: right; }
-        .kpi td { width: 16.6%; text-align: center; background: #f8fafc; }
-        .kpi .value { font-size: 13px; font-weight: 800; color: #1e40af; }
-        .kpi .label { font-size: 8px; color: #64748b; text-transform: uppercase; }
-        .muted { color: #64748b; }
-        .total-row td { font-weight: 800; background: #f8fafc; }
-    </style>
-</head>
-<body>
-    <div class="header">
-        <table style="border:none;">
-            <tr>
-                <td style="width:60px; border:none; vertical-align:middle;">
-                    <img src="{{ pdf_logo_uri }}" style="height:42px; width:42px;" alt="Samana Builders logo">
-                </td>
-                <td style="border:none; vertical-align:middle;">
-                    <div class="company">Samana Builders &amp; Developers</div>
-                    <div class="tagline">Excellence in Real Estate</div>
-                </td>
-                <td style="border:none; text-align:right; vertical-align:middle;">
-                    <div class="doc-title">FINANCIAL REPORT</div>
-                    <div class="doc-sub">Generated {% now "d F Y" %}</div>
-                </td>
-            </tr>
-        </table>
-    </div>
+{% extends "pdf_base.html" %}{% load property_tags %}
+{% comment %}
+This was the document that contradicted itself: the KPI tiles ran through
+`intcomma` and printed "Rs. 225,533" while the table directly beneath printed
+"Rs. 224033.24" for the same kind of figure. Everything now goes through
+|money.
 
-    <h2>Overall performance</h2>
-    <table class="kpi">
+Seven KPI tiles in one row was also too many to read — the labels were
+compressed to the point of being decorative. Split across two rows of four and
+three, which also lets each label sit on one line.
+
+Project names are given a declared column width because several are long
+machine-generated strings; without one xhtml2pdf let them run past the cell
+border into the next column.
+{% endcomment %}
+
+{% block page_size %}A4 landscape{% endblock %}
+{% block page_margin %}12mm 12mm 18mm{% endblock %}
+{% block footer_left %}12mm{% endblock %}
+{% block footer_width %}273mm{% endblock %}
+{% block footer_top %}192mm{% endblock %}
+
+{% block doc_title %}Financial Report{% endblock %}
+{% block doc_meta %}<div class="pdf-meta">Generated {% now "d F Y" %}</div>{% endblock %}
+{% block footer_line %}Financial Report &mdash; generated {% now "d M Y H:i" %}<br>{% endblock %}
+
+{% block content %}
+<div class="sec-title">Overall Performance</div>
+<table class="kpi">
+    <tr>
+        <td style="width:25%;"><div class="kpi-val">Rs. {{ collected|money }}</div><div class="kpi-lbl">Collected</div></td>
+        <td style="width:25%;"><div class="kpi-val">Rs. {{ recognized_revenue|money }}</div><div class="kpi-lbl">Recognised Revenue</div></td>
+        <td style="width:25%;"><div class="kpi-val">Rs. {{ year_collected|money }}</div><div class="kpi-lbl">Collected This Year</div></td>
+        <td style="width:25%;"><div class="kpi-val">Rs. {{ month_collected|money }}</div><div class="kpi-lbl">Collected This Month</div></td>
+    </tr>
+</table>
+<table class="kpi">
+    <tr>
+        <td style="width:33%;"><div class="kpi-val">Rs. {{ total_expenses|money }}</div><div class="kpi-lbl">Expenses</div></td>
+        {# A loss is shown in red rather than relying on the reader spotting a minus sign. #}
+        <td style="width:33%;"><div class="kpi-val {% if net_profit < 0 %}neg{% endif %}">Rs. {{ net_profit|money }}</div><div class="kpi-lbl">Net Profit</div></td>
+        <td style="width:34%;"><div class="kpi-val">{{ collection_rate }}%</div><div class="kpi-lbl">Collection Rate</div></td>
+    </tr>
+</table>
+
+<div class="sec-title">Project-wise Collections</div>
+<table class="data" repeat="1">
+    <thead>
         <tr>
-            <td><div class="value">Rs. {{ collected|floatformat:0|intcomma }}</div><div class="label">Collected</div></td>
-            <td><div class="value">Rs. {{ recognized_revenue|floatformat:0|intcomma }}</div><div class="label">Recognized revenue</div></td>
-            <td><div class="value">Rs. {{ year_collected|floatformat:0|intcomma }}</div><div class="label">Collected this year</div></td>
-            <td><div class="value">Rs. {{ month_collected|floatformat:0|intcomma }}</div><div class="label">Collected this month</div></td>
-            <td><div class="value">Rs. {{ total_expenses|floatformat:0|intcomma }}</div><div class="label">Expenses</div></td>
-            <td><div class="value">Rs. {{ net_profit|floatformat:0|intcomma }}</div><div class="label">Net profit</div></td>
-            <td><div class="value">{{ collection_rate }}%</div><div class="label">Collection rate</div></td>
+            <th style="width:28%;">Project</th>
+            <th class="num" style="width:15%;">Collected</th>
+            <th class="num" style="width:15%;">This Year</th>
+            <th class="num" style="width:15%;">This Month</th>
+            <th class="num" style="width:13%;">Bookings</th>
+            <th class="num" style="width:14%;">Plots Sold</th>
         </tr>
-    </table>
+    </thead>
+    <tbody>
+        {% for p in project_revenue %}
+        <tr{% if forloop.counter|divisibleby:2 %} class="row-alt"{% endif %}>
+            <td>{{ p.project.name }}</td>
+            <td class="num">Rs. {{ p.total_revenue|money:2 }}</td>
+            <td class="num">Rs. {{ p.year_revenue|money:2 }}</td>
+            <td class="num">Rs. {{ p.month_revenue|money:2 }}</td>
+            <td class="num">{{ p.active_bookings }} / {{ p.total_bookings }}</td>
+            <td class="num">{{ p.sold_plots }} / {{ p.total_plots }}</td>
+        </tr>
+        {% empty %}
+        <tr class="empty-row"><td colspan="6">No project data.</td></tr>
+        {% endfor %}
+    </tbody>
+</table>
 
-    <h2>Project-wise collections</h2>
-    <table>
-        <thead>
-            <tr>
-                <th>Project</th>
-                <th class="num">Collected</th>
-                <th class="num">Collected this year</th>
-                <th class="num">Collected this month</th>
-                <th class="num">Bookings</th>
-                <th class="num">Plots sold</th>
-            </tr>
-        </thead>
-        <tbody>
-            {% for p in project_revenue %}
-            <tr>
-                <td>{{ p.project.name }}</td>
-                <td class="num">Rs. {{ p.total_revenue|floatformat:2 }}</td>
-                <td class="num">Rs. {{ p.year_revenue|floatformat:2 }}</td>
-                <td class="num">Rs. {{ p.month_revenue|floatformat:2 }}</td>
-                <td class="num">{{ p.active_bookings }} / {{ p.total_bookings }}</td>
-                <td class="num">{{ p.sold_plots }} / {{ p.total_plots }}</td>
-            </tr>
-            {% empty %}
-            <tr><td colspan="6" class="muted">No project data.</td></tr>
-            {% endfor %}
-        </tbody>
-    </table>
+<div class="sec-title">Monthly Recognised Revenue</div>
+<table class="data" repeat="1">
+    <thead><tr><th style="width:70%;">Month</th><th class="num" style="width:30%;">Recognised Revenue</th></tr></thead>
+    <tbody>
+        {% for entry in monthly_chart_data %}
+        <tr{% if forloop.counter|divisibleby:2 %} class="row-alt"{% endif %}>
+            <td>{{ entry.label }}</td><td class="num">Rs. {{ entry.amount|money:2 }}</td>
+        </tr>
+        {% empty %}
+        <tr class="empty-row"><td colspan="2">No recognised revenue in the trend window.</td></tr>
+        {% endfor %}
+    </tbody>
+</table>
 
-    <h2>Monthly recognized revenue trend</h2>
-    <table>
-        <thead>
-            <tr><th>Month</th><th class="num">Recognized revenue</th></tr>
-        </thead>
-        <tbody>
-            {% for entry in monthly_chart_data %}
-            <tr><td>{{ entry.label }}</td><td class="num">Rs. {{ entry.amount|floatformat:2 }}</td></tr>
-            {% empty %}
-            <tr><td colspan="2" class="muted">No recognized revenue in the trend window.</td></tr>
-            {% endfor %}
-        </tbody>
-    </table>
-
-    <h2>Collections by payment method</h2>
-    <table>
-        <thead>
-            <tr><th>Method</th><th class="num">Collected</th></tr>
-        </thead>
-        <tbody>
-            {% for method in payment_method_data %}
-            <tr><td>{{ method.method }}</td><td class="num">Rs. {{ method.total|floatformat:2 }}</td></tr>
-            {% empty %}
-            <tr><td colspan="2" class="muted">No payment method data.</td></tr>
-            {% endfor %}
-        </tbody>
-    </table>
-
-    <div id="footerContent">
-        Office No. 207, 2nd Floor, Shayan Iconic Tower, Plot No. 5-A, Delhi Mercantile Cooperative Society, Karachi, Pakistan<br>
-        0320 6229330 &nbsp;&nbsp;|&nbsp;&nbsp; info@samanabuilders.com &nbsp;&nbsp;|&nbsp;&nbsp; www.samanabuilders.com
-    </div>
-</body>
-</html>
+<div class="sec-title">Collections by Payment Method</div>
+<table class="data" repeat="1">
+    <thead><tr><th style="width:70%;">Method</th><th class="num" style="width:30%;">Collected</th></tr></thead>
+    <tbody>
+        {% for method in payment_method_data %}
+        <tr{% if forloop.counter|divisibleby:2 %} class="row-alt"{% endif %}>
+            <td>{{ method.method }}</td><td class="num">Rs. {{ method.total|money:2 }}</td>
+        </tr>
+        {% empty %}
+        <tr class="empty-row"><td colspan="2">No payment method data.</td></tr>
+        {% endfor %}
+    </tbody>
+</table>
+{% endblock %}

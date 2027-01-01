@@ -492,6 +492,95 @@ Key facts for whoever picks this up:
   with no reversal, a Customer Advances mismatch, `BKG-00012` debit balance). Verified
   byte-identical against the committed logic on the same data — **not** caused by this batch.
 
+## All seven PDFs rebuilt on a shared base — local only, NOT pushed (2027-01-01)
+
+`templates/pdf_base.html` now carries the letterhead, footer, page rules, page
+numbers, table styling and money formatting for every PDF in the ERP. The seven
+documents each had their own copy of all of that and had drifted apart.
+
+**Find the defects by rendering and looking, not by reading the template.** Every
+one of these produced a valid PDF, returned 200, and raised nothing — they are
+invisible to a status-code test. Render to PNG with PyMuPDF (already installed;
+there is no poppler on this machine) and read the image.
+
+| Was wrong | Why it mattered |
+|---|---|
+| `money` used in **0 of 7** templates | receipts printed `Rs. 1500` |
+| `financial_reports_pdf` used `intcomma` in its KPI tiles only | one page contradicted itself: `Rs. 225,533` above `Rs. 224033.24` |
+| No page numbers anywhere | the ledger runs to 43 pages |
+| Ledger headings did not repeat | 59 unlabelled pages |
+| Signature rules drew nothing | captions floated under blank space |
+| Company details hardcoded in all seven | editing Company Settings changed no document the client sends |
+| `customer_profile_pdf` had **no title** | a printed copy never said what it was |
+| `payments` + `nominee`, `installment_plan` passed in and never rendered | most of why those two pages were two-thirds empty |
+
+**Three xhtml2pdf behaviours are load-bearing here**, beyond the column-width trap
+already documented under the Trial Balance PDF:
+
+- **`repeat="1"` goes on `<table>`, never on `<thead>`.** The ledger had a
+  `<thead>` and still printed 59 unlabelled pages. `xhtml2pdf/tables.py` reads
+  `attrs.repeat` off the table element and passes it as `repeatRows`.
+- **An element with no content has no height, so its border never paints.**
+  `<div class="sig-line"></div>` with a `border-top` drew nothing at all. Same
+  family as the blank `<th>` that collapsed a column. Signature rules are now a
+  `<td>` border with a spacer row above.
+- **Page numbers are `<pdf:pagenumber>` / `<pdf:pagecount>`**, inside the
+  `-pdf-frame-content` footer frame.
+
+**`render_to_pdf` now supplies `company` itself** (`payments/pdf_utils.py`). These
+templates render from an explicit context dict — often from a command or a
+background job with no request — so `erp_context` never ran and the company name,
+address and phone came from whatever was pasted into each template.
+
+**A pre-existing receipt bug was found and fixed in passing.** `receipt_pdf.html`
+resolved `payment.created_by.username` as a **filter argument**
+(`…get_full_name|default:payment.created_by.username`), and Django resolves filter
+arguments *without* ignoring failures. `Payment.created_by` is nullable, so a cash
+payment created by the ORM, an import or a data fix raised `VariableDoesNotExist`,
+`render_to_pdf` returned `None`, and the user got "Could not generate the receipt
+PDF" with nothing to go on. No dev row has a null `created_by`, which is why it had
+never surfaced. Now guarded with `{% elif %}`.
+
+**"Bank Invoice" is now "Booking Invoice"** (owner, 2027-01-01). The old title
+promised payee bank details the document has never carried and `CompanySettings`
+has nowhere to store; retitling stops it claiming to be something it is not. Add
+the bank fields if a real remittance slip is wanted.
+
+`payments/tests_pdf_documents.py` (14 tests) pins each of the above.
+**Its first version failed on its own documentation** — the repeating-header guard
+matched `<table>` inside the comment explaining that `repeat` goes on `<table>`.
+It strips `{% comment %}` and `{# #}` before scanning, the same lesson as
+`core/tests_save_theme_escalation.py`.
+
+Two trial-balance tests needed updating for deliberate changes, and one caught a
+**real regression**: the shared heading style is slightly larger than the old local
+one, so `Account #` wrapped at 76px and the column is now 96px
+(243 + 96 + 140 + 140 = 619, inside the 680px frame).
+
+**`text-transform` is not implemented anywhere in xhtml2pdf.** Every heading that
+looked uppercase was typed that way; the CSS declaring it was doing nothing. The
+dead declarations have been removed and the document titles are title case
+throughout. `letter-spacing` *is* honoured, which is why the titles still look
+spaced.
+
+### Unrelated: two leave tests were date bombs, and they went off
+
+`hr/tests_leave_balance.py` failed on the same run — **nothing to do with the
+PDFs**. Verified by running them in a `git worktree` at `HEAD`, where they fail
+identically.
+
+`LeaveBalanceTestCase.take()` created leave hardcoded to **2026**, while
+`leave_balance()` defaults to `timezone.localdate().year` — which is also what
+`hr_my_leave` and the employee detail page pass. So at midnight on 1 January 2027
+every fixture landed in a year the view no longer counted, each employee read the
+full 18 days, and tests that had passed all year broke on a tree nobody had
+touched. Both helpers now default to the current year; the tests that exercise the
+year *boundary* still name two explicit years, which is correct — they compare one
+year against another and any two distinct years will do.
+
+Worth grepping for the same shape elsewhere: a fixture pinned to a literal year
+plus a view that asks the clock is a test that works until it suddenly does not.
+
 ## Square yards as well as marla — local only, NOT pushed (2026-12-30)
 
 The owner asked for both units. **Half of it already existed and the half that mattered did

@@ -195,8 +195,17 @@ class PdfTests(PayslipTestCase):
         })
         self.assertIn('Basic Pay', html)
         self.assertIn('Income Tax', html)
-        self.assertIn('SALARY SLIP', html)
+        # Title case, not "SALARY SLIP". The document titles are set in
+        # `{% block doc_title %}` and rendered as written: xhtml2pdf does not
+        # implement `text-transform`, so a CSS-uppercased heading is a lie the
+        # PDF never tells. All seven documents now read in title case.
+        self.assertIn('Salary Slip', html)
         self.assertIn(self.employee.employee_id, html)
+        # The figures themselves, separated — this file is named for them and
+        # checked none of them before.
+        self.assertIn('80,000.00', html)   # total earnings
+        self.assertIn('5,000.00', html)    # total deductions
+        self.assertIn('75,000.00', html)   # net pay
 
     def test_the_provisional_banner_is_on_an_approved_pdf_only(self):
         from django.template.loader import render_to_string

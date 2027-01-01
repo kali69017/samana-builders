@@ -66,6 +66,19 @@ class ReceiptPrintPathTests(TestCase):
             'pdf_logo_uri': '',
         })
 
-        self.assertIn('id="footerContent"', html)
+        # The footer element id must match the id `@page`'s frame names in
+        # `-pdf-frame-content`, or xhtml2pdf silently renders no footer at all
+        # — no error, no warning, just a document with nothing at the bottom.
+        # Asserting they agree is stronger than naming either one: the chrome
+        # moved to pdf_base.html and the id changed with it.
+        import re
+        frame = re.search(r'-pdf-frame-content:\s*([A-Za-z0-9_-]+)', html)
+        self.assertIsNotNone(frame, 'The @page block declares no footer frame.')
+        self.assertIn(f'id="{frame.group(1)}"', html,
+                      f'@page points at a frame named {frame.group(1)!r} but no '
+                      f'element carries that id, so no footer will render.')
+
         self.assertNotIn('class="notice"', html)
+        # Exactly once: the address comes from the shared footer only. Two
+        # copies would mean a template reintroduced its own letterhead.
         self.assertEqual(html.count('Shayan Iconic Tower'), 1)

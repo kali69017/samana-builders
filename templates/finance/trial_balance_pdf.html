@@ -1,133 +1,108 @@
-<!DOCTYPE html>
-<html>
-<head>
-    <meta charset="utf-8">
-    <style>
-        /* Portrait: a trial balance is four columns, unlike the nine-column ledger. */
-        @page {
-            size: A4 portrait;
-            margin: 15mm 15mm 22mm;
-            @frame footer {
-                -pdf-frame-content: footerContent;
-                left: 15mm;
-                width: 180mm;
-                top: 272mm;
-                height: 12mm;
-            }
-        }
-        body { font-family: Helvetica, Arial, sans-serif; font-size: 11px; color: #1e293b; }
-        #footerContent { font-family: Helvetica, Arial, sans-serif; font-size: 8px; color: #64748b; text-align: center; line-height: 1.5; }
-        .header { margin-bottom: 14px; border-bottom: 3px solid #1e40af; padding-bottom: 12px; }
-        .company-name { font-size: 16px; font-weight: 800; color: #1e40af; }
-        .company-tagline { font-size: 10px; color: #64748b; }
-        .doc-title { font-size: 16px; font-weight: 800; color: #1e40af; text-align: right; letter-spacing: 2px; }
-        .doc-sub { font-size: 10px; color: #64748b; text-align: right; }
-        .meta { margin-bottom: 10px; }
-        .meta div { margin-bottom: 2px; }
-        .muted { color: #64748b; }
-        table { width: 100%; border-collapse: collapse; }
-        th, td { border: 1px solid #cbd5e1; padding: 5px 6px; text-align: left; font-size: 10px; }
-        th { background: #f1f5f9; color: #475569; font-weight: 700; }
-        td.num, th.num { text-align: right; }
-        tr.totals-row th { background: #e2e8f0; font-size: 11px; }
-        .strong { font-weight: bold; }
-        .note { margin-top: 10px; font-size: 9px; color: #64748b; }
-    </style>
-</head>
-<body>
-    <div class="header">
-        <table style="width:100%; border-collapse:collapse;">
-            <tr>
-                <td style="width:70px; vertical-align:middle;">
-                    <img src="{{ pdf_logo_uri }}" style="height:36px;" alt="Samana Builders logo">
-                </td>
-                <td style="vertical-align:middle;">
-                    <div class="company-name">Samana Builders &amp; Developers (Private) Limited</div>
-                    <div class="company-tagline">Excellence in Real Estate</div>
-                </td>
-                <td style="text-align:right; vertical-align:middle;">
-                    <div class="doc-title">TRIAL BALANCE</div>
-                    <div class="doc-sub">As of {{ report.as_of|date:"d M Y" }}</div>
-                </td>
-            </tr>
-        </table>
-    </div>
+{% extends "pdf_base.html" %}{% load property_tags %}
+{% comment %}
+Moved onto pdf_base.html. Amounts now go through |money so a crore prints as
+1,23,45,678.90 rather than 12345678.90.
 
-    <div class="meta">
-        <div><span class="muted">Accounts:</span> {% if report.active_only %}Active accounts only{% else %}All accounts{% endif %}{% if not report.include_zero %} (zero balances hidden){% endif %}</div>
-        <div><span class="muted">Accounts listed:</span> {{ report.account_count }}</div>
-    </div>
+The account-number column went 76px -> 96px: the shared heading style is a
+little larger than the old local one and "Account #" wrapped, which is how a
+starved column announces itself. The widths are load-bearing — read the long
+comment inside the table before touching them.
+{% endcomment %}
 
-    <table class="tb">
-        <thead>
+{% block doc_title %}Trial Balance{% endblock %}
+{% block doc_meta %}<div class="pdf-meta">As of {{ report.as_of|date:"d M Y" }}</div>{% endblock %}
+{% block footer_line %}Trial Balance as of {{ report.as_of|date:"d M Y" }}<br>{% endblock %}
+
+{% block extra_style %}
+<style>
+    table.tb { width: 100%; border-collapse: collapse; margin-top: 4px; }
+    table.tb th { background: #eef2ff; color: #334155; font-size: 9.5px; letter-spacing: .5px;
+                  padding: 7px 8px; border-bottom: 1.5px solid #c7d2fe; text-align: left; }
+    table.tb td { padding: 6px 8px; font-size: 10.5px; border-bottom: 1px solid #eef2f6; }
+    table.tb td.num, table.tb th.num { text-align: right; }
+    table.tb tfoot th { background: #e0e7ff; border-top: 1.5px solid #a5b4fc;
+                        border-bottom: none; font-size: 11px; color: #1e3a8a; }
+    .tb-meta { font-size: 10px; color: #475569; margin-bottom: 8px; }
+    .tb-note { font-size: 8.5px; color: #64748b; margin-top: 10px; line-height: 1.5; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="tb-meta">
+    <span class="muted">Accounts:</span> {% if report.active_only %}Active accounts only{% else %}All accounts{% endif %}{% if not report.include_zero %} (zero balances hidden){% endif %}
+    &nbsp;&middot;&nbsp; <span class="muted">Accounts listed:</span> {{ report.account_count }}
+</div>
+
+{# repeat="1": a full chart of accounts runs past one page. #}
+<table class="tb" repeat="1">
+    <thead>
+        {% comment %}
+           Every column is sized here, and the empty cell in the footer is
+           sized too — see the note down there. That blank cell is what
+           broke this table in production: it collapsed the account-number
+           column to 9pt, so the debit figures were drawn on top of the
+           account numbers and "1.1.1.1" and "4481833.11" printed as
+           "1.1.4481833.11", with the heading squeezed to "A #".
+
+           Widths are in px and xhtml2pdf converts at 0.75pt per px, so
+           these four must sum to no more than the printable width — A4
+           portrait less the 15mm side margins is 180mm, i.e. 510pt or
+           680px. 243 + 96 + 140 + 140 = 619, which leaves some slack.
+           96 rather than 76 because the shared heading style in pdf_base.html
+           is a little larger and "Account #" wrapped at the old width — the
+           heading-fits-on-one-line test caught it.
+           Percentages do not work: xhtml2pdf ignores a <colgroup>
+           outright, and `white-space: nowrap` with it.
+
+           The money columns need ~105pt because xhtml2pdf neither wraps
+           nor shrinks a long number — it draws it where it does not fit —
+           and a full crore with decimals ("123456789.99") is about 55pt.
+           Thousands separators make that string longer, not shorter to
+           render, so the slack above is doing real work.
+        {% endcomment %}
+        <tr>
+            <th style="width:243px;">Account</th>
+            <th style="width:96px;">Account #</th>
+            <th class="num" style="width:140px;">Debit Amount</th>
+            <th class="num" style="width:140px;">Credit Amount</th>
+        </tr>
+    </thead>
+    <tbody>
+        {% for row in report.rows %}
+        <tr{% if forloop.counter|divisibleby:2 %} class="row-alt"{% endif %}>
+            <td>{{ row.name }}</td>
+            <td>{{ row.code }}</td>
+            <td class="num">{% if row.debit %}{{ row.debit|money:2 }}{% else %}&mdash;{% endif %}</td>
+            <td class="num">{% if row.credit %}{{ row.credit|money:2 }}{% else %}&mdash;{% endif %}</td>
+        </tr>
+        {% empty %}
+        <tr class="empty-row"><td colspan="4">No posted vouchers on or before {{ report.as_of|date:"d M Y" }}.</td></tr>
+        {% endfor %}
+    </tbody>
+    <tfoot>
+        <tr class="totals-row">
+            <th style="width:243px;">Totals</th>
             {% comment %}
-               Every column is sized here, and the empty cell in the footer is
-               sized too — see the note down there. That blank cell is what
-               broke this table in production: it collapsed the account-number
-               column to 9pt, so the debit figures were drawn on top of the
-               account numbers and "1.1.1.1" and "4481833.11" printed as
-               "1.1.4481833.11", with the heading squeezed to "A #".
-
-               Widths are in px and xhtml2pdf converts at 0.75pt per px, so
-               these four must sum to no more than the printable width — A4
-               portrait less the 15mm side margins is 180mm, i.e. 510pt or
-               680px. 243 + 76 + 140 + 140 = 599, which leaves some slack.
-               Percentages do not work: xhtml2pdf ignores a <colgroup>
-               outright, and `white-space: nowrap` with it.
-
-               The money columns need ~105pt because xhtml2pdf neither wraps
-               nor shrinks a long number — it draws it where it does not fit —
-               and a full crore with decimals ("123456789.99") is about 55pt.
+               This blank cell needs its width spelled out. xhtml2pdf sets a
+               column's width from *every* cell in it, last one wins, and a
+               cell with no child nodes collapses the column to the sum of
+               its padding — `tables.py`, "If there are no child nodes,
+               nothing within the column can change the width". So this one
+               empty footer cell was overriding the heading's width and
+               squeezing the account-number column to 9pt, which is the
+               whole reason the debit figures printed on top of the account
+               numbers.
             {% endcomment %}
-            <tr>
-                <th style="width:243px;">Account</th>
-                <th style="width:76px;">Account #</th>
-                <th class="num" style="width:140px;">Debit Amount</th>
-                <th class="num" style="width:140px;">Credit Amount</th>
-            </tr>
-        </thead>
-        <tbody>
-            {% for row in report.rows %}
-            <tr>
-                <td>{{ row.name }}</td>
-                <td>{{ row.code }}</td>
-                <td class="num">{% if row.debit %}{{ row.debit|floatformat:2 }}{% else %}&mdash;{% endif %}</td>
-                <td class="num">{% if row.credit %}{{ row.credit|floatformat:2 }}{% else %}&mdash;{% endif %}</td>
-            </tr>
-            {% empty %}
-            <tr><td colspan="4">No posted vouchers on or before {{ report.as_of|date:"d M Y" }}.</td></tr>
-            {% endfor %}
-        </tbody>
-        <tfoot>
-            <tr class="totals-row">
-                <th style="width:243px;">Totals</th>
-                {% comment %}
-                   This blank cell needs its width spelled out. xhtml2pdf sets a
-                   column's width from *every* cell in it, last one wins, and a
-                   cell with no child nodes collapses the column to the sum of
-                   its padding — `tables.py`, "If there are no child nodes,
-                   nothing within the column can change the width". So this one
-                   empty footer cell was overriding the heading's width and
-                   squeezing the account-number column to 9pt, which is the
-                   whole reason the debit figures printed on top of the account
-                   numbers.
-                {% endcomment %}
-                <th style="width:76px;"></th>
-                <th class="num" style="width:140px;">{{ report.total_debit|floatformat:2 }}</th>
-                <th class="num" style="width:140px;">{{ report.total_credit|floatformat:2 }}</th>
-            </tr>
-        </tfoot>
-    </table>
+            <th style="width:96px;"></th>
+            <th class="num" style="width:140px;">{{ report.total_debit|money:2 }}</th>
+            <th class="num" style="width:140px;">{{ report.total_credit|money:2 }}</th>
+        </tr>
+    </tfoot>
+</table>
 
-    <div class="note">
-        Only postable (leaf) accounts are listed. Each balance is total debits less total
-        credits on posted vouchers dated on or before the as-of date; a positive result is
-        shown as a debit and a negative result as a credit. Draft vouchers are excluded.
-    </div>
-
-    <div id="footerContent">
-        Office No. 207, 2nd Floor, Shayan Iconic Tower, Plot No. 5-A, Delhi Mercantile Cooperative Society, Karachi, Pakistan<br>
-        0320 6229330 &nbsp;&nbsp;|&nbsp;&nbsp; info@samanabuilders.com &nbsp;&nbsp;|&nbsp;&nbsp; www.samanabuilders.com
-    </div>
-</body>
-</html>
+<div class="tb-note">
+    Only postable (leaf) accounts are listed. Each balance is total debits less total
+    credits on posted vouchers dated on or before the as-of date; a positive result is
+    shown as a debit and a negative result as a credit. Draft vouchers are excluded.
+</div>
+{% endblock %}

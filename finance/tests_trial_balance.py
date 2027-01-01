@@ -510,7 +510,11 @@ class TrialBalancePdfLayoutTest(TrialBalanceBase):
         runs = self._runs()
         row_y = self._cash_row_y(runs)
         code_x, code_size = self._run_for(runs, self.cash.code, row_y)
-        amount = f'{self.BIG_DEBIT:.2f}'
+        # Thousands separators: amounts go through the `money` filter, so the
+        # drawn run is "4,481,833.11". Worth keeping as a formatted string
+        # rather than relaxing the match — a separator makes the token WIDER,
+        # which is precisely the condition this test exists to catch.
+        amount = f'{self.BIG_DEBIT:,.2f}'
         amount_x, _ = self._run_for(runs, amount, row_y)
 
         code_ends = code_x + self._width(self.cash.code, code_size)
@@ -588,7 +592,13 @@ class TrialBalancePdfLayoutTest(TrialBalanceBase):
                             'trial_balance_pdf.html')
         with open(path, encoding='utf-8') as handle:
             source = handle.read()
-        start = source.index('<table class="tb">')
+        # Matched with a regex, not a literal: the tag carries attributes now
+        # (`repeat="1"`, which is what makes the headings repeat on page 2+),
+        # and a literal match turns a presentation tweak into a test error.
+        opening = re.search(r'<table class="tb"[^>]*>', source)
+        self.assertIsNotNone(opening, 'The trial-balance table is no longer '
+                                      'class="tb" — this guard needs revisiting.')
+        start = opening.start()
         # Search from `start`: the letterhead above is a table too, and its
         # closing tag is the first one in the file.
         table = source[start:source.index('</table>', start)]

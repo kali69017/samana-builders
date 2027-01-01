@@ -1,0 +1,163 @@
+{% comment %}
+Shared chrome for every PDF in the ERP.
+
+Why this exists: the seven PDF templates each carried their own letterhead,
+footer, page rules and table CSS. They drifted — the payslip used black rules
+where everything else used blue, the financial report formatted money with
+separators in its KPI tiles but not in its own table, the trial balance showed
+empty amounts as an em dash and the ledger as "0.00", and none of the seven had
+page numbers. One base fixes each of those in one place.
+
+Working inside xhtml2pdf, not a browser. Things that do NOT work and must not be
+reintroduced:
+
+* flexbox, grid, float-based layout — every row/column here is a <table>;
+* a blank <td>/<th> with no declared width. xhtml2pdf sets a column's width from
+  EVERY cell in it, last writer wins, and for a cell with no child nodes it uses
+  only the padding. One blank footer cell silently overrode the heading's width
+  and pinned a column to 9pt — that was the trial-balance overlap bug. Declare a
+  width on blank cells;
+* <colgroup> and white-space:nowrap — both ignored outright.
+
+Repeating table headers come from repeat="1" on the <table> element itself, NOT
+from <thead>. The ledger had a <thead> and still printed 59 unlabelled pages.
+
+Blocks: page_size, page_margin, footer_left/width/top, extra_style, banner,
+doc_title, doc_ref, doc_meta, content, footer_line.
+{% endcomment %}<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <style>
+        @page {
+            size: {% block page_size %}A4 portrait{% endblock %};
+            margin: {% block page_margin %}14mm 14mm 20mm{% endblock %};
+            @frame footer {
+                -pdf-frame-content: pdfFooter;
+                left: {% block footer_left %}14mm{% endblock %};
+                width: {% block footer_width %}182mm{% endblock %};
+                top: {% block footer_top %}279mm{% endblock %};
+                height: 14mm;
+            }
+        }
+        /* NOTE: xhtml2pdf does not implement `text-transform` — it is not
+           referenced anywhere in the package — so headings render exactly as
+           written. Uppercase a heading by typing it uppercase, not with CSS.
+           `letter-spacing` IS honoured. */
+        body { font-family: Helvetica, Arial, sans-serif; font-size: 11.5px; color: #1e293b; }
+
+        /* ---- letterhead ------------------------------------------------ */
+        table.pdf-head { width: 100%; border-collapse: collapse; margin-bottom: 10px; }
+        table.pdf-head td { vertical-align: middle; padding: 0; }
+        .pdf-company { font-size: 18px; font-weight: 800; color: #1e40af; }
+        .pdf-tagline { font-size: 10px; color: #64748b; }
+        .pdf-title { font-size: 19px; font-weight: 800; color: #1e40af;
+                     letter-spacing: 1px; text-align: right; }
+        .pdf-ref { font-size: 12px; color: #334155; text-align: right;
+                   font-family: 'Courier New', monospace; font-weight: 700; }
+        .pdf-meta { font-size: 9.5px; color: #64748b; text-align: right; }
+        .pdf-rule { border-bottom: 2px solid #1e40af; margin-bottom: 12px; }
+
+        /* ---- sections --------------------------------------------------- */
+        .sec-title { font-size: 10px; font-weight: 700; color: #475569; letter-spacing: .8px;
+                     margin: 14px 0 5px; padding-bottom: 3px;
+                     border-bottom: 1px solid #e2e8f0; }
+        .divider { border-top: 1px solid #e2e8f0; margin: 10px 0; }
+        .muted { color: #64748b; }
+        .neg { color: #b91c1c; }
+
+        /* ---- label/value pairs ------------------------------------------ */
+        table.kv { width: 100%; border-collapse: collapse; }
+        table.kv td { padding: 4px 6px; font-size: 11px; border-bottom: 1px solid #f1f5f9; }
+        /* Wide enough that "Customer Name" and "Financial Year" stay on one
+           line; they wrapped at the old 95-120px and looked like two fields. */
+        /* font-weight 500 rendered as full bold: Helvetica has no medium
+           weight, so reportlab rounds up and every label came out bolder than
+           its own value. Normal keeps the label subordinate. */
+        table.kv td.k { color: #64748b; font-weight: normal; width: 125px; }
+        table.kv td.v { color: #0f172a; font-weight: 600; }
+
+        /* ---- data tables ------------------------------------------------ */
+        table.data { width: 100%; border-collapse: collapse; }
+        table.data th { background: #eef2ff; color: #334155; font-size: 9px; letter-spacing: .5px;
+                        padding: 6px 7px; border-bottom: 1.5px solid #c7d2fe;
+                        text-align: left; }
+        table.data td { padding: 5px 7px; font-size: 10.5px;
+                        border-bottom: 1px solid #eef2f6; }
+        table.data td.num, table.data th.num { text-align: right; }
+        table.data tfoot td { background: #f1f5f9; border-top: 1.5px solid #cbd5e1;
+                              border-bottom: none; font-weight: 800; font-size: 11px; }
+        .row-alt { background: #fbfcfe; }
+        .empty-row td { color: #94a3b8; font-style: italic; }
+
+        /* ---- KPI tiles: value and label in ONE cell ---------------------
+           The customer profile put them in two separate <tr>s, so the number
+           and the words naming it read as unrelated tables. */
+        table.kpi { width: 100%; border-collapse: collapse; margin-bottom: 4px; }
+        table.kpi td { border: 1px solid #e2e8f0; background: #f8fafc;
+                       padding: 8px 6px; text-align: center; vertical-align: middle; }
+        .kpi-val { font-size: 14px; font-weight: 800; color: #1e40af; }
+        .kpi-lbl { font-size: 8.5px; color: #64748b; letter-spacing: .4px; }
+
+        /* ---- signatures --------------------------------------------------
+           The rule is a cell border, not an empty <div> with a border-top. An
+           element with no content has no height in xhtml2pdf, so the old
+           `<div class="sig-line"></div>` drew nothing at all and every
+           document shipped with captions floating under blank space. Same
+           family of bug as the blank table cell that collapsed a column. */
+        table.sign { width: 100%; border-collapse: collapse; margin-top: 26px; }
+        table.sign td { text-align: center; vertical-align: bottom; }
+        table.sign td.sig-space { height: 30px; }
+        table.sign td.sig { border-top: 1.5px solid #334155; padding-top: 5px; }
+        .sig-label { font-size: 10.5px; font-weight: 700; color: #1e293b; }
+        .sig-sub { font-size: 9px; color: #64748b; }
+
+        /* ---- notices ----------------------------------------------------- */
+        .notice { padding: 7px 10px; margin-bottom: 10px; font-size: 10px; text-align: center; }
+        .notice-warn { border: 1.5px solid #b45309; background: #fffbeb; color: #92400e; font-weight: bold; }
+        .notice-bad  { border: 1.5px solid #b91c1c; background: #fee2e2; color: #7f1d1d; font-weight: bold; }
+        .notice-info { border: 1px solid #1e40af; background: #dbeafe; color: #1e3a8a; }
+
+        #pdfFooter { font-family: Helvetica, Arial, sans-serif; font-size: 7.5px;
+                     color: #64748b; text-align: center; line-height: 1.5; }
+    </style>
+    {% block extra_style %}{% endblock %}
+</head>
+<body>
+
+{% block banner %}{% endblock %}
+
+{% block letterhead %}
+<table class="pdf-head">
+    <tr>
+        <td style="width:52px;"><img src="{{ pdf_logo_uri }}" style="height:40px; width:40px;" alt=""></td>
+        <td style="width:53%;">
+            <div class="pdf-company">{{ company.company_name|default:"Samana Builders &amp; Developers" }}</div>
+            {% if company.tagline %}<div class="pdf-tagline">{{ company.tagline }}</div>{% endif %}
+        </td>
+        <td style="width:40%;">
+            <div class="pdf-title">{% block doc_title %}Document{% endblock %}</div>
+            {% block doc_ref %}{% endblock %}
+            {% block doc_meta %}{% endblock %}
+        </td>
+    </tr>
+</table>
+<div class="pdf-rule"></div>
+{% endblock %}
+
+{% block content %}{% endblock %}
+
+<div id="pdfFooter">
+    {% block footer_line %}{% endblock %}
+    {% if company.address %}{{ company.address|linebreaksbr }}<br>{% else %}
+    Office No. 207, 2nd Floor, Shayan Iconic Tower, Plot No. 5-A, Delhi Mercantile Cooperative Society, Karachi, Pakistan<br>
+    {% endif %}
+    {% if company.phone %}{{ company.phone }}{% else %}0320 6229330{% endif %}
+    &nbsp;|&nbsp;
+    {% if company.email %}{{ company.email }}{% else %}info@samanabuilders.com{% endif %}
+    {% if company.website %}&nbsp;|&nbsp;{{ company.website }}{% endif %}
+    <br>Page <pdf:pagenumber> of <pdf:pagecount>
+</div>
+
+</body>
+</html>

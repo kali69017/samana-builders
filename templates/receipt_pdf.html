@@ -1,183 +1,130 @@
-<!DOCTYPE html>
-<html>
-<head>
-    <meta charset="utf-8">
-    <style>
-        @page {
-            size: A4;
-            margin: 14mm 14mm 22mm;
-            @frame footer {
-                -pdf-frame-content: footerContent;
-                left: 14mm; width: 182mm; top: 281mm; height: 14mm;
-            }
-        }
-        body { font-family: Helvetica, Arial, sans-serif; font-size: 12px; color: #1e293b; }
-        #footerContent { font-family: Helvetica, Arial, sans-serif; font-size: 8.5px; color: #64748b; text-align: center; line-height: 1.5; }
-        .receipt { padding: 6px 4px; }
-        .hdr-table { width: 100%; border-collapse: collapse; }
-        .hdr-brand td { vertical-align: middle; }
-        .company { font-size: 20px; font-weight: 800; color: #1e293b; }
-        .tagline { font-size: 11px; color: #64748b; }
-        .rec-title { font-size: 20px; font-weight: 800; color: #1e40af; letter-spacing: 2px; text-align: right; text-transform: uppercase; }
-        .rec-id { font-size: 13px; color: #64748b; text-align: right; font-family: 'Courier New', monospace; font-weight: 600; }
-        .divider { border-top: 2px dashed #cbd5e1; margin: 12px 0; }
-        .sec-title { font-size: 12px; font-weight: 700; color: #64748b; text-transform: uppercase; letter-spacing: 1px; margin: 8px 0 6px; }
-        table.meta-t { width: 100%; border-collapse: collapse; margin-bottom: 4px; }
-        table.meta-t td { padding: 2px 6px; font-size: 11.5px; }
-        .lbl { color: #64748b; font-weight: 500; width: 95px; }
-        .val { color: #1e293b; font-weight: 600; }
-        table.info-t { width: 100%; border-collapse: collapse; }
-        table.info-t td { padding: 4px 8px; font-size: 11.5px; border-bottom: 1px solid #f1f5f9; }
-        .i-lbl { color: #64748b; font-weight: 500; width: 120px; }
-        table.pay-t { width: 100%; border-collapse: collapse; }
-        table.pay-t th { background: #f8fafc; color: #64748b; font-size: 10px; text-transform: uppercase; letter-spacing: .5px; padding: 7px 10px; border-bottom: 2px solid #e2e8f0; text-align: left; }
-        table.pay-t td { padding: 9px 10px; font-size: 12px; border-bottom: 1px solid #f1f5f9; }
-        table.pay-t td.num, table.pay-t th.num { text-align: right; }
-        table.pay-t tfoot td { background: #f8fafc; border-top: 2px solid #e2e8f0; font-weight: 800; font-size: 14px; }
-        .words { font-size: 13px; font-style: italic; font-weight: 600; color: #1e40af; text-align: center; background: #f0f5ff; padding: 7px 10px; }
-        .sign-table { width: 100%; border-collapse: collapse; margin-top: 26px; }
-        .sign-table td { width: 50%; text-align: center; vertical-align: top; }
-        .sig-line { border-top: 2px solid #1e293b; margin-bottom: 6px; margin-top: 30px; line-height: 0; }
-        .sig-label { font-size: 12px; font-weight: 600; color: #1e293b; }
-        .sig-sub { font-size: 10.5px; color: #64748b; }
-    </style>
-</head>
-<body>
-    <div class="receipt">
-        {% if receipt.is_superseded %}
-        <div style="border:2px solid #b91c1c; background:#fee2e2; color:#7f1d1d;
-                    padding:8px 10px; margin-bottom:10px; font-size:11px; font-weight:bold;
-                    text-align:center;">
-            SUPERSEDED &mdash; this receipt has been withdrawn and replaced by
-            {% if receipt.superseded_by %}{{ receipt.superseded_by.receipt_number }}{% else %}a corrected receipt{% endif %}.
-            It is not valid.
-        </div>
-        {% elif receipt.supersedes %}
-        <div style="border:1px solid #1e40af; background:#dbeafe; color:#1e3a8a;
-                    padding:6px 10px; margin-bottom:10px; font-size:10px; text-align:center;">
-            Amended receipt &mdash; supersedes {{ receipt.supersedes.receipt_number }}.
-        </div>
-        {% endif %}
-        <!-- Header: logo + company | OFFICIAL RECEIPT -->
-        <table class="hdr-table">
-            <tr>
-                <td class="hdr-brand" style="width:70%">
-                    <table class="hdr-table"><tr>
-                        <td style="width:60px"><img src="{{ pdf_logo_uri }}" style="height:44px; width:44px;" alt="Samana Builders logo"></td>
-                        <td>
-                            <div class="company">Samana Builders &amp; Developers</div>
-                            <div class="tagline">Excellence in Real Estate</div>
-                        </td>
-                    </tr></table>
-                </td>
-                <td style="width:30%">
-                    <div class="rec-title">Official Receipt</div>
-                    <div class="rec-id">{{ receipt.receipt_number }}</div>
-                </td>
-            </tr>
-        </table>
+{% extends "pdf_base.html" %}{% load property_tags %}
+{% comment %}
+The strongest of the seven already; this keeps its structure and moves the
+chrome to pdf_base.html. Changed: amounts go through |money so "Rs. 1500"
+prints as "Rs. 1,500"; the label column is wide enough that "Financial Year"
+and "Generated By" stop wrapping onto two lines; the signature rules actually
+draw (an empty bordered <div> rendered nothing).
+{% endcomment %}
 
-        <div class="divider"></div>
+{% block doc_title %}Official Receipt{% endblock %}
+{% block doc_ref %}<div class="pdf-ref">{{ receipt.receipt_number }}</div>{% endblock %}
+{% block doc_meta %}<div class="pdf-meta">{{ receipt.receipt_date|date:"d F Y" }}</div>{% endblock %}
+{% block footer_line %}Official Receipt {{ receipt.receipt_number }}<br>{% endblock %}
 
-        <!-- Meta: left | right -->
-        <table class="meta-t">
-            <tr>
-                <td style="width:50%">
-                    <table class="meta-t">
-                        <tr><td class="lbl">Receipt No.</td><td class="val">{{ receipt.receipt_number }}</td></tr>
-                        <tr><td class="lbl">Date</td><td class="val">{{ receipt.receipt_date|date:"d F Y" }}</td></tr>
-                        <tr><td class="lbl">Financial Year</td><td class="val">
-                            {% if receipt.receipt_date.month >= 7 %}FY{{ receipt.receipt_date.year|stringformat:"s"|slice:"2:4" }}-{{ receipt.receipt_date.year|add:1|stringformat:"s"|slice:"2:4" }}
-                            {% else %}FY{{ receipt.receipt_date.year|add:-1|stringformat:"s"|slice:"2:4" }}-{{ receipt.receipt_date.year|stringformat:"s"|slice:"2:4" }}{% endif %}
-                        </td></tr>
-                        <tr><td class="lbl">Payment Ref</td><td class="val">{{ payment.payment_id }}</td></tr>
-                    </table>
-                </td>
-                <td style="width:50%">
-                    <table class="meta-t">
-                        <tr><td class="lbl">Status</td><td class="val">{{ payment.get_status_display }}</td></tr>
-                        <tr><td class="lbl">Generated By</td><td class="val">{% if receipt.generated_by %}{{ receipt.generated_by.get_full_name|default:receipt.generated_by.username }}{% else %}-{% endif %}</td></tr>
-                        <tr><td class="lbl">Generated At</td><td class="val">{{ receipt.generated_at|date:"d M Y H:i" }}</td></tr>
-                    </table>
-                </td>
-            </tr>
-        </table>
+{% block banner %}
+{% if receipt.is_superseded %}
+<div class="notice notice-bad">
+    SUPERSEDED &mdash; this receipt has been withdrawn and replaced by
+    {% if receipt.superseded_by %}{{ receipt.superseded_by.receipt_number }}{% else %}a corrected receipt{% endif %}. It is not valid.
+</div>
+{% elif receipt.supersedes %}
+<div class="notice notice-info">Amended receipt &mdash; supersedes {{ receipt.supersedes.receipt_number }}.</div>
+{% endif %}
+{% endblock %}
 
-        <div class="divider"></div>
+{% block content %}
+<table class="pdf-head">
+    <tr>
+        <td style="width:48%; vertical-align:top;">
+            <table class="kv">
+                <tr><td class="k">Receipt No.</td><td class="v">{{ receipt.receipt_number }}</td></tr>
+                <tr><td class="k">Financial Year</td><td class="v">{% if receipt.receipt_date.month >= 7 %}FY{{ receipt.receipt_date.year|stringformat:"s"|slice:"2:4" }}-{{ receipt.receipt_date.year|add:1|stringformat:"s"|slice:"2:4" }}{% else %}FY{{ receipt.receipt_date.year|add:-1|stringformat:"s"|slice:"2:4" }}-{{ receipt.receipt_date.year|stringformat:"s"|slice:"2:4" }}{% endif %}</td></tr>
+                <tr><td class="k">Payment Ref</td><td class="v">{{ payment.payment_id }}</td></tr>
+            </table>
+        </td>
+        <td style="width:4%;">&nbsp;</td>
+        <td style="width:48%; vertical-align:top;">
+            <table class="kv">
+                <tr><td class="k">Status</td><td class="v">{{ payment.get_status_display }}</td></tr>
+                <tr><td class="k">Generated By</td><td class="v">{% if receipt.generated_by %}{{ receipt.generated_by.get_full_name|default:receipt.generated_by.username }}{% else %}&mdash;{% endif %}</td></tr>
+                <tr><td class="k">Generated At</td><td class="v">{{ receipt.generated_at|date:"d M Y H:i" }}</td></tr>
+            </table>
+        </td>
+    </tr>
+</table>
 
-        <div class="sec-title">Customer &amp; Property Details</div>
-        <table class="info-t">
-            <tr><td class="i-lbl">Customer Name</td><td class="val">{{ booking.customer.full_name }}</td><td class="i-lbl">Booking No.</td><td class="val">{{ booking.booking_id }}</td></tr>
-            <tr><td class="i-lbl">Phone</td><td class="val">{{ booking.customer.phone|default:"—" }}</td><td class="i-lbl">Plot No.</td><td class="val">{{ booking.plot.plot_number }}</td></tr>
-            <tr><td class="i-lbl">CNIC</td><td class="val">{{ booking.customer.cnic|default:"—" }}</td><td class="i-lbl">Project</td><td class="val">{{ booking.plot.project.name }}</td></tr>
-            <tr><td class="i-lbl">Address</td><td class="val" colspan="3">{{ booking.customer.address|default:"—" }}</td></tr>
-        </table>
+<div class="sec-title">Customer &amp; Property</div>
+<table class="kv">
+    <tr><td class="k">Customer Name</td><td class="v">{{ booking.customer.full_name }}</td><td class="k">Booking No.</td><td class="v">{{ booking.booking_id }}</td></tr>
+    <tr><td class="k">Phone</td><td class="v">{{ booking.customer.phone|default:"&mdash;" }}</td><td class="k">Plot No.</td><td class="v">{{ booking.plot.plot_number }}</td></tr>
+    <tr><td class="k">CNIC</td><td class="v">{{ booking.customer.cnic|default:"&mdash;" }}</td><td class="k">Project</td><td class="v">{{ booking.plot.project.name }}</td></tr>
+    <tr><td class="k">Address</td><td class="v" colspan="3">{{ booking.customer.address|default:"&mdash;" }}</td></tr>
+</table>
 
-        <div class="divider"></div>
+<div class="sec-title">Payment Received</div>
+<table class="data">
+    <thead>
+        <tr>
+            <th style="width:40%;">Description</th>
+            <th style="width:20%;">Type</th>
+            <th style="width:18%;">Method</th>
+            <th class="num" style="width:22%;">Amount (PKR)</th>
+        </tr>
+    </thead>
+    <tbody>
+        <tr>
+            <td>
+                {% if payment.payment_type == 'down_payment' %}Down Payment for Plot {{ booking.plot.plot_number }}
+                {% elif payment.payment_type == 'installment' %}Installment Payment &mdash; {{ booking.plot.plot_number }}
+                {% elif payment.payment_type == 'full_payment' %}Full Payment &mdash; {{ booking.booking_id }}
+                {% else %}Payment against Booking {{ booking.booking_id }}{% endif %}
+            </td>
+            <td>{{ payment.get_payment_type_display }}</td>
+            <td>{{ payment.get_payment_method_display }}</td>
+            <td class="num">Rs. {{ payment.amount|money:2 }}</td>
+        </tr>
+    </tbody>
+    <tfoot>
+        <tr>
+            {# Blank-ish cells still declare a width, or they collapse the column. #}
+            <td colspan="3" class="num" style="width:78%;">Total Amount</td>
+            <td class="num" style="width:22%;">Rs. {{ payment.amount|money:2 }}</td>
+        </tr>
+    </tfoot>
+</table>
 
-        <div class="sec-title">Payment Details</div>
-        <table class="pay-t">
-            <thead><tr><th>Description</th><th>Type</th><th>Method</th><th class="num">Amount (PKR)</th></tr></thead>
-            <tbody>
-                <tr>
-                    <td>
-                        {% if payment.payment_type == 'down_payment' %}Down Payment for Plot {{ booking.plot.plot_number }}
-                        {% elif payment.payment_type == 'installment' %}Installment Payment — {{ booking.plot.plot_number }}
-                        {% elif payment.payment_type == 'full_payment' %}Full Payment — {{ booking.booking_id }}
-                        {% else %}Payment against Booking {{ booking.booking_id }}{% endif %}
-                    </td>
-                    <td>{{ payment.get_payment_type_display }}</td>
-                    <td>{{ payment.get_payment_method_display }}</td>
-                    <td class="num">Rs. {{ payment.amount|floatformat:0 }}</td>
-                </tr>
-            </tbody>
-            <tfoot><tr><td colspan="3" class="num">Total Amount</td><td class="num">Rs. {{ payment.amount|floatformat:0 }}</td></tr></tfoot>
-        </table>
+<div style="font-size:12px; font-style:italic; font-weight:700; color:#1e40af;
+            text-align:center; background:#f0f5ff; padding:7px 10px; margin-top:8px;">
+    {{ amount_words }}
+</div>
 
-        <div class="divider"></div>
+<div class="sec-title">Payment Method Details</div>
+<table class="kv">
+    {% if payment.payment_method == 'cash' %}
+    {% comment %}
+       `created_by` is nullable and the previous expression resolved
+       `payment.created_by.username` as a FILTER ARGUMENT, which Django
+       resolves without ignoring failures — so a cash payment with no creator
+       raised VariableDoesNotExist, `render_to_pdf` returned None and the user
+       got "Could not generate the receipt PDF" with nothing to go on. Every
+       payment made through the UI has a creator; one created by the ORM, an
+       import or a data fix need not. Guarded with {% elif %} so the lookup
+       only happens when there is something to look up.
+    {% endcomment %}
+    <tr><td class="k">Received By</td><td class="v">{% if payment.method_data %}{{ payment.method_data.received_by }}{% elif payment.created_by %}{{ payment.created_by.get_full_name|default:payment.created_by.username }}{% else %}&mdash;{% endif %}</td></tr>
+    {% elif payment.payment_method == 'cheque' %}
+    <tr><td class="k">Bank Name</td><td class="v">{{ payment.bank_name|default:"&mdash;" }}</td></tr>
+    <tr><td class="k">Cheque Number</td><td class="v">{{ payment.cheque_number|default:"&mdash;" }}</td></tr>
+    <tr><td class="k">Cheque Date</td><td class="v">{{ payment.cheque_date|date:"d M Y"|default:"&mdash;" }}</td></tr>
+    {% elif payment.payment_method == 'bank_transfer' %}
+    <tr><td class="k">Company Account</td><td class="v">{% if payment.method_data %}{{ payment.method_data.company_account_title|default:"&mdash;" }} ({{ payment.method_data.company_account_number|default:"&mdash;" }}){% else %}{{ payment.reference_number|default:"&mdash;" }}{% endif %}</td></tr>
+    <tr><td class="k">Reference</td><td class="v">{{ payment.reference_number|default:"&mdash;" }}</td></tr>
+    {% elif payment.payment_method == 'jazzcash' or payment.payment_method == 'easypaisa' or payment.payment_method == 'raast' or payment.payment_method == 'online' %}
+    <tr><td class="k">Transaction ID</td><td class="v">{% if payment.method_data %}{{ payment.method_data.transaction_id|default:"&mdash;" }}{% else %}&mdash;{% endif %}</td></tr>
+    {% if payment.payment_method == 'jazzcash' or payment.payment_method == 'easypaisa' %}
+    <tr><td class="k">Customer Mobile</td><td class="v">{% if payment.method_data %}{{ payment.method_data.customer_mobile|default:"&mdash;" }}{% else %}&mdash;{% endif %}</td></tr>
+    {% endif %}
+    {% endif %}
+    {% if payment.notes %}<tr><td class="k">Notes</td><td class="v">{{ payment.notes }}</td></tr>{% endif %}
+</table>
 
-        <div class="words">{{ amount_words }}</div>
-
-        <div class="divider"></div>
-
-        <div class="sec-title">Payment Method Details</div>
-        <table class="info-t">
-            {% if payment.payment_method == 'cash' %}
-            <tr><td class="i-lbl">Received By</td><td class="val">{% if payment.method_data %} {{ payment.method_data.received_by }}{% else %}{{ payment.created_by.get_full_name|default:payment.created_by.username }}{% endif %}</td></tr>
-            {% elif payment.payment_method == 'cheque' %}
-            <tr><td class="i-lbl">Bank Name</td><td class="val">{{ payment.bank_name|default:"—" }}</td></tr>
-            <tr><td class="i-lbl">Cheque Number</td><td class="val">{{ payment.cheque_number|default:"—" }}</td></tr>
-            <tr><td class="i-lbl">Cheque Date</td><td class="val">{{ payment.cheque_date|date:"d M Y"|default:"—" }}</td></tr>
-            {% elif payment.payment_method == 'bank_transfer' %}
-            <tr><td class="i-lbl">Company Account</td><td class="val">{% if payment.method_data %}{{ payment.method_data.company_account_title|default:"—" }} ({{ payment.method_data.company_account_number|default:"—" }}){% else %}{{ payment.reference_number|default:"—" }}{% endif %}</td></tr>
-            <tr><td class="i-lbl">Reference</td><td class="val">{{ payment.reference_number|default:"—" }}</td></tr>
-            {% elif payment.payment_method == 'jazzcash' or payment.payment_method == 'easypaisa' %}
-            <tr><td class="i-lbl">Transaction ID</td><td class="val">{% if payment.method_data %}{{ payment.method_data.transaction_id|default:"—" }}{% else %}—{% endif %}</td></tr>
-            <tr><td class="i-lbl">Customer Mobile</td><td class="val">{% if payment.method_data %}{{ payment.method_data.customer_mobile|default:"—" }}{% else %}—{% endif %}</td></tr>
-            {% elif payment.payment_method == 'raast' %}
-            <tr><td class="i-lbl">Transaction ID</td><td class="val">{% if payment.method_data %}{{ payment.method_data.transaction_id|default:"—" }}{% else %}—{% endif %}</td></tr>
-            {% elif payment.payment_method == 'online' %}
-            <tr><td class="i-lbl">Transaction ID</td><td class="val">{% if payment.method_data %}{{ payment.method_data.transaction_id|default:"—" }}{% else %}—{% endif %}</td></tr>
-            {% endif %}
-            {% if payment.notes %}<tr><td class="i-lbl">Notes</td><td class="val">{{ payment.notes }}</td></tr>{% endif %}
-        </table>
-
-        <div class="divider"></div>
-
-        <!-- Signatures -->
-        <table class="sign-table">
-            <tr>
-                <td><div class="sig-line"></div><div class="sig-label">Authorized Signatory</div><div class="sig-sub">Samana Builders &amp; Developers</div></td>
-                <td><div class="sig-line"></div><div class="sig-label">Receiver's Signature</div></td>
-            </tr>
-        </table>
-
-    </div>
-
-    <div id="footerContent">
-        Samana Builders &amp; Developers — Official Receipt {{ receipt.receipt_number }}<br>
-        Office No. 207, 2nd Floor, Shayan Iconic Tower | Plot No. 5-A | Delhi Mercantile Cooperative Society | Karachi<br>
-        0320 6229330 &nbsp;|&nbsp; info@samanabuilders.com
-    </div>
-</body>
-</html>
+<table class="sign">
+    <tr><td class="sig-space" style="width:44%;">&nbsp;</td><td class="sig-space" style="width:12%;">&nbsp;</td><td class="sig-space" style="width:44%;">&nbsp;</td></tr>
+    <tr>
+        <td class="sig"><div class="sig-label">Authorised Signatory</div><div class="sig-sub">{{ company.company_name|default:"Samana Builders &amp; Developers" }}</div></td>
+        <td style="width:12%;">&nbsp;</td>
+        <td class="sig"><div class="sig-label">Receiver's Signature</div><div class="sig-sub">{{ booking.customer.full_name }}</div></td>
+    </tr>
+</table>
+{% endblock %}
