@@ -492,7 +492,23 @@ Key facts for whoever picks this up:
   with no reversal, a Customer Advances mismatch, `BKG-00012` debit balance). Verified
   byte-identical against the committed logic on the same data — **not** caused by this batch.
 
-## All seven PDFs rebuilt on a shared base — local only, NOT pushed (2027-01-01)
+## Payroll runs no longer close over an unpayable slip (2027-01-01)
+
+`hr/payroll.py` holds approve/pay for both the web views and the API. An employee with no
+`EmployeeSalary` gets a slip at net 0; it used to be approved unseen, skipped by Pay, and
+stranded in a run marked Paid. Now:
+
+- Process refuses and names zero-net employees unless `leave_unpaid` is sent; those slips stay
+  `draft`. Negative net is always refused. A paid run cannot be processed again.
+- A run becomes Paid only when no `approved` slip is left. A run already marked Paid with a
+  stranded approved slip can be paid again, which settles only that slip.
+- A slip edit may not push net below zero, but may improve an already negative slip.
+- Creating a run for a future month warns; it is not blocked.
+
+Tests: `hr/tests_payroll_guards.py`. Also: `letter-spacing` on right-aligned PDF text overhangs
+the margin (xhtml2pdf does not count it when aligning), so `.pdf-title` no longer uses it.
+
+## All seven PDFs rebuilt on a shared base (2027-01-01, deployed `d079c9b`)
 
 `templates/pdf_base.html` now carries the letterhead, footer, page rules, page
 numbers, table styling and money formatting for every PDF in the ERP. The seven
@@ -581,7 +597,7 @@ year against another and any two distinct years will do.
 Worth grepping for the same shape elsewhere: a fixture pinned to a literal year
 plus a view that asks the clock is a test that works until it suddenly does not.
 
-## Square yards as well as marla — local only, NOT pushed (2026-12-30)
+## Square yards as well as marla (2026-12-30, deployed `4e6ebad`)
 
 The owner asked for both units. **Half of it already existed and the half that mattered did
 not**: `PlotForm`, `PlotCreateSerializer` and the plot importer have always taken a `size_unit`

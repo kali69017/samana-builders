@@ -15,7 +15,7 @@ from core.models import AuditLog
 from core.permissions import hr_required, payroll_access
 from .models import (
     Department, Designation, SalaryComponent, Employee, EmployeeDocument,
-    EmployeeSalary, PayrollRun, SalarySlip, SalarySlipItem, SalaryPayment,
+    EmployeeSalary, PayrollRun, SalarySlip, SalarySlipItem,
     Attendance, Leave, LEAVE_POLICY_ALLOWANCES,
 )
 from .forms import (
@@ -24,6 +24,7 @@ from .forms import (
     LeaveForm, EmployeeProfileForm,
     EmployeePhotoForm,
 )
+from .payroll import PayrollError, approve_run, pay_run, refuse_overdrawn
 
 
 def _clean_slip_item_amount(raw):
@@ -516,6 +517,11 @@ def payroll_run_create_view(request):
             run.save()
             _log(request, 'create', 'PayrollRun', run.pk, f'Created payroll run {run.period_label}')
             messages.success(request, f'Payroll run {run.period_label} created. Now generate slips.')
+            today = timezone.localdate()
+            if (run.year, run.month) > (today.year, today.month):
+                messages.warning(
+                    request, f'{run.period_label} is a future month. Check the month and '
+                             f'year before you generate slips.')
             return redirect('hr_payroll_run_detail', pk=run.pk)
     else:
         _today = timezone.localdate()
@@ -533,6 +539,12 @@ def payroll_run_detail_view(request, pk):
         'slips': slips,
         'total_net': run.total_net,
         'total_gross': sum((s.gross for s in slips), 0),
+        'has_zero_slips': any(s.net == 0 and s.status != 'paid' for s in slips),
+        'can_process': bool(slips) and (run.status == 'draft' or (
+            run.status == 'processed' and any(s.status == 'draft' for s in slips))),
+        # Includes a run marked Paid with an approved slip stranded in it.
+        'can_pay': run.status == 'processed' or (
+            run.status == 'paid' and any(s.status == 'approved' for s in slips)),
     }
     return render(request, 'hr/payroll_run_detail.html', context)
 
@@ -553,15 +565,14 @@ def payroll_run_generate_view(request, pk):
 def payroll_run_process_view(request, pk):
     run = get_object_or_404(PayrollRun, pk=pk)
     if request.method == 'POST':
-        with transaction.atomic():
-            for slip in run.slips.all():
-                slip.recalculate()
-                slip.status = 'approved'
-                slip.save(update_fields=['status'])
-            run.status = 'processed'
-            run.save(update_fields=['status'])
-        _log(request, 'update', 'PayrollRun', run.pk, f'Processed payroll run {run.period_label}')
-        messages.success(request, 'Payroll processed. Slips approved.')
+        try:
+            left = approve_run(run, leave_unpaid=request.POST.get('leave_unpaid') == 'on')
+        except PayrollError as exc:
+            messages.error(request, str(exc))
+            return redirect('hr_payroll_run_detail', pk=pk)
+        note = f' Left unpaid: {", ".join(s.employee.full_name for s in left)}.' if left else ''
+        _log(request, 'update', 'PayrollRun', run.pk, f'Processed payroll run {run.period_label}.{note}')
+        messages.success(request, f'Payroll processed. Slips approved.{note}')
     return redirect('hr_payroll_run_detail', pk=pk)
 
 
@@ -570,28 +581,19 @@ def payroll_run_process_view(request, pk):
 def payroll_run_pay_view(request, pk):
     run = get_object_or_404(PayrollRun, pk=pk)
     if request.method == 'POST':
-        if run.status != 'processed':
-            messages.error(request, 'Payroll run must be processed before it can be paid.')
+        try:
+            paid, unpaid = pay_run(run, request.user)
+        except PayrollError as exc:
+            messages.error(request, str(exc))
             return redirect('hr_payroll_run_detail', pk=pk)
-        with transaction.atomic():
-            paid = 0
-            for slip in run.slips.filter(status='approved'):
-                if not slip.net or slip.net <= 0:
-                    continue  # skip zero/negative-net slips (ledger requires amount > 0)
-                payment, created = SalaryPayment.objects.get_or_create(
-                    slip=slip,
-                    defaults={'amount': slip.net, 'payment_date': timezone.localdate(),
-                              'method': 'bank_transfer', 'created_by': request.user},
-                )
-                if created:
-                    payment.post_to_ledger()
-                slip.status = 'paid'
-                slip.save(update_fields=['status'])
-                paid += 1
-            run.status = 'paid'
-            run.save(update_fields=['status'])
         _log(request, 'update', 'PayrollRun', run.pk, f'Paid {paid} salaries for {run.period_label}')
-        messages.success(request, f'Paid {paid} salaries and posted to ledger.')
+        if paid:
+            messages.success(request, f'Paid {paid} salaries and posted to ledger.')
+        if unpaid:
+            names = ', '.join(s.employee.full_name for s in unpaid)
+            messages.warning(
+                request, f'Not paid, because no pay is due: {names}. The run stays open '
+                         f'until their slips are corrected.')
     return redirect('hr_payroll_run_detail', pk=pk)
 
 
@@ -639,17 +641,24 @@ def salary_slip_add_item_view(request, pk):
         # slip's notes so it travels with the deduction it explains and
         # reaches the employee on their payslip.
         reason = (request.POST.get('reason') or '').strip()[:200]
-        item, created = SalarySlipItem.objects.get_or_create(
-            slip=slip, component=component,
-            defaults={'amount': amount, 'reason': reason})
-        if not created:
-            item.amount = amount
-            # Re-submitting the row without a reason must not silently wipe
-            # one already recorded; clearing it is a deliberate act elsewhere.
-            if reason:
-                item.reason = reason
-            item.save()
-        slip.recalculate()
+        previous_net = slip.net
+        try:
+            with transaction.atomic():
+                item, created = SalarySlipItem.objects.get_or_create(
+                    slip=slip, component=component,
+                    defaults={'amount': amount, 'reason': reason})
+                if not created:
+                    item.amount = amount
+                    # Re-submitting the row without a reason must not silently wipe
+                    # one already recorded; clearing it is a deliberate act elsewhere.
+                    if reason:
+                        item.reason = reason
+                    item.save()
+                slip.recalculate()
+                refuse_overdrawn(slip, previous_net)
+        except PayrollError as exc:
+            messages.error(request, str(exc))
+            return redirect('hr_salary_slip_detail', pk=pk)
         messages.success(request, f'Item {component.name} added/updated.')
     return redirect('hr_salary_slip_detail', pk=pk)
 
@@ -663,8 +672,16 @@ def salary_slip_remove_item_view(request, pk):
         messages.error(request, 'Slip items cannot be edited once the slip is paid.')
         return redirect('hr_salary_slip_detail', pk=slip_pk)
     if request.method == 'POST':
-        item.delete()
-        item.slip.recalculate()
+        slip = item.slip
+        previous_net = slip.net
+        try:
+            with transaction.atomic():
+                item.delete()
+                slip.recalculate()
+                refuse_overdrawn(slip, previous_net)
+        except PayrollError as exc:
+            messages.error(request, str(exc))
+            return redirect('hr_salary_slip_detail', pk=slip_pk)
         messages.success(request, 'Item removed.')
     return redirect('hr_salary_slip_detail', pk=slip_pk)
 

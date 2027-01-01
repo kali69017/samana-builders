@@ -25,10 +25,10 @@
                 {% if can_manage_hr and run.status == 'draft' %}
                 <form method="post" action="{% url 'hr_payroll_run_generate' run.pk %}">{% csrf_token %}<button type="submit" class="btn btn-primary btn-sm">Generate Slips</button></form>
                 {% endif %}
-                {% if can_manage_hr and run.status == 'draft' and slips %}
-                <form method="post" action="{% url 'hr_payroll_run_process' run.pk %}">{% csrf_token %}<button type="submit" class="btn btn-primary btn-sm">Process &amp; Approve</button></form>
+                {% if can_manage_hr and can_process %}
+                <form method="post" action="{% url 'hr_payroll_run_process' run.pk %}">{% csrf_token %}{% if has_zero_slips %}<label style="font-size:13px; margin-right:8px;"><input type="checkbox" name="leave_unpaid"> Leave zero-pay employees unpaid</label>{% endif %}<button type="submit" class="btn btn-primary btn-sm">Process &amp; Approve</button></form>
                 {% endif %}
-                {% if run.status == 'processed' %}
+                {% if can_pay %}
                 <form method="post" action="{% url 'hr_payroll_run_pay' run.pk %}" onsubmit="return confirm('Pay all approved slips and post to ledger?');">{% csrf_token %}<button type="submit" class="btn btn-success btn-sm">Mark Paid</button></form>
                 {% endif %}
             </div>

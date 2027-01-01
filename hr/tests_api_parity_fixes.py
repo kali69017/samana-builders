@@ -66,7 +66,8 @@ class PayrollPayZeroNetSlipTests(HRApiTestCase):
         self.unpaid_emp = self.employee('Zee', 'Rohnet')  # no salary structure at all
         self.run = PayrollRun.objects.create(month=8, year=2026)
         self.run.generate_slips()
-        self.client.post(reverse('payrollrun-process', args=[self.run.pk]), format='json')
+        self.client.post(reverse('payrollrun-process', args=[self.run.pk]),
+                         {'leave_unpaid': True}, format='json')
 
     def test_the_run_has_both_a_funded_and_a_zero_net_slip(self):
         nets = sorted(s.net for s in self.run.slips.all())
@@ -87,7 +88,7 @@ class PayrollPayZeroNetSlipTests(HRApiTestCase):
         """Skipped, not silently marked paid — there is no payment behind it."""
         self.client.post(reverse('payrollrun-pay', args=[self.run.pk]), format='json')
         slip = SalarySlip.objects.get(employee=self.unpaid_emp)
-        self.assertEqual(slip.status, 'approved')
+        self.assertEqual(slip.status, 'draft')  # left out deliberately, never approved
         self.assertFalse(SalaryPayment.objects.filter(slip=slip).exists())
 
     def test_a_negative_net_slip_is_skipped_too(self):

@@ -4,16 +4,15 @@ from rest_framework import viewsets, permissions, status
 from rest_framework.decorators import action
 from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.response import Response
-from django.db import transaction
 from django.db import models as db_models
 from django.db.models import Count
-from django.utils import timezone
 
 from core.models import AuditLog
 from .models import (
     Department, Designation, SalaryComponent, Employee, EmployeeSalary,
     PayrollRun, SalarySlip, SalarySlipItem, SalaryPayment, Attendance, Leave,
 )
+from .payroll import PayrollError, approve_run, pay_run
 from .serializers import (
     DepartmentSerializer, DesignationSerializer, SalaryComponentSerializer,
     EmployeeSerializer, EmployeeDocumentSerializer, EmployeeSalarySerializer, PayrollRunSerializer,
@@ -148,46 +147,31 @@ class PayrollRunViewSet(viewsets.ModelViewSet):
         count = run.generate_slips()
         return Response({'generated': count})
 
+    # Both actions share `hr.payroll` with the web views, so the two surfaces
+    # cannot disagree about who may be approved or when a run counts as paid.
+    @staticmethod
+    def _refused(exc):
+        return Response({'detail': str(exc)}, status=(
+            status.HTTP_409_CONFLICT if exc.conflict else status.HTTP_400_BAD_REQUEST))
+
     @action(detail=True, methods=['post'])
     def process(self, request, pk=None):
         run = self.get_object()
-        with transaction.atomic():
-            for slip in run.slips.all():
-                slip.recalculate()
-                slip.status = 'approved'
-                slip.save(update_fields=['status'])
-            run.status = 'processed'
-            run.save(update_fields=['status'])
+        try:
+            approve_run(run, leave_unpaid=_truthy(request.data.get('leave_unpaid')))
+        except PayrollError as exc:
+            return self._refused(exc)
+        run.refresh_from_db()
         return Response(PayrollRunSerializer(run).data)
 
     @action(detail=True, methods=['post'])
     def pay(self, request, pk=None):
         run = self.get_object()
-        paid = 0
-        with transaction.atomic():
-            for slip in run.slips.filter(status='approved'):
-                # HR-EC-01: `generate_slips()` creates a slip for every active
-                # employee, so an employee with no salary structure gets one with
-                # a net of 0. Posting that trips `voucher_line_single_side_nonzero`
-                # and — inside this single atomic block — rolled back every other
-                # salary payment in the run. `payroll_run_pay_view` already skipped
-                # these; the web view is the source of truth here because it is the
-                # surface payroll is actually run from, and skipping is the only
-                # behaviour that lets the month complete.
-                if not slip.net or slip.net <= 0:
-                    continue
-                payment, created = SalaryPayment.objects.get_or_create(
-                    slip=slip,
-                    defaults={'amount': slip.net, 'payment_date': timezone.localdate(),
-                              'method': 'bank_transfer', 'created_by': request.user})
-                if created:
-                    payment.post_to_ledger()
-                slip.status = 'paid'
-                slip.save(update_fields=['status'])
-                paid += 1
-            run.status = 'paid'
-            run.save(update_fields=['status'])
-        return Response({'paid': paid})
+        try:
+            paid, unpaid = pay_run(run, request.user)
+        except PayrollError as exc:
+            return self._refused(exc)
+        return Response({'paid': paid, 'unpaid': [s.employee.employee_id for s in unpaid]})
 
 
 class SalarySlipViewSet(viewsets.ModelViewSet):
